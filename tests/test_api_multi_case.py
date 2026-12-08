@@ -5,6 +5,8 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
+
+from ui_helpers import APP_TEST_TIMEOUT
 from fastapi.testclient import TestClient
 
 from recon.api import create_app
@@ -136,7 +138,7 @@ def test_status_page_selects_both_cases(engine, monkeypatch):
     testing = pytest.importorskip('streamlit.testing.v1')
     monkeypatch.setattr(api_client, 'get_runners', lambda: [r for r in engine.runners() if r['name'] == GROUP])
     monkeypatch.setattr(api_client, 'get_status', lambda *args: engine.status(GROUP, DAY))
-    app = testing.AppTest.from_file(str(Path(__file__).resolve().parents[1] / 'ui' / 'status_page.py')).run(timeout=10)
+    app = testing.AppTest.from_file(str(Path(__file__).resolve().parents[1] / 'ui' / 'status_page.py')).run(timeout=APP_TEST_TIMEOUT)
     assert not app.exception and not app.error
     from ui_helpers import select_row
     assert len(app.dataframe[0].value) == 2
@@ -154,7 +156,7 @@ runner, day = choose_request(st)
 st.write(runner)
 """)
     app.session_state['api_runner'] = 'notion-live-all'
-    app.run(timeout=10)
+    app.run(timeout=APP_TEST_TIMEOUT)
     assert not app.exception and not app.error
     assert app.selectbox[0].value == 'pipeline'
     assert app.session_state['api_runner'] == 'pipeline'
