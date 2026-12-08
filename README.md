@@ -63,6 +63,8 @@ flowchart LR
 | 백엔드 ↔ 프론트 출력 형식 (status.json · 최신화 freshness.json) | [`docs/07_output_contract.md`](docs/07_output_contract.md) |
 | 각자 만든 것을 붙이는 지점 · 첫 결합 | [`docs/08_integration.md`](docs/08_integration.md) |
 | v2 요구사항 · RTM · 검증 계획 | [`docs/09_requirements_v2.md`](docs/09_requirements_v2.md) |
+| v2 기술 스택 · 기존 구조 조사 | [`docs/10_technology_stack.md`](docs/10_technology_stack.md) |
+| 측정 전 기술 실험 백로그 | [`docs/11_experiments.md`](docs/11_experiments.md) |
 | 이미 내린 결정과 이유 | [`docs/decisions/`](docs/decisions/) |
 | 폴더 · 파일 규칙 | [`conventions/directory_rules.md`](conventions/directory_rules.md) |
 | 증거 규칙 · 프롬프트 작성법 | [`conventions/agent_authoring.md`](conventions/agent_authoring.md) |
