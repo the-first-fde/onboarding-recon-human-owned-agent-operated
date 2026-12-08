@@ -29,6 +29,40 @@ def _inside(path: Path, *roots: Path) -> Path:
     return resolved
 
 
+def _registered_path(relative):
+    """manifest 경로는 이름 비교에만 쓰고 링크 검사는 실제 목록 항목에 한다."""
+    requested = Path(relative)
+    if requested.is_absolute() or '..' in requested.parts or not requested.parts or requested.parts[0] not in {'data', 'out'}:
+        raise ValueError('invalid_holdout_manifest_path')
+    current = ROOT
+    for name in requested.parts:
+        if not current.is_dir():
+            return ROOT / requested
+        selected = next((p for p in current.iterdir() if p.name == name), None)
+        if selected is None:
+            return ROOT / requested
+        current = safe_path(selected, ROOT)
+    return current
+
+
+def _fixed_protected_paths():
+    manifest = _inside(ROOT/'data'/'ground_truth'/'e1502'/'holdout_manifest.json', ROOT/'data')
+    paths = [manifest]
+    if manifest.exists():
+        value = require_mapping(json.loads(manifest.read_text(encoding='utf-8')))
+        paths.extend(_registered_path(value[key]) for key in ('inputs_path', 'truth_path'))
+    return paths
+
+
+def _protect_outputs(outputs, protected):
+    sources = [_inside(p, ROOT/'data', ROOT/'out') for p in protected]
+    sources.extend(_fixed_protected_paths())
+    for output in outputs:
+        target = _inside(output, ROOT/'data', ROOT/'out')
+        if any(target == p or target in p.parents or p in target.parents for p in sources):
+            raise ValueError('replay_path_overlap')
+
+
 def _folders(mock_root, split, allow_holdout, case_ids):
     if split not in {'dev', 'holdout'}:
         raise ValueError('invalid_split')
@@ -99,8 +133,9 @@ def _replay_case(folder, target, rules, kb, cache):
         raise ValueError('freshness_failed')
 
 
-def _remove_result(folder):
-    safe_path(folder, folder.parent)
+def _remove_result(folder, *, protected):
+    _protect_outputs((folder,), protected)
+    _inside(folder, ROOT/'out')
     if folder.exists():
         shutil.rmtree(folder)
 
@@ -110,8 +145,10 @@ def _output_snapshot(folder):
             for p in sorted(walk_files(folder)) if p != folder / 'replay_inputs.json']
 
 
-def _publish_case(folder, target, rules, kb, cache, split):
+def _publish_case(folder, target, rules, kb, cache, split, *, protected):
     """실행별 임시 폴더의 결과·해시를 함께 게시하고 실패한 이전 결과도 제거한다."""
+    protected = (*protected, folder, cache)
+    _protect_outputs((target,), protected)
     target.parent.mkdir(parents=True, exist_ok=True)
     staged = Path(tempfile.mkdtemp(prefix='.replay-', dir=target.parent))
     try:
@@ -121,13 +158,13 @@ def _publish_case(folder, target, rules, kb, cache, split):
             raise ValueError('replay_inputs_changed')
         snapshot['output_files'] = _output_snapshot(staged)
         write_json(staged / 'replay_inputs.json', snapshot)
-        _remove_result(target)
+        _remove_result(target, protected=protected)
         staged.replace(target)
     except Exception:
-        _remove_result(target)
+        _remove_result(target, protected=protected)
         raise
     finally:
-        _remove_result(staged)
+        _remove_result(staged, protected=protected)
 
 
 def run_synth_replay(*, data_root: Path, knowledge: Path, mock_root: Path, out: Path,
@@ -137,13 +174,17 @@ def run_synth_replay(*, data_root: Path, knowledge: Path, mock_root: Path, out: 
     if mapper != 'cached' or drafter != 'cached':
         raise ValueError('cached_only')
     folders = _folders(mock_root, split, allow_holdout, case_ids)
-    validate_output(out)
-    runs_path = out.parent / f'runs_{split}.json'
-    validate_output(runs_path)
-    runs = _read_runs(runs_path)
     data_root = _inside(data_root, ROOT/'data', ROOT/'out')
     knowledge = _inside(knowledge, ROOT/'data', ROOT/'out')
     cache = safe_path(data_root / 'mock' / 'llm_cache', data_root)
+    protected = (mock_root, data_root, knowledge, cache, *folders)
+    runs_path = out.parent / f'runs_{split}.json'
+    report_path = out.parent / f'{split}_replay_attempts.json'
+    targets = [out / split / folder.name for folder in folders]
+    _protect_outputs((out, runs_path, report_path, *targets), protected)
+    validate_output(out)
+    validate_output(runs_path)
+    runs = _read_runs(runs_path)
     for root in (knowledge, cache):
         safe_path(root, root)
         if root.exists():
@@ -158,10 +199,10 @@ def run_synth_replay(*, data_root: Path, knowledge: Path, mock_root: Path, out: 
         runs.pop(folder.name, None)
         try:
             write_json(runs_path, runs)
-            _publish_case(folder, target, rules, kb, cache, split)
+            _publish_case(folder, target, rules, kb, cache, split, protected=protected)
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError,
                 IndexError, StopIteration, yaml.YAMLError) as error:
-            _remove_result(target)
+            _remove_result(target, protected=protected)
             reason = 'mapper_cache_miss' if isinstance(error, rp.MapperCacheMiss) else 'replay_failed'
             attempts.append(dict(case_id=folder.name, status='NOT RUN', reason=reason))
             continue
@@ -171,7 +212,7 @@ def run_synth_replay(*, data_root: Path, knowledge: Path, mock_root: Path, out: 
                   attempted=len(attempts), completed=sum(a['status'] == 'PASS' for a in attempts),
                   recorded=len(runs), attempts=attempts)
     write_json(runs_path, runs)
-    write_json(out.parent / f'{split}_replay_attempts.json', report)
+    write_json(report_path, report)
     return report
 
 

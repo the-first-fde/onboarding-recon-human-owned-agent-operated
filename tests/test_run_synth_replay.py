@@ -390,3 +390,86 @@ def test_failed_rerun_removes_old_and_partial_results(replay_module, inputs, mon
     assert not target.exists()
     assert list(target.parent.iterdir()) == []
     assert json.loads(mapping.read_text(encoding='utf-8')) == {'B02': 'previous-B'}
+
+
+def file_bytes(root):
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob('*') if p.is_file()}
+
+
+@pytest.mark.parametrize('source', ['mock_root', 'case', 'data_root', 'knowledge', 'cache'])
+@pytest.mark.parametrize('relation', ['same', 'parent', 'child'])
+def test_overlapping_replay_paths_rejected_without_writes(replay_module, inputs, monkeypatch, source, relation):
+    m = replay_module
+    paths = dict(inputs, case=inputs['mock_root']/'dev'/'A01', cache=inputs['data_root']/'mock'/'llm_cache')
+    protected = paths[source]
+    protected.mkdir(parents=True, exist_ok=True)
+    for name in ('cases.json', 'events.jsonl'):
+        (protected/name).write_text('synthetic input\n', encoding='utf-8', newline='\n')
+    inputs['out'] = protected if relation == 'same' else protected.parent if relation == 'parent' else protected/'results'
+    before = file_bytes(m.ROOT)
+    monkeypatch.setattr(m, 'load_knowledge', lambda *a: pytest.fail('loaded before collision check'))
+    with pytest.raises(ValueError, match='replay_path_overlap'):
+        m.run_synth_replay(**inputs)
+    assert file_bytes(m.ROOT) == before
+
+
+@pytest.mark.parametrize('split', ['dev', 'holdout'])
+@pytest.mark.parametrize('kind', ['inputs', 'truth', 'manifest'])
+@pytest.mark.parametrize('relation', ['same', 'parent', 'child'])
+def test_frozen_holdout_paths_protected_for_all_replays(replay_module, inputs, monkeypatch, split, kind, relation):
+    m = replay_module
+    frozen = m.ROOT/'out'/'frozen'/'holdout'
+    (frozen/'H01').mkdir(parents=True)
+    (frozen/'H01'/'events.jsonl').write_text('{}\n', encoding='utf-8', newline='\n')
+    truth = frozen.parent/'truth.json'; truth.write_text('{}\n', encoding='utf-8', newline='\n')
+    manifest = m.ROOT/'data'/'ground_truth'/'e1502'/'holdout_manifest.json'
+    manifest.parent.mkdir(parents=True)
+    manifest.write_text(json.dumps(dict(inputs_path=frozen.relative_to(m.ROOT).as_posix(),
+        truth_path=truth.relative_to(m.ROOT).as_posix())), encoding='utf-8', newline='\n')
+    if split == 'holdout': (inputs['mock_root']/'holdout'/'H01').mkdir(parents=True)
+    protected = dict(inputs=frozen, truth=truth, manifest=manifest)[kind]
+    inputs['out'] = protected if relation == 'same' else protected.parent if relation == 'parent' else protected/'results'
+    before = file_bytes(m.ROOT)
+    monkeypatch.setattr(m, 'load_knowledge', lambda *a: pytest.fail('loaded before fixed path check'))
+    with pytest.raises(ValueError, match='replay_path_overlap'):
+        m.run_synth_replay(**inputs, split=split, allow_holdout=split=='holdout')
+    assert file_bytes(m.ROOT) == before
+
+
+@pytest.mark.parametrize('operation', ['publish', 'remove'])
+@pytest.mark.parametrize('relation', ['same', 'parent', 'child'])
+def test_direct_cleanup_and_publish_preserve_protected_inputs(replay_module, tmp_path, monkeypatch, operation, relation):
+    m = replay_module
+    source = tmp_path/'input'; source.mkdir()
+    (source/'cases.json').write_text('[]\n', encoding='utf-8', newline='\n')
+    target = source if relation == 'same' else source.parent if relation == 'parent' else source/'results'
+    before = file_bytes(m.ROOT)
+    monkeypatch.setattr(m, '_replay_case', lambda *a: pytest.fail('replay ran before protection'))
+    with pytest.raises(ValueError, match='replay_path_overlap'):
+        if operation == 'remove': m._remove_result(target, protected=(source,))
+        else: m._publish_case(source, target, {}, None, tmp_path/'cache', 'dev', protected=(source,))
+    assert file_bytes(m.ROOT) == before
+
+
+def test_resolved_input_output_alias_is_rejected(replay_module, inputs, monkeypatch):
+    m = replay_module
+    folder = inputs['mock_root']/'dev'/'A01'
+    (folder/'nested').mkdir()
+    inputs['out'] = folder/'nested'/'..'
+    before = file_bytes(m.ROOT)
+    monkeypatch.setattr(m, 'load_knowledge', lambda *a: pytest.fail('input loaded'))
+    with pytest.raises(ValueError, match='replay_path_overlap'):
+        m.run_synth_replay(**inputs)
+    assert file_bytes(m.ROOT) == before
+
+
+@pytest.mark.parametrize('kind', ['is_symlink', 'is_junction'])
+def test_linked_input_is_rejected_without_creating_links(replay_module, inputs, monkeypatch, kind):
+    m = replay_module
+    before = file_bytes(m.ROOT)
+    # OS 권한 없이 링크 판별만 대체한다. 실제 링크·junction은 생성하지 않는다.
+    existing = getattr(Path, kind, lambda p: False)
+    monkeypatch.setattr(Path, kind, lambda p: p == inputs['mock_root'] or existing(p), raising=False)
+    with pytest.raises(ValueError, match='linked_path'):
+        m.run_synth_replay(**inputs)
+    assert file_bytes(m.ROOT) == before
