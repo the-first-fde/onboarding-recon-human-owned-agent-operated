@@ -25,13 +25,13 @@ git config core.hooksPath .githooks   # pre-commit: 개인정보 패턴 · data/
 ```
 
 - 첫 줄: `[이슈ID] 무엇을` (한국어 가능, 50자 안팎)
-- 문서만 고치면 `[docs]`, 레포 설정은 `[chore]`
+- 문서 · 레포 설정 변경도 이슈 ID 를 붙인다: `[이슈ID][docs] 무엇을`, `[이슈ID][chore] 무엇을`. 이슈가 없으면 먼저 만든다 (`[docs]` · `[chore]` 단독은 v1 관례)
 - Claude Code가 만든 커밋은 끝에 Co-Authored-By 줄을 남긴다.
 
 ## 4. PR
 
 - 작은 PR. 이슈 하나 = PR 하나가 기본. PR 본문에 `Refs #N`.
-- 리뷰: v2 는 1인 개발이라 구현과 분리된 독립 리뷰(별도 세션의 리뷰 에이전트, `development_principles.md` 7절)를 받고 레포 소유자가 머지한다. v1 은 상대방 1명이 리뷰했다.
+- 리뷰: v2 는 에이전트 계정이 PR 을 올리고 레포 소유자(사람)가 리뷰 · approve · 머지한다. 구현과 분리된 독립 리뷰(`development_principles.md` 7절) 결과도 PR 본문에 적는다. main 은 사람 approve · CI · SonarCloud 통과 없이는 머지되지 않는다. v1 은 상대방 1명이 리뷰했다.
 - PR 설명 틀:
 
 ```markdown
