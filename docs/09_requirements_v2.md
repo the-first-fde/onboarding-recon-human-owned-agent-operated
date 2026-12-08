@@ -9,9 +9,9 @@ v2.0 은 v1(제출본, main `a1e64fa`)을 버리지 않고 이어서 만든다. 
 
 | ID | 자료 | 위치 | 공개 |
 |---|---|---|---|
-| SRC-01 | 1차 인터뷰 요지 (11-23) | `docs/06_interview_insights.md` 1절 | 요지만 |
-| SRC-02 | 2차 인터뷰 요지 · 문제 재정의 (11-30) | `docs/06_interview_insights.md` 3절, `docs/00_overview.md` 2절 | 요지만 |
-| SRC-03 | 데이터팩 v3.1 사례: 08-27 총무 절차 공지 → 09-03 양식 반영 (7일, 공지 스페이스 접근 없음) | 데이터팩 04 변경기록, `docs/00_overview.md` 2절 | 문서 번호만 |
+| SRC-01 | 1차 인터뷰 요지 (11-23) | v1 [`docs/06_interview_insights.md`](https://github.com/the-first-fde/hr-recon-agent/blob/a1e64fa/docs/06_interview_insights.md) 1절 | 요지만 |
+| SRC-02 | 2차 인터뷰 요지 · 문제 재정의 (11-30) | v1 [`docs/06_interview_insights.md`](https://github.com/the-first-fde/hr-recon-agent/blob/a1e64fa/docs/06_interview_insights.md) 3절, v1 [`docs/00_overview.md`](https://github.com/the-first-fde/hr-recon-agent/blob/a1e64fa/docs/00_overview.md) 2절 | 요지만 |
+| SRC-03 | 데이터팩 v3.1 사례: 08-27 총무 절차 공지 → 09-03 양식 반영 (7일, 공지 스페이스 접근 없음) | 데이터팩 04 변경기록, v1 [`docs/00_overview.md`](https://github.com/the-first-fde/hr-recon-agent/blob/a1e64fa/docs/00_overview.md) 2절 | 문서 번호만 |
 | SRC-04 | 데이터팩 v3.2 사례: 11-18 전사 보안 수칙 → 고칠 곳 7 · 소급 2명 · 기한 11-25 | 보충 13 2-2, `docs/08_integration.md` 6절 | 기준값만 |
 | SRC-05 | 규정 페이지끼리 값이 다른 사례 (화면 잠금 5분 ↔ 10분 등) | 보충 08 개정이력 6절, `docs/08_integration.md` 6절 | 요지만 |
 | SRC-06 | v1 측정: 상태 대사 54/56, 최신화 11-23 3/10 · 0/3 · 3/10 (main `8b30c2f`) | `docs/05_evaluation.md` 3절 · 6절 | 공개 |

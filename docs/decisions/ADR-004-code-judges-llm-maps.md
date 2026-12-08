@@ -1,6 +1,7 @@
 # ADR-004. 판정은 코드, LLM은 문장 연결만
 
 - 상태: 결정됨 · 2026-11-27
+- v2: 유효 (새 ADR 이 대체한 결정 없음) · v1 출처 [v1 `a1e64fa` 판](https://github.com/the-first-fde/hr-recon-agent/blob/a1e64fa/docs/decisions/ADR-004-code-judges-llm-maps.md)
 - 보완: ADR-007 (2026-11-30) — 최신화에서 LLM이 관련 문서 · 문단 후보 찾기와 수정 초안 문구까지 한다. 판정은 여전히 코드
 
 ## 맥락

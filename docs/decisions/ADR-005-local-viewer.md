@@ -1,6 +1,7 @@
 # ADR-005. 웹 화면은 로컬 뷰어로, 읽기만
 
 - 상태: **결정됨** · 2026-11-30 (#3 리뷰에서 이종은 동의 · Streamlit 선택)
+- v2: 유효 (대체된 결정은 「대체」 줄) · v1 출처 [v1 `a1e64fa` 판](https://github.com/the-first-fde/hr-recon-agent/blob/a1e64fa/docs/decisions/ADR-005-local-viewer.md)
 - 관련: ADR-002 (승인 후 반영) · ADR-003 (서버 없음) · docs/07_output_contract.md
 - 대체: 2026-12-07 — 결정 3(승인 버튼 범위 밖) · 5(Streamlit)는 ADR-009 가 바꾼다. 로컬 전용 · 화면은 판정하지 않음 · 노션 · 시트에 쓰지 않음은 그대로
 - 보완: 2026-11-30 — 아래 맥락의 데모 장면(09-03 ON-38 체크 제안)은 개인 메시지 제외(S4)로 쓰지 않는다. 데모는 최신화 시연(BACKLOG E5-03 · E8-07)으로 바뀌었다. 「읽기만 한다」는 결정은 그대로이고 ADR-006 과도 맞는다

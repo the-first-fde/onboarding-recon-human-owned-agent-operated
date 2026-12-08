@@ -16,7 +16,6 @@ onboarding-recon-human-owned-agent-operated/
 │  ├─ decisions/              ADR. 한 번 결정하면 고치지 않고 새 ADR로 뒤집는다
 │  └─ samples/                계약 예시 파일 (작은 JSON). 실행 결과는 넣지 않는다. freshness/<날짜>/ 는 scripts/build_freshness_samples.py 로 만든다
 ├─ conventions/               팀 작업 규칙 (이 문서 포함)
-├─ backlog/                   BACKLOG.md 하나 (v1 이력. v2 작업은 GitHub Issues)
 ├─ rules/                     판정 엔진의 입력 규칙 (YAML)
 ├─ prompts/                   LLM 프롬프트. 파일 하나 = 프롬프트 한 버전
 ├─ src/recon/                 에이전트 코드 (패키지)
@@ -34,7 +33,7 @@ onboarding-recon-human-owned-agent-operated/
 │  ├─ ground_truth/           정답 CSV
 │  └─ knowledge/              업무 지식 (정책 · 절차 · 양식 판). 데이터팩 파생
 ├─ out/                       ⚠ 로컬 전용. 실행 결과
-└─ submission/                제출물 초안 · 최종본 (데이터 원문 금지)
+└─ legacy/                    ⚠ 로컬 전용(Git 제외). v1 이력 문서 사본. 추적은 v1 레포 고정 커밋 링크 (README 「v1 이력 문서」)
 ```
 
 ## 2. 금지
@@ -59,7 +58,6 @@ onboarding-recon-human-owned-agent-operated/
 | Python | `snake_case.py`, 패키지 `recon` | `src/recon/deadlines.py` |
 | 테스트 | `tests/test_{모듈}.py` | `tests/test_deadlines.py` |
 | 데이터 (로컬) | `{케이스}_{기준일}.{ext}` | `chae_daon_2026-11-23.csv` |
-| 제출물 | 주최 측 규칙 `{팀명}_{이름}` | `submission/더퍼스트_박정현.md` |
 
 ## 4. 언어
 

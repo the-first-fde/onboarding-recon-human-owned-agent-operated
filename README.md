@@ -2,13 +2,13 @@
 
 > **Human-owned · Agent-operated · System-validated.** 사람이 규칙 · 계약 · 원본 수정과 승인을 갖고, 에이전트가 반복 작업을 맡고, 결과는 코드 · 테스트 · 스키마로 검증한다 ([`conventions/development_principles.md`](conventions/development_principles.md) 1절).
 
-이 레포는 v2.0 개인 개발 레포다. v1(팀 제출본, 2026-12-03)은 [the-first-fde/hr-recon-agent](https://github.com/the-first-fde/hr-recon-agent) 에 그대로 있고, 이 레포는 그 main 이력을 이어받았다. v1 기여: 박정현 · 이종은 · 윤예빈. `docs/00` ~ `08` · `backlog/BACKLOG.md` 에 적힌 이슈 · PR 번호는 v1 레포 기준이다.
+이 레포는 v2.0 개인 개발 레포다. v1(팀 제출본, 2026-12-03)은 [the-first-fde/hr-recon-agent](https://github.com/the-first-fde/hr-recon-agent) 에 그대로 있고, 이 레포는 그 main 이력을 이어받았다. v1 기여: 박정현 · 이종은 · 윤예빈. `docs/01` ~ `08` · ADR-001 ~ 008 에 적힌 이슈 · PR 번호와 「BACKLOG Exx」는 v1 레포 기준이다. v1 이력 문서(개요 · 인터뷰 요지 · 백로그 · 제출물)는 이 레포에 두지 않고 아래 「v1 이력 문서」의 고정 커밋 링크로 본다.
 
 > **파파라치 에이전트.** 규칙이 바뀌면 그 규칙이 들어간 온보딩 문서와 지금 온보딩 중인 사람을 근거와 함께 찾아 수정 초안을 내고, 사람이 고친 뒤에는 제대로 반영됐는지 끝까지 확인하는 **대사(reconciliation) 에이전트**. 체크박스 대신 메일 · 챗 스페이스 · 캘린더 · 노션 · 드라이브의 실제 흔적을 본다.
 
-코드프레소 HR AX 과제에서 시작했다. 처음 왔다면 이 파일 → [`docs/00_overview.md`](docs/00_overview.md) → [`docs/09_requirements_v2.md`](docs/09_requirements_v2.md) 순서로 읽고, 작업은 GitHub Issues(v2.0 M0 ~ M3)에서 본다.
+코드프레소 HR AX 과제에서 시작했다. 처음 왔다면 이 파일 → [`docs/09_requirements_v2.md`](docs/09_requirements_v2.md) → [`docs/02_status_model.md`](docs/02_status_model.md) 순서로 읽고, 작업은 GitHub Issues(v2.0 M0 ~ M3)에서 본다.
 
-**2차 인터뷰(2026-11-30) 뒤 방향:** 담당자는 업무를 거의 빠뜨리지 않고 확인은 하루 5분이면 된다. 시간이 드는 곳은 **바뀐 규칙을 여러 문서에 손으로 옮기는 최신화**다. 그래서 중심을 「업무 누락 탐지」에서 「자료 최신화 대사」로 옮겼다. 판정 엔진(증거 대사)은 그대로 쓰고, 기대 상태를 「최신 규칙」, 실제 상태를 「지금 문서」로 바꿔 본다 (ADR-006 · ADR-007 · BACKLOG E8).
+**2차 인터뷰(2026-11-30) 뒤 방향:** 담당자는 업무를 거의 빠뜨리지 않고 확인은 하루 5분이면 된다. 시간이 드는 곳은 **바뀐 규칙을 여러 문서에 손으로 옮기는 최신화**다. 그래서 중심을 「업무 누락 탐지」에서 「자료 최신화 대사」로 옮겼다. 판정 엔진(증거 대사)은 그대로 쓰고, 기대 상태를 「최신 규칙」, 실제 상태를 「지금 문서」로 바꿔 본다 (ADR-006 · ADR-007 · v1 BACKLOG E8).
 
 ## 30초 그림
 
@@ -53,13 +53,12 @@ flowchart LR
 
 | 알고 싶은 것 | 문서 |
 |---|---|
-| 왜 · 무엇을 · 용어 | [`docs/00_overview.md`](docs/00_overview.md) |
+| 왜 · 무엇을 (v2 문제 재정의) | [`docs/09_requirements_v2.md`](docs/09_requirements_v2.md) 2절 |
 | 구조와 코드/LLM 분담 | [`docs/01_architecture.md`](docs/01_architecture.md) |
 | 상태 판정 규칙과 쓰기 권한 | [`docs/02_status_model.md`](docs/02_status_model.md) |
 | 56개 항목을 어떤 채널로 확인하나 | [`docs/03_evidence_map.md`](docs/03_evidence_map.md) |
 | 보안 가드레일 | [`docs/04_security.md`](docs/04_security.md) |
 | 리플레이 평가와 지표 | [`docs/05_evaluation.md`](docs/05_evaluation.md) |
-| 인사 담당자 인터뷰에서 얻은 것 (1차 · 2차) | [`docs/06_interview_insights.md`](docs/06_interview_insights.md) |
 | 백엔드 ↔ 프론트 출력 형식 (status.json · 최신화 freshness.json) | [`docs/07_output_contract.md`](docs/07_output_contract.md) |
 | 각자 만든 것을 붙이는 지점 · 첫 결합 | [`docs/08_integration.md`](docs/08_integration.md) |
 | v2 요구사항 · RTM · 검증 계획 | [`docs/09_requirements_v2.md`](docs/09_requirements_v2.md) |
@@ -70,7 +69,20 @@ flowchart LR
 | 증거 규칙 · 프롬프트 작성법 | [`conventions/agent_authoring.md`](conventions/agent_authoring.md) |
 | 브랜치 · 커밋 · PR | [`conventions/git_workflow.md`](conventions/git_workflow.md) |
 | 개발 원칙 · DoR/DoD · 독립 리뷰 · 작업 기준 | [`conventions/development_principles.md`](conventions/development_principles.md) |
-| 누가 무엇을 언제까지 | v2: GitHub Issues (v2.0 M0 ~ M3) · v1 이력: [`backlog/BACKLOG.md`](backlog/BACKLOG.md) |
+| 누가 무엇을 언제까지 | v2: GitHub Issues (v2.0 M0 ~ M3) · v1 이력: 아래 「v1 이력 문서」 |
+
+`docs/01` ~ `08` · ADR-001 ~ 008 은 v1 에서 이어받아 v2 에서도 지키는 문서다. 각 문서 머리에 유효 상태 · v1 출처 · 새 ADR 이 대체한 조항을 적었다.
+
+### v1 이력 문서 (이 레포에 없음)
+
+v1 에서만 쓰던 이력 문서는 v2 레포에 두지 않는다 (#50). v1 레포 고정 커밋 `a1e64fa` 판으로 본다.
+
+| 문서 | 무엇 |
+|---|---|
+| [`docs/00_overview.md`](https://github.com/the-first-fde/hr-recon-agent/blob/a1e64fa/docs/00_overview.md) | v1 개요 · 범위 · 용어 (v2 문제 재정의는 docs/09 2절) |
+| [`docs/06_interview_insights.md`](https://github.com/the-first-fde/hr-recon-agent/blob/a1e64fa/docs/06_interview_insights.md) | 1차 · 2차 인터뷰 요지 (docs/09 SRC-01 · 02) |
+| [`backlog/BACKLOG.md`](https://github.com/the-first-fde/hr-recon-agent/blob/a1e64fa/backlog/BACKLOG.md) | v1 작업 이력 E0 ~ E8 |
+| [`submission/`](https://github.com/the-first-fde/hr-recon-agent/blob/a1e64fa/submission) | v1 제출물 초안 · 영상 대본 |
 
 ## 빠른 시작
 

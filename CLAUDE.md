@@ -1,8 +1,8 @@
 # CLAUDE.md — 이 레포에서 Claude Code가 지킬 규칙
 
-이 레포는 **온보딩 대사(reconciliation) 에이전트**(파파라치 에이전트)입니다. 체크박스 대신 메일 · 챗 스페이스 · 캘린더 · 노션 · 드라이브의 흔적으로 온보딩 항목(ON-01~56) 상태를 판정합니다. 2차 인터뷰(11-30) 뒤 중심은 **자료 최신화 대사**입니다 — 바뀐 규칙의 영향 위치 · 소급 대상을 찾아 초안을 내고 반영을 확인합니다 (ADR-006 · ADR-007 · BACKLOG E8).
+이 레포는 **온보딩 대사(reconciliation) 에이전트**(파파라치 에이전트)입니다. 체크박스 대신 메일 · 챗 스페이스 · 캘린더 · 노션 · 드라이브의 흔적으로 온보딩 항목(ON-01~56) 상태를 판정합니다. 2차 인터뷰(11-30) 뒤 중심은 **자료 최신화 대사**입니다 — 바뀐 규칙의 영향 위치 · 소급 대상을 찾아 초안을 내고 반영을 확인합니다 (ADR-006 · ADR-007 · v1 BACKLOG E8).
 
-작업 전에 읽을 것: `docs/00_overview.md` → `docs/02_status_model.md` → `conventions/agent_authoring.md`. 모듈이 만나는 곳(이벤트 · 규칙 · 출력)을 건드리면 `docs/07_output_contract.md` · `docs/08_integration.md` 도.
+작업 전에 읽을 것: `docs/09_requirements_v2.md` → `docs/02_status_model.md` → `conventions/agent_authoring.md`. 모듈이 만나는 곳(이벤트 · 규칙 · 출력)을 건드리면 `docs/07_output_contract.md` · `docs/08_integration.md` 도.
 
 ## 절대 규칙
 
@@ -18,14 +18,14 @@
 
 ## 작업 방식
 
-- 이슈 ID(`E12-02` 등)가 있는 작업만 한다. v2(E9~) 작업 기준은 GitHub Issues 이고, 없으면 이슈를 먼저 만든다. `backlog/BACKLOG.md` 는 v1(E0~E8) 이력이다.
+- 이슈 ID(`E12-02` 등)가 있는 작업만 한다. v2(E9~) 작업 기준은 GitHub Issues 이고, 없으면 이슈를 먼저 만든다. v1(E0~E8) 이력은 v1 레포의 `backlog/BACKLOG.md` 다 (README 「v1 이력 문서」).
 - 작업 절차 · DoR · DoD · 독립 리뷰는 `conventions/development_principles.md`.
 - 브랜치 · 커밋 규칙은 `conventions/git_workflow.md`.
 - 새 폴더를 만들기 전에 `conventions/directory_rules.md` 를 고친다.
 - 문서는 한국어, 코드 · 식별자 · 커밋 접두어는 영어.
 - 날짜는 `YYYY-MM-DD`, 시간대는 KST(+09:00).
 
-## 용어 (헷갈리면 docs/00_overview.md 5절)
+## 용어 (v1 개요 5절 원문은 README 「v1 이력 문서」)
 
 - **증거(evidence)**: 항목이 끝났음을 보여 주는 흔적 하나. 채널 · 참조 ID · 시각을 가진다.
 - **체크 제안**: 증거는 있는데 체크박스가 비어 있는 상태. 데이터팩의 「다시 확인 후 완료」를 미리 잡은 것.

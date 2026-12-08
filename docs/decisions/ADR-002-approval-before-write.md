@@ -1,6 +1,7 @@
 # ADR-002. 원래 체크리스트는 승인 후 반영
 
 - 상태: 결정됨 · 2026-11-27
+- v2: 유효 (새 ADR 이 대체한 결정 없음) · v1 출처 [v1 `a1e64fa` 판](https://github.com/the-first-fde/hr-recon-agent/blob/a1e64fa/docs/decisions/ADR-002-approval-before-write.md)
 - 보완: ADR-006 (2026-11-30) — 노션 원본 문서(양식 · 안내 · 규정 · 입사자 페이지)에는 쓰지 않는다. 체크박스 승인 반영은 그대로
 
 ## 맥락

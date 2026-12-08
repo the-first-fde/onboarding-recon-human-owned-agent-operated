@@ -1,6 +1,7 @@
 # ADR-003. 서버 없이, 이미 연결된 도구만
 
 - 상태: 결정됨 · 2026-11-27
+- v2: 유효 (대체된 결정은 「대체」 줄) · v1 출처 [v1 `a1e64fa` 판](https://github.com/the-first-fde/hr-recon-agent/blob/a1e64fa/docs/decisions/ADR-003-no-server.md)
 - 대체: 화면 · API 부분은 ADR-008 · ADR-009, 저장소는 ADR-010 (로컬 DB 컨테이너). 루프백 · 외부 배포 없음 · 이미 연결된 도구 우선은 그대로
 
 ## 맥락

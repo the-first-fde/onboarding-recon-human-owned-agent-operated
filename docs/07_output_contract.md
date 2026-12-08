@@ -1,5 +1,9 @@
 # 07. 출력 계약 — 백엔드 ↔ 프론트 (status.json · freshness.json)
 
+> **v2 상태: 유효** — v1 에서 이어받아 v2 에서도 지키는 문서다. v1 출처: [v1 `a1e64fa` 판](https://github.com/the-first-fde/hr-recon-agent/blob/a1e64fa/docs/07_output_contract.md). 이 문서의 이슈 · PR 번호(#N)와 「BACKLOG Exx」는 v1 레포 기준이다.
+>
+> 일부 대체: 화면 기술(이 문서의 Streamlit 서술)은 ADR-009 가 바꾼다. 화면의 쓰기 범위는 ADR-009 결정 3 이다. 파일 계약(필드 · 형식)은 그대로다. 예정된 변경: 9절 검토 결정의 값 · 저장 위치는 ADR-010 에 따라 E13-04 · E13-06 에서 바뀐다.
+
 - 상태: **확정** (2026-11-30, #3 리뷰에서 이종은 승인 · 8절 세 가지 합의 반영). 바꿀 때는 5절 3을 따른다.
 - 9절 `freshness.json` 은 **제안** (E8-02, 2026-11-30). 12-01 첫 통합 전에 이종은 리뷰로 확정한다.
 - 예시 파일: [`docs/samples/status.sample.json`](samples/status.sample.json) — 채다온 09-03 18:00 기준, 항목 4개 · [`docs/samples/freshness/`](samples/freshness/) — v3.2 를 11-18 · 11-19 · 11-23 세 날짜로 (9절)

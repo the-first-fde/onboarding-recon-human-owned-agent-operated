@@ -128,6 +128,6 @@ v2.0 부터 사람과 AI 에이전트가 함께 개발한다. 이 문서는 누�
 | v2 작업 · 상태 · 담당 · 의존 | **GitHub Issues** (마일스톤 v2.0 M0 ~ M3, Project 「HR AX」) |
 | v2 요구사항 · RTM | `docs/09_requirements_v2.md` |
 | 결정 | `docs/decisions/` ADR |
-| v1 작업 이력 · 다음 단계 메모 | `backlog/BACKLOG.md` (E0 ~ E8, 더 늘리지 않는다) |
+| v1 작업 이력 · 다음 단계 메모 | v1 레포 `backlog/BACKLOG.md` (E0 ~ E8, 이 레포에 두지 않는다 · README 「v1 이력 문서」) |
 
 같은 내용을 두 곳에 쓰지 않는다. 이슈 본문이 기준이고, 문서는 이슈를 링크한다.

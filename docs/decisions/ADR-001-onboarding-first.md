@@ -1,6 +1,7 @@
 # ADR-001. 온보딩부터, 대사(확인)부터
 
 - 상태: 결정됨 · 2026-11-27
+- v2: 유효 (새 ADR 이 대체한 결정 없음) · v1 출처 [v1 `a1e64fa` 판](https://github.com/the-first-fde/hr-recon-agent/blob/a1e64fa/docs/decisions/ADR-001-onboarding-first.md)
 - 결정한 사람: 박정현 · 이종은
 
 ## 맥락
