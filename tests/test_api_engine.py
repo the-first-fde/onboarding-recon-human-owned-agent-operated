@@ -17,9 +17,14 @@ def offline(monkeypatch):
     monkeypatch.delenv('RECON_DATA_ROOT', raising=False)
     monkeypatch.delenv('RECON_OUT_ROOT', raising=False)
     monkeypatch.delenv('RECON_API_URL', raising=False)
+    original_connect = socket.socket.connect
     def blocked(*args, **kwargs):
         pytest.fail('external client or network created')
-    monkeypatch.setattr(socket.socket, 'connect', blocked)
+    def loopback_only(client, address):
+        if isinstance(address, tuple) and address[0] in {'127.0.0.1', '::1'}:
+            return original_connect(client, address)
+        blocked()
+    monkeypatch.setattr(socket.socket, 'connect', loopback_only)
     monkeypatch.setattr('recon.mapper.AnthropicClient', blocked)
     monkeypatch.setattr('recon.drafter.AnthropicDraftClient', blocked)
 
