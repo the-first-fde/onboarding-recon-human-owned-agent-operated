@@ -56,7 +56,7 @@ def test_fresh_interpreter_import(module):
     env = dict(os.environ, PYTHONPATH=os.pathsep.join((str(root / "src"), str(root))))
     result = subprocess.run(
         [sys.executable, "-c", f"import {module}"], cwd=root, env=env,
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, encoding='utf-8', timeout=30,
     )
     assert result.returncode == 0, result.stderr
 
