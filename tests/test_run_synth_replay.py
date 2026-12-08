@@ -473,3 +473,65 @@ def test_linked_input_is_rejected_without_creating_links(replay_module, inputs, 
     with pytest.raises(ValueError, match='linked_path'):
         m.run_synth_replay(**inputs)
     assert file_bytes(m.ROOT) == before
+
+
+def assert_alias_rejected(m, inputs, monkeypatch, alias, operation, relation):
+    source = inputs['mock_root']/'dev'/'A01'
+    alias_case = alias/'dev'/'A01'
+    target = alias_case if relation == 'same' else alias_case.parent if relation == 'parent' else alias_case/'results'
+    before = file_bytes(m.ROOT)
+    monkeypatch.setattr(m, 'load_knowledge', lambda *a: pytest.fail('loaded before physical collision check'))
+    with pytest.raises(ValueError, match='replay_path_overlap'):
+        if operation == 'run':
+            m.run_synth_replay(**{**inputs, 'out': target})
+        else:
+            m._remove_result(target, protected=(source,))
+    assert file_bytes(m.ROOT) == before
+
+
+@pytest.mark.parametrize('operation', ['run', 'remove'])
+@pytest.mark.parametrize('relation', ['same', 'parent', 'child'])
+def test_real_case_insensitive_alias_preserves_inputs(replay_module, inputs, monkeypatch, operation, relation):
+    import os
+    source = inputs['mock_root']
+    (source/'dev'/'A01'/'events.jsonl').write_text('{}\n', encoding='utf-8', newline='\n')
+    alias = source.with_name(source.name.upper())
+    if not alias.exists() or not os.path.samefile(source, alias):
+        pytest.skip('filesystem distinguishes case; simulated identity test covers this OS')
+    assert_alias_rejected(replay_module, inputs, monkeypatch, alias, operation, relation)
+
+
+@pytest.fixture
+def physical_alias(inputs, monkeypatch):
+    import os
+    source = inputs['mock_root']
+    alias = source.parent/'other_mock'
+    for root in (source, alias):
+        (root/'dev'/'A01').mkdir(parents=True, exist_ok=True)
+        (root/'dev'/'A01'/'events.jsonl').write_text('{}\n', encoding='utf-8', newline='\n')
+    original = os.path.samefile
+    def samefile(first, second):
+        def canonical(path):
+            path = Path(path)
+            return source/path.relative_to(alias) if path.is_relative_to(alias) else path
+        return original(canonical(first), canonical(second))
+    monkeypatch.setattr(os.path, 'samefile', samefile)
+    return alias
+
+
+@pytest.mark.parametrize('operation', ['run', 'remove'])
+@pytest.mark.parametrize('relation', ['same', 'parent', 'child'])
+def test_simulated_physical_alias_preserves_inputs(replay_module, inputs, monkeypatch, physical_alias, operation, relation):
+    assert_alias_rejected(replay_module, inputs, monkeypatch, physical_alias, operation, relation)
+
+
+def test_missing_paths_use_physical_existing_ancestor(replay_module, inputs, physical_alias):
+    m = replay_module
+    before = file_bytes(m.ROOT)
+    with pytest.raises(ValueError, match='replay_path_overlap'):
+        m._protect_outputs((physical_alias/'future'/'results',), (inputs['mock_root']/'future',))
+    assert file_bytes(m.ROOT) == before
+
+
+def test_missing_siblings_with_same_physical_ancestor_are_disjoint(replay_module, inputs, physical_alias):
+    replay_module._protect_outputs((physical_alias/'future-output',), (inputs['mock_root']/'future-input',))

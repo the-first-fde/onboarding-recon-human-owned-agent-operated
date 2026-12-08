@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -54,12 +55,26 @@ def _fixed_protected_paths():
     return paths
 
 
+def _physically_contains(parent, child):
+    """기존 상위의 파일 ID와 미생성 경로의 나머지 부분으로 포함 관계를 검사한다."""
+    anchor = parent
+    while not anchor.exists():
+        anchor = anchor.parent
+    remaining = parent.relative_to(anchor).parts
+    for candidate in (child, *child.parents):
+        if candidate.exists() and os.path.samefile(anchor, candidate):
+            suffix = child.relative_to(candidate).parts
+            return suffix[:len(remaining)] == remaining
+    return False
+
+
 def _protect_outputs(outputs, protected):
     sources = [_inside(p, ROOT/'data', ROOT/'out') for p in protected]
     sources.extend(_fixed_protected_paths())
     for output in outputs:
         target = _inside(output, ROOT/'data', ROOT/'out')
-        if any(target == p or target in p.parents or p in target.parents for p in sources):
+        if any(_physically_contains(p, target) or _physically_contains(target, p)
+               or target == p or target in p.parents or p in target.parents for p in sources):
             raise ValueError('replay_path_overlap')
 
 
