@@ -68,7 +68,7 @@ v2.0 부터 사람과 AI 에이전트가 함께 개발한다. 이 문서는 누�
 | LLM 출력 스키마 | 후보 밖 · 형식 오류 출력 | `MappingResult` 등 Pydantic 모델 (agent_authoring 4절) |
 | 실행 조건 기록 | 기능 검증 결과를 측정으로 오인 | `run.json` `limits`, 채점기의 「측정 아님」 표시 (docs/05) |
 | 스킬 | 반복 절차의 일관성 | `.claude/skills/add-evidence-rule`, `run-replay` |
-| CI | 테스트 실패 · 계약 어긋남 · 개인정보 파일 머지 | `.github/workflows/ci.yml` — PR 마다 pytest(macOS · Linux · Windows) · 스키마 · 개인정보 검사 (E15-07) |
+| CI | 테스트 실패 · 계약 어긋남 · 개인정보 파일 머지 | `.github/workflows/ci.yml` — PR 마다 pytest(Linux · Windows, Python 3.12) · 스키마 · 개인정보 검사 (E15-07 · E15-08). macOS 는 아래 DoD 의 로컬 전체 테스트로 확인 |
 | 정적 분석 · 커버리지 게이트 | 품질 · 보안 이슈, 새 코드 커버리지 부족 | CI 의 커버리지 job 이 SonarCloud 로 올리고 PR 체크 「SonarCloud Code Analysis」로 판정 (`sonar-project.properties`) |
 | main 보호 규칙 | 승인 · 체크 없는 머지, 강제 push | PR 필수 · 사람 approve 1개(마지막 push 뒤) · 필수 체크 통과 · 리뷰 대화 해결 |
 
@@ -98,7 +98,7 @@ v2.0 부터 사람과 AI 에이전트가 함께 개발한다. 이 문서는 누�
 **DoD — 완료 조건**
 
 - [ ] 수용 기준마다 PASS · FAIL · NOT RUN · N/A 와 증거(명령 · 결과)를 PR 에 적었다
-- [ ] 새 테스트와 기존 회귀 테스트가 통과한다 (`pytest`)
+- [ ] 새 테스트와 기존 회귀 테스트가 통과한다 (`pytest`). CI 에 macOS 가 없으므로 push 전에 macOS 로컬에서 전체 테스트를 돌리고 결과(통과 · 건너뜀 수)를 PR 에 적는다
 - [ ] 독립 리뷰를 받았고 P0 · P1 지적을 해결했다
 - [ ] 보안 · 개인정보 확인: `data/` · `out/` 파일 없음, 허용 목록 밖 속성 없음
 - [ ] 계약을 바꿨다면 07 · 스키마 · 샘플을 같은 PR 에서 고쳤다 (CLAUDE.md 절대 규칙 8)
