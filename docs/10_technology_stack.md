@@ -17,7 +17,7 @@ v2 의 기본 스택과 고정 버전, 그리고 v1(main `a1e64fa`)에서 무엇
 | 추적 | 선택형 LangSmith (`tracing.py`) | 04 S3 · S10 | **개선**. 안전 trace · 비용 · 지연 (E15-03) |
 | 평가 | `eval/replay.py` · `score.py` · `freshness_score.py`, `run.json limits` | 05 | **재사용**. v2 기준선 05 7절 |
 | 하네스 | 경로 가드 훅 · pre-commit · `pii_scan.py` · 계약 테스트 · 스킬 | conventions/development_principles.md 4절 | **재사용** |
-| 테스트 | `tests/` 테스트 파일 64개, 3548 통과 (a1e64fa, docs/05 7절 · E15-01 #174 에서 추가) | — | **재사용** + DB · 그래프 · API · E2E 추가 (E15-04 · 05) |
+| 테스트 | `tests/` 테스트 파일 64개, 3548 통과 (a1e64fa, docs/05 7절 · E15-01 에서 추가) | — | **재사용** + DB · 그래프 · API · E2E 추가 (E15-04 · 05) |
 
 ### 기존 결정과의 관계
 
@@ -43,13 +43,13 @@ v1 이력(BACKLOG E0 ~ E8)과 병합 PR 은 그대로 두고, v2 이슈가 재�
 | 언어 | Python | 3.11 이상 (기준 환경 3.12.4) | 기존 | — |
 | 도메인 계약 | Pydantic · PyYAML | 2.14.4 · 6.0.4 | 기존 | ADR-004 |
 | API | FastAPI · uvicorn | 0.165.1 · 0.55.0 | 기존 | ADR-008 |
-| DB | PostgreSQL + pgvector (Docker 이미지 `pgvector/pgvector:0.8.7-pg18-trixie`) | PostgreSQL 18 · pgvector 0.8.7 | E11-01 #147 | ADR-010 |
+| DB | PostgreSQL + pgvector (Docker 이미지 `pgvector/pgvector:0.8.7-pg18-trixie`) | PostgreSQL 18 · pgvector 0.8.7 | E11-01 #14 | ADR-010 |
 | DB 접근 | SQLAlchemy · Alembic · psycopg(3) · pgvector(Python) | 2.1.10 · 1.20.1 · 3.3.9 · 0.5.1 | E11-01 · 02 | ADR-010 |
 | 워크플로 | LangGraph · langgraph-checkpoint-postgres (+ psycopg-pool 3.2 이상, 체크포인터 의존) | 1.2.25 · 3.2.1 | E13-01 · 02 | ADR-011 |
 | LLM | anthropic · langchain-anthropic (선택) | 2.14.0 · 1.7.13 | 기존 | ADR-004 · 007 |
 | 추적 | LangSmith (선택) | 0.16.5 | 기존 · E15-03 | — |
 | Notion 읽기 | claude-agent-sdk (선택) | 0.2.189 | 기존 | ADR-006 |
-| 화면 | React · TypeScript · Vite · Tailwind CSS (`@tailwindcss/vite`) | 19.3.1 · 7.0.2 · 8.4.1 · 4.3.5 (TypeScript 7 은 생성기 · 린터 호환을 E14-01 에서 확인, 안 맞으면 5 계열) | E14-01 #149 | ADR-009 |
+| 화면 | React · TypeScript · Vite · Tailwind CSS (`@tailwindcss/vite`) | 19.3.1 · 7.0.2 · 8.4.1 · 4.3.5 (TypeScript 7 은 생성기 · 린터 호환을 E14-01 에서 확인, 안 맞으면 5 계열) | E14-01 #16 | ADR-009 |
 | 화면 데이터 | @tanstack/react-query | 5.108.6 | E14-02 | ADR-009 |
 | Node | Node.js LTS | 22.12 이상 (Vite 8 요구), 기준 환경 22.23.1 | E14-01 | ADR-009 |
 | 기존 화면 | Streamlit | 1.68.0 | 기존 (E14-05 까지) | ADR-005 |
