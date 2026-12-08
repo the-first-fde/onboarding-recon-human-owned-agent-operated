@@ -8,7 +8,7 @@ from types import SimpleNamespace as N
 
 import pytest
 
-from test_e1502_expanded import spec, proposal, checkout_tmp_path
+from test_e1502_expanded import spec, proposal, checkout_tmp_path, freeze_test_holdout
 from scripts.build_corpus_manifest import build_corpus_manifest, read_spec
 from scripts.build_expanded_truth import build_expanded_truth, build_location_truth
 from scripts.build_synth_cases import build_synth_cases
@@ -97,6 +97,7 @@ def test_p2_3_audit_records_hash_and_case_ids(tmp_path,monkeypatch):
     audit=tmp_path/'holdout_access.jsonl';monkeypatch.setattr(es,'HOLDOUT_AUDIT_PATH',audit,raising=False)
     t=build_expanded_truth(spec(),{},split='holdout')
     path=tmp_path/'holdout_truth.json';path.write_text(json.dumps(t),encoding='utf-8',newline='\n')
+    freeze_test_holdout(path)
     es.score_expanded({},path,'holdout',DAY,allow_holdout=True,audit_path=audit)
     records=[json.loads(s) for s in audit.read_text(encoding='utf-8').splitlines()]
     access=next(r for r in records if r['action']=='truth_access')
@@ -210,6 +211,7 @@ def test_p2_3_dev_rejects_mixed_truth_before_loading_runs(monkeypatch):
 def test_p2_3_malformed_truth_access_still_has_a_hash(tmp_path,monkeypatch):
     audit=tmp_path/'holdout_access.jsonl';monkeypatch.setattr(es,'HOLDOUT_AUDIT_PATH',audit)
     path=tmp_path/'invalid.json';path.write_text('SYNTH_SECRET',encoding='utf-8',newline='\n')
+    freeze_test_holdout(path)
     with pytest.raises(ValueError): es.score_expanded({},path,'holdout',DAY,allow_holdout=True,audit_path=audit)
     rows=[json.loads(s) for s in audit.read_text(encoding='utf-8').splitlines()]
     assert rows[-1]['truth_sha256']==hashlib.sha256(path.read_bytes()).hexdigest()

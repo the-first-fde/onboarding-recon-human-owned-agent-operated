@@ -87,13 +87,20 @@ python scripts/build_ground_truth.py    # → ground_truth/chae_daon_2026-11-23.
 ```text
 python -m scripts.build_corpus_manifest --raw-dir "data/raw" --kb-dir "data/knowledge" --out "out/eval/e1502/corpus.json"
 python -m scripts.build_expanded_truth --spec "data/ground_truth/e1502/synth_cases.yaml" --changelog "data/raw/02_온보딩/04_온보딩_체크리스트_변경기록.md" --supplement "data/raw/보충/13_정보변경_함께고칠_문서.md" --original-cases "data/mock/cases.json" --out-dir "out/eval/e1502/truth"
+python -m eval.expanded_score --freeze-holdout --truth "out/eval/e1502/truth/holdout_truth.json" --holdout-input "out/eval/e1502/mock_synth/holdout"
 python -m scripts.build_synth_cases --spec "data/ground_truth/e1502/synth_cases.yaml" --original-events "data/mock/events.jsonl" --signal-refs "05#8-08-1" --split dev --out-dir "out/eval/e1502/mock_synth_with_signal"
 python -m scripts.run_synth_replay --mapper cached --drafter cached --split dev --knowledge "data/knowledge" --data-root "data" --mock-root "out/eval/e1502/mock_synth_with_signal" --out "out/eval/e1502/runs"
 python -m eval.expanded_score --truth "out/eval/e1502/truth/dev_truth.json" --runs "out/eval/e1502/runs_dev.json" --split dev --day 2026-11-18 --out "out/eval/e1502/dev_score_2026-11-18.json"
+python -m eval.expanded_score --truth "out/eval/e1502/truth/expanded_truth.json" --runs "out/eval/e1502/original_runs.json" --split original --day 2026-11-18 --out "out/eval/e1502/original_score_2026-11-18.json"
+python -m eval.location_retrieval_eval --corpus "out/eval/e1502/corpus.json" --truth "out/eval/e1502/truth/location_truth.json" --as-of 2026-11-18 --out "out/eval/e1502/retrieval_day0.json"
 ```
 
 승인한 원본 신호 ref만 복사하며 개인 이벤트·DM은 거부한다. 위 ref는 v3.2 신호이고 v3.1은 판 관측만 평가한다. 합성 입력은 `dev/<case_id>/`별로 분리하며 정답 라벨을 넣지 않는다. 리플레이는 전체 기간·cached 전용이다. `--mock-root`는 split의 상위 폴더 또는 해당 split 폴더이며 split과 경로가 어긋나면 거부한다. holdout 경로는 대소문자와 무관하게 검사하며 `--allow-holdout`이 필수다. 성공은 `--out` 상위의 `runs_dev.json` / `runs_holdout.json`에 split별로 병합한다. `--case-ids` 부분 재실행은 선택하지 않은 성공을 보존하고 같은 케이스의 성공 경로는 교체한다. 이번 실패 케이스는 이전 항목도 제외하고 `<split>_replay_attempts.json`에 남긴다. 독립 비교 실행은 별도 `--out`을 쓴다. 저장 응답이 없거나 `run.json`에 limits가 있으면 측정으로 해석하지 않는다.
 
 채점은 `python -m eval.expanded_score`, 검색 평가는 `python -m eval.location_retrieval_eval`의 `--help`를 참고한다. 원본·합성·split별 결과와 분모를 합치지 않는다. dev 정답은 `truth/dev_truth.json`이며 holdout은 기본 거부한다. 별도 승인 없이 holdout을 실행·채점하지 않는다.
+
+동결 명령은 이미 승인된 holdout 정답·입력 산출물의 해시만 `data/ground_truth/e1502/holdout_manifest.json`에 최초 고정하고 접근을 감사 기록에 남긴다. 라벨 파싱·채점은 하지 않으며 변경된 내용으로 재고정하지 않는다. holdout 채점은 매니페스트와 다르면 거부하고 기록한다. 정답·감사·매니페스트와 겹치는 채점 출력 경로도 거부한다. 구성·해시는 로컬 전용이다.
+
+11-23 평가는 위 채점 명령의 날짜·출력 파일명을 바꿔 별도로 실행한다. `SCORED`는 기능 수치 계산 여부이며 `official_eligible`과 불가 사유를 함께 확인한다. E15-02는 전체 기간 실행의 날짜 스냅샷도 측정한다. drafter가 켜져 있고 채점일이 실행 목록에 있으며 시작일~채점일 날짜·해당 케이스 결과가 빠짐없어야 한다. run.json·전체 기간·케이스 누락·캐시 미스·limits가 있으면 MVP 합격 판단에 쓰지 않는다. 결과의 `scored_day`와 `run_last_day`를 함께 확인한다. v1 freshness_score의 마지막 날 기준은 유지한다. 검색 보고서는 전체 정답 Recall과 문서·앵커가 말뭉치에 있는 정답만의 Recall을 분리한다.
 
 검색은 원본 파일명 메타데이터만 사용하므로 후보·순위가 과소 추정되고 관측일 미상은 누수 미검증이다. 합성 위치 지표는 의도된 N/A이며 퇴사·입사 포기 등은 기존 엔진의 표현 한계가 있다. 한계 상세와 지표 해석은 [평가 문서 8절](../docs/05_evaluation.md#8-확장-정답--검색-평가-e15-02-2026-12-08)을 따른다.

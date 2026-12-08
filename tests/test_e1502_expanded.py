@@ -27,6 +27,14 @@ def checkout_tmp_path(tmp_path_factory, monkeypatch):
     return output
 
 
+def freeze_test_holdout(path):
+    from eval import expanded_score as es
+    folder = path.parent/'holdout'
+    folder.mkdir(exist_ok=True)
+    (folder/'events.jsonl').write_text('{}\n', encoding='utf-8', newline='\n')
+    es.freeze_holdout(path, folder)
+
+
 def spec():
     return {'signals': {'v3.2': {'signal_on': '2026-11-18', 'template_on': '2026-11-19',
                                'items': ['ON-30'], 'retro_due': '2026-11-25'}},
@@ -85,13 +93,16 @@ def test_generators_do_not_depend_on_engine_or_llm():
 def test_holdout_guard_logs_each_authorized_attempt(tmp_path, monkeypatch):
     from eval import expanded_score as es
     truth = build_expanded_truth(spec(), {'changes': [], 'retro': [], 'targets': []}, split='holdout')
+    path = tmp_path/'holdout_truth.json'
+    write_json(path, truth)
+    freeze_test_holdout(path)
     audit = tmp_path/'access.jsonl'
     monkeypatch.setattr(es, 'HOLDOUT_AUDIT_PATH', audit)
     with pytest.raises(PermissionError):
-        score_expanded({}, truth, 'holdout', date(2026, 11, 23), audit_path=audit)
+        score_expanded({}, path, 'holdout', date(2026, 11, 23), audit_path=audit)
     assert not audit.exists()
     for _ in range(2):
-        report = score_expanded({}, truth, 'holdout', date(2026, 11, 23),
+        report = score_expanded({}, path, 'holdout', date(2026, 11, 23),
                                 allow_holdout=True, audit_path=audit)
     records = [json.loads(s) for s in audit.read_text(encoding='utf-8').splitlines()]
     assert sum(r['action'] == 'score_attempt' for r in records) == 2
@@ -192,10 +203,11 @@ def test_holdout_is_audited_even_if_truth_read_fails(tmp_path, monkeypatch):
     from eval import expanded_score as es
     audit = tmp_path/'audit.jsonl'
     monkeypatch.setattr(es, 'HOLDOUT_AUDIT_PATH', audit)
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(ValueError, match='holdout_manifest_mismatch'):
         score_expanded({}, tmp_path/'missing.json', 'holdout', date(2026, 11, 23),
                        allow_holdout=True, audit_path=audit)
-    assert len(audit.read_text(encoding='utf-8').splitlines()) == 1
+    rows = [json.loads(s) for s in audit.read_text(encoding='utf-8').splitlines()]
+    assert [r['action'] for r in rows] == ['score_attempt', 'manifest_rejected']
 
 
 def test_unknown_observation_cannot_be_reported_as_verified_zero_leak():
