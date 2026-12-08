@@ -34,3 +34,7 @@ uv.lock
 # 뷰어 (ui/)
 ui/node_modules/
 ui/dist/
+
+# 커버리지 산출물 (E15-07)
+.coverage
+coverage.xml

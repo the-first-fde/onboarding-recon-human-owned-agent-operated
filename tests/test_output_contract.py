@@ -33,7 +33,7 @@ def test_contract_values_equal_model_enums():
 
 def test_schemas_are_up_to_date():
     r = subprocess.run([sys.executable, str(ROOT / "scripts" / "export_schemas.py"), "--check"],
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, encoding='utf-8')
     assert r.returncode == 0, r.stderr
 
 
