@@ -1,4 +1,4 @@
-# paparazzi-human-owned-agent-operated
+# onboarding-recon-human-owned-agent-operated
 
 > **Human-owned · Agent-operated · System-validated.** 사람이 규칙 · 계약 · 원본 수정과 승인을 갖고, 에이전트가 반복 작업을 맡고, 결과는 코드 · 테스트 · 스키마로 검증한다 ([`conventions/development_principles.md`](conventions/development_principles.md) 1절).
 
