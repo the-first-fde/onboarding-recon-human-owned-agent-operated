@@ -31,7 +31,7 @@ v1 KMS 는 Markdown + YAML front matter 파일이고, 검색은 메타데이터 
 3. **접근 계층**: SQLAlchemy 2 (Core 중심) + Alembic 마이그레이션 + psycopg 3. 벡터 칸은 `pgvector` Python 패키지로 다룬다. LangChain 벡터스토어 래퍼(`langchain-postgres`)는 쓰지 않는다 — 열람 범위 · 판 필터를 SQL 에서 직접 통제하기 위해서다.
 4. **판정은 DB 가 하지 않는다.** 검색은 후보를 줄 뿐이고, 적용 판 선택 · 고칠지 여부 · 소급은 Python 코드가 정한다 (ADR-004 · 007).
 5. **모델 전 권한 검사와 시점 필터**: 문서 판마다 두 종류의 시각을 따로 둔다.
-   - `observed_at`: 시스템이 그 판을 처음 관측(수집 · 등록)한 시각. E10-02 #17 의 스냅샷 관측 시각이다
+   - `observed_at`: 시스템이 **그 문서의 그 판**을 처음 관측(수집 · 등록)한 시각. E10-02 #17 의 스냅샷 관측 시각이다. 판마다 한 번 정해지면 바꾸지 않는다 — 재색인 · 재가져오기 · 본문 수정 없는 메타데이터 갱신은 `observed_at` 을 건드리지 않는다. 재색인이 이 값을 바꾸면 과거 기준 시각에 미래 판이 보이게 되므로, 변경 시도는 거부하고 테스트로 막는다
    - `effective_from` · `effective_to`: 그 판의 업무상 적용 기간. 소급 적용 판은 `effective_from` 이 `observed_at` 보다 앞설 수 있다
 
    검색 질의는 `access_scope`(llm_allowed) 와 함께 **`observed_at ≤ as_of`** 를 항상 SQL 에 넣는다. 기준 시각에 관측할 수 없던 판은 적용일이 과거라도 후보에 나오지 않는다 — 나중에 등록된 소급 판이 Day-0 검색에 섞이는 것을 막는다 (REQ-08, VS-01). 「그날 적용되는 판」이 필요한 판정 질의는 여기에 `effective_from ≤ as_of < effective_to` 를 더한다. 두 조건은 다른 질문이라 섞지 않는다. 허용 밖 문서는 어떤 질의에도 나오지 않는다 (REQ-09).
