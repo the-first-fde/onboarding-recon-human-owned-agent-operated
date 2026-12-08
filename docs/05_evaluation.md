@@ -273,7 +273,7 @@ python -m eval.freshness_score --run out/v2-baseline/pipeline --day 2026-11-23 -
 | 지표 | 일치 / 정답 | 보류 · 정답 안 | 놓침 | 보류 · 정답 밖 | 확정 오탐 |
 |---|---|---|---|---|---|
 | 고칠 곳 | 9/10 | 0 | 1 (규정 페이지) | 1 | 0 |
-| 소급 대상 | 3/3 (기한 11-25) | 0 | 0 | 0 | 0 |
+| 소급 대상 | 3/3 (기한은 아래 「소급 기한 검증」) | 0 | 0 | 0 | 0 |
 | 반영 확인 | 9/10 | 0 | 1 (규정 페이지) | 0 | 0 |
 
 온보딩 페이지 양식은 정답 자체가 「확인 필요」라 엔진의 확인 필요가 일치로 센다. 정답 밖 보류 1 은 v3.1 의 온보딩 페이지 양식 후보다. 11-19 결과는 11-23 과 같다.
@@ -288,11 +288,37 @@ python -m eval.freshness_score --run out/v2-baseline/pipeline --day 2026-11-23 -
 - 공지 → 첫 후보: v3.2 는 공지 당일(0일).
 - 6절(v1 `8b30c2f`)과 비교하면 마지막 날은 3/10 · 0/3 · 3/10 → 9/10 · 3/3 · 9/10 으로 올랐고, 신호 당일 v3.2 는 정답 안 후보가 2곳으로 같고(ON-24 · ON-47 → ON-30 · ON-24), 후보 전체는 4곳 → 2곳으로 줄었다(정답 밖 ON-03 · 번호 없는 새 항목이 빠짐. 6절의 새 항목 후보가 ON-30 이었는지는 번호가 없어 알 수 없다). 마지막 날 개선은 개정판과 대조하는 부분이 커서 Day-0 개선과 구분해 본다.
 
+### 소급 기한 검증
+
+`eval.freshness_score` 의 소급 채점은 **대상(사람 × 항목) 식별만** 본다 (6절). 정답 파일에 기한이 없어 3/3 은 기한 정확성을 뜻하지 않는다. 기한은 따로 확인한다.
+
+- 기준: v3.2 소급 기한은 규칙 `rules/evidence_rules.yaml` 의 ON-30 · ON-32 `retro_due: 2026-11-25` (데이터팩 04 v3.2 변경 기록에서 옮김, E8-03). v3.1 소급(ON-15)은 `retro_due` 가 없어 정규 기한 계산을 따른다.
+- 출력 대조: 11-23 `freshness.json` 의 소급 대상 중 규칙에 `retro_due` 가 있는 2건의 `due` 가 규칙 값과 같다 (2건 일치, 0건 불일치).
+
+```bash
+python -c "import json,yaml;r={i['id']:str(i.get('retro_due')) for i in yaml.safe_load(open('rules/evidence_rules.yaml',encoding='utf-8'))['items'] if i.get('retro_due')};t=[(x['item_id'],x['due']) for p in json.load(open('out/v2-baseline/pipeline/2026-11-23/freshness.json',encoding='utf-8'))['proposals'] for x in p['retro'] if x['item_id'] in r];print(len(t),'checked',[i for i,d in t if d!=r[i]] or 'match')"
+```
+
+- 계산 규칙: `pytest -q tests/test_conditions.py tests/test_freshness.py -k retro` 51 통과 (소급 기한 우선 · 영업일 보정 안 함 · 잘못된 기한 거부 · 미적용 항목 처리, 합성 입력).
+- 11-18 Day-0 의 ON-30 은 기한 미확정(공지 당일이라 판이 없음)이다. Day-0 기한 정확성은 VM-04b(docs/09 6절)로 따로 본다.
+
 ### 재현성
 
 - 같은 조건으로 두 번 돌린 결과 날짜별 `status.json` · `freshness.json` · `bundle.json` 이 `generated_at` 말고 모두 같다.
 - 매퍼를 끈 실행(`--mapper none`)의 최신화 채점도 같다 (매퍼는 최신화에 영향 없음).
-- 회귀: 같은 커밋에서 `pytest -q -p no:cacheprovider` 3548 통과 · 2 건너뜀 (80초). 패키지 목록은 로컬 `out/v2-baseline/pip_freeze.txt`.
+- 회귀: 같은 커밋에서 `pytest -q -p no:cacheprovider` 3548 통과 · 2 건너뜀 (80초). 패키지 목록은 비공개 매니페스트(아래)에 있다.
+
+### 비공개 기준선 매니페스트
+
+데이터 해시 · 패키지 목록 · 실행 환경은 공개 저장소에 올리지 않는다 (데이터 원본 · 해시 모두 비공개, docs/04). 대신 다른 환경에서도 같은 평가셋인지 확인할 수 있게 위치와 관리 방법을 정한다.
+
+| 항목 | 내용 |
+|---|---|
+| 위치 | 기준선을 만든 로컬 `out/v2-baseline/` (Git 제외). 사본은 소유자의 개인 비공개 저장소에만 둔다. Git · Issue · PR · 외부 모델에 올리지 않는다 |
+| 내용 | `MANIFEST.md`(목차 · 갱신일) · `data_sha256.txt`(`data/mock` · `data/mock/llm_cache` · `data/mock_notion` · `data/mock_normal_notion` · `data/knowledge` · `data/ground_truth` 파일별 SHA-256) · `pip_freeze.txt` · `env.txt`(OS · Python · 커밋) · `timing.txt` · `kb_same.txt`(지식 데이터 재생성 동일) |
+| 같은 평가셋 확인 | 다른 환경(다른 PC · 데이터팩 재배포본)에서 같은 명령으로 해시 목록을 만들어 로컬에서 비교한다. 공개 문서 · PR 에는 「같음 / 다름(파일 수)」만 적는다 |
+| Notion 시연 환경 | Notion 입력은 데이터팩과 같은 내용이지만 파일 해시로는 비교하지 않는다(정규화 결과가 다르다). 같은지는 Notion 상태 대조(E8-28, `eval/notion_status_parity`)의 일치 여부로 판단하고 그 요약만 매니페스트에 적는다 |
+| 갱신 | 데이터팩 · 지식 데이터 · 저장 응답 · 의존성이 바뀌면 새 기준선 폴더를 만들고 이 절에 커밋 · 날짜만 적는다. 이전 폴더는 지우지 않는다 |
 
 ### 캐시와 live 를 나눈다
 
