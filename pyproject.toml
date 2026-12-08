@@ -34,3 +34,5 @@ pythonpath = ["src", "."]
 # CI 커버리지 측정 범위 (E15-07). relative_files 는 SonarCloud 가 경로를 맞추는 데 필요하다
 source = ["src", "eval", "scripts", "ui"]
 relative_files = true
+# 테스트가 subprocess 로 실행하는 스크립트 진입점도 측정한다 (coverage 7.10+)
+patch = ["subprocess"]
