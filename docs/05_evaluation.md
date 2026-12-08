@@ -227,3 +227,112 @@ python -m eval.freshness_score --day 2026-11-23                       # 11-18 ·
 - **정답과 입력이 같은 기록에서 나온다.** 지식 데이터(E8-10)는 데이터팩 02 양식 · 04 변경 기록에서 만들고, 정답도 04 에서 만든다. 양식 판 차이(template_diff)로 고칠 곳을 확정하는 부분은 정답을 거꾸로 읽는 것과 가깝다. 독립적인 측정은 판이 나오기 **전**(v3.2 는 11-18) 결과다. 그날은 판이 없어 7곳이 모두 확인 필요(보류)이므로, `--day 2026-11-18` 로 따로 채점해 「신호 당일에 고칠 곳 후보를 몇 곳 냈나」(보류 수)를 함께 적는다.
 - 정답 JSON · 데이터팩 문장은 `data/` 에만 둔다. 이 문서 · 테스트에는 합성 기록과 공개 샘플만 쓴다.
 - 반영 확인 정답은 양식 판 날짜로 정한다. 실제 노션 수정 시각(보충 14)과는 다를 수 있다.
+
+## 7. v2 기준선 (E15-01, 2026-12-07, main `a1e64fa`)
+
+v2 개선은 모두 이 기준선과 비교한다. v1 최종 측정(6절, main `8b30c2f`) 뒤 E8-30 ~ 34 가 머지된 main 을 같은 데이터 · 같은 저장 응답으로 다시 돌렸다. 신규 LLM 호출은 0 이다.
+
+### 고정 조건
+
+| 항목 | 값 |
+|---|---|
+| 코드 | main `a1e64fa` (#133 머지), 작업 트리 변경 없음 |
+| 데이터 | 데이터팩 `FF_HR과제_데이터팩_20261125` 파생 `data/mock` · `data/knowledge`(5개 문서, `scripts/build_knowledge.py` 재생성 결과와 같음) · 정답 `chae_daon_2026-11-23.csv` · `freshness_truth.json` (해시는 로컬 기록) |
+| 관측 시점 | 리플레이 08-10 ~ 11-23 매일 18:00 KST, 채점 기준 11-23 (Day-0 는 11-18 · 11-19 도) |
+| 규칙 | `evidence_rules v1 · template v3.2`, `rules/derived_docs.yaml` |
+| 모델 · 프롬프트 | 초안 `claude-sonnet-5-5` · `draft_change.v5`, 매퍼 `claude-haiku-5-5` · `map_message.v2`. 모두 저장 응답(`data/mock/llm_cache` 19개: 초안 15 · 매퍼 4, 이번 실행 적중은 매퍼 2). 6절은 13개 · `draft_change.v4` 였다 |
+| 정책 · 보안 | 승인 경로 · 허용 목록은 docs/02 4절 · docs/04 그대로 (판 번호 없음) |
+| 그래프 · 스키마 | 그래프 없음(Python 파이프라인). 출력 계약 `schema_version 1.0` |
+| 실행 환경 | macOS (Darwin 25.6, x86_64) · Python 3.12.4 · pydantic 2.14.4 · PyYAML 6.0.4 · anthropic 2.14.0 · langchain-anthropic 1.7.13 · langsmith 0.16.5 · fastapi 0.165.1 |
+| 실행 조건 | `run.json`: `full_range` · `limits` 없음 · `api_calls 0` · 캐시 적중 2 (매퍼) → **측정** |
+
+재현 명령 (6절과 같고 출력 폴더만 다르다):
+
+```bash
+python -m eval.replay --mapper cached --drafter cached --knowledge data/knowledge --out out/v2-baseline/pipeline
+python -m eval.replay --runner baseline --out out/v2-baseline/baseline
+python -m eval.score --run out/v2-baseline/pipeline --compare out/v2-baseline/baseline --out out/v2-baseline/score.md
+python -m eval.freshness_score --run out/v2-baseline/pipeline --day 2026-11-23 --out out/v2-baseline/freshness_2026-11-23.md   # 11-18 · 11-19 도
+```
+
+### 결과
+
+**온보딩 상태 (11-23)** — 3절과 같다.
+
+| 지표 | 엔진 | 기준선 (체크박스만) |
+|---|---|---|
+| M1 상태 일치 (전체 56) | 54/56 | 45/56 |
+| M1 상태 일치 (자동 37) | 37/37 | 30/37 |
+| M2 완료일 일치 | 45/47 | 45/47 |
+| M3 선행일 | 3건 모두 관측 불가 | — |
+| M4 체크박스 오류일 | 1 | — |
+| M5 오탐 (등급 B) | 1 (ON-31, 3절과 같은 라벨 차이) | — |
+
+**자료 최신화 (마지막 날 11-23, 측정)**
+
+| 지표 | 일치 / 정답 | 보류 · 정답 안 | 놓침 | 보류 · 정답 밖 | 확정 오탐 |
+|---|---|---|---|---|---|
+| 고칠 곳 | 9/10 | 0 | 1 (규정 페이지) | 1 | 0 |
+| 소급 대상 | 3/3 (기한은 아래 「소급 기한 검증」) | 0 | 0 | 0 | 0 |
+| 반영 확인 | 9/10 | 0 | 1 (규정 페이지) | 0 | 0 |
+
+온보딩 페이지 양식은 정답 자체가 「확인 필요」라 엔진의 확인 필요가 일치로 센다. 정답 밖 보류 1 은 v3.1 의 온보딩 페이지 양식 후보다. 11-19 결과는 11-23 과 같다.
+
+**신호 당일 (11-18, v3.2 만, 기능 검증 표시)** — Day-0 의 독립 지표 (6절 「한계」).
+
+| 지표 | 후보로 냄 (전부 확인 필요) | 확정 | 놓침 |
+|---|---|---|---|
+| v3.2 고칠 곳 7곳 | 2 (ON-30 추가 · ON-24 수정) | 0 | 5 (ON-32 · ON-46 · ON-47 · 규정 페이지 · 온보딩 페이지 양식) |
+| v3.2 소급 (채다온 2항목) | 1 (ON-30, 기한 미확정) | 0 | 1 (ON-32) |
+
+- 공지 → 첫 후보: v3.2 는 공지 당일(0일).
+- 6절(v1 `8b30c2f`)과 비교하면 마지막 날은 3/10 · 0/3 · 3/10 → 9/10 · 3/3 · 9/10 으로 올랐고, 신호 당일 v3.2 는 정답 안 후보가 2곳으로 같고(ON-24 · ON-47 → ON-30 · ON-24), 후보 전체는 4곳 → 2곳으로 줄었다(정답 밖 ON-03 · 번호 없는 새 항목이 빠짐. 6절의 새 항목 후보가 ON-30 이었는지는 번호가 없어 알 수 없다). 마지막 날 개선은 개정판과 대조하는 부분이 커서 Day-0 개선과 구분해 본다.
+
+### 소급 기한 검증
+
+`eval.freshness_score` 의 소급 채점은 **대상(사람 × 항목) 식별만** 본다 (6절). 정답 파일에 기한이 없어 3/3 은 기한 정확성을 뜻하지 않는다. 기한은 따로 확인한다.
+
+- 기준: v3.2 소급 기한은 규칙 `rules/evidence_rules.yaml` 의 ON-30 · ON-32 `retro_due: 2026-11-25` (데이터팩 04 v3.2 변경 기록에서 옮김, E8-03). v3.1 소급(ON-15)은 `retro_due` 가 없어 정규 기한 계산을 따른다.
+- 근거 대조: 규칙 값 11-25 는 데이터팩 04 체크리스트 변경 기록의 v3.2 항목에 적힌 소급 기한과 같다 (로컬에서 원문과 대조, 원문은 옮기지 않는다). 아래 출력 대조는 규칙이 출력에 반영됐는지만 보므로, 기한 자체의 정확성은 이 근거 대조로 판단한다.
+- 출력 대조: 11-23 `freshness.json` 의 소급 대상 중 규칙에 `retro_due` 가 있는 2건의 `due` 가 규칙 값과 같다 (2건 일치, 0건 불일치).
+
+```bash
+python -c "import json,yaml;r={i['id']:str(i.get('retro_due')) for i in yaml.safe_load(open('rules/evidence_rules.yaml',encoding='utf-8'))['items'] if i.get('retro_due')};t=[(x['item_id'],x['due']) for p in json.load(open('out/v2-baseline/pipeline/2026-11-23/freshness.json',encoding='utf-8'))['proposals'] for x in p['retro'] if x['item_id'] in r];print(len(t),'checked',[i for i,d in t if d!=r[i]] or 'match')"
+```
+
+- 계산 규칙: `pytest -q tests/test_conditions.py tests/test_freshness.py -k retro` 51 통과 (소급 기한 우선 · 영업일 보정 안 함 · 잘못된 기한 거부 · 미적용 항목 처리, 합성 입력).
+- v3.1 소급(ON-15)의 기한은 정규 기한 계산이라 근거 대조를 하지 않았다. 11-18 Day-0 의 ON-30 은 기한 미확정(공지 당일이라 판이 없음)이다. 소급 기한 정확성은 VM-04c(docs/09 6절)로 본다.
+
+### 재현성
+
+- 같은 조건으로 두 번 돌린 결과 날짜별 `status.json` · `freshness.json` · `bundle.json` 이 `generated_at` 말고 모두 같다.
+- 매퍼를 끈 실행(`--mapper none`)의 최신화 채점도 같다 (매퍼는 최신화에 영향 없음).
+- 회귀: 같은 커밋에서 `pytest -q -p no:cacheprovider` 3548 통과 · 2 건너뜀 (80초). 패키지 목록은 비공개 매니페스트(아래)에 있다.
+
+### 비공개 기준선 매니페스트
+
+데이터 해시 · 패키지 목록 · 실행 환경은 공개 저장소에 올리지 않는다. 데이터 원본과 거기서 만든 파일은 커밋하지 않는다는 docs/04 S9 를 해시 목록에도 적용한다 — 해시는 원본 내용 · 판 구성을 추정하는 단서가 되기 때문이다. 대신 다른 환경에서도 같은 평가셋인지 확인할 수 있게 위치와 관리 방법을 정한다.
+
+| 항목 | 내용 |
+|---|---|
+| 위치 | 기준선을 만든 로컬 `out/v2-baseline/` (Git 제외)가 기준이다. 백업 사본은 소유자의 개인 비공개 저장소에만 둔다. Git · Issue · PR · 외부 모델에 올리지 않는다 |
+| 내용 | `MANIFEST.md`(목차 · 갱신일) · `data_sha256.txt`(`data/mock` · `data/mock/llm_cache` · `data/mock_notion` · `data/mock_normal_notion` · `data/knowledge` · `data/ground_truth` 파일별 SHA-256) · `pip_freeze.txt` · `env.txt`(OS · Python · 커밋) · `timing.txt` · `kb_same.txt`(지식 데이터 재생성 동일) |
+| 같은 평가셋 확인 | 기준은 로컬 `out/v2-baseline/data_sha256.txt` 다. 다른 환경(다른 PC · 데이터팩 재배포본)에서 같은 폴더 목록으로 `shasum -a 256`(Windows `Get-FileHash`) 결과를 만들어 그 환경의 `out/` 에 두고, 두 파일을 로컬에서 `diff` 로 비교한다. 공개 문서 · PR 에는 「같음 / 다름(파일 수)」만 적는다. 해시 파일은 `out/` 에만 두므로 `.gitignore` 와 pre-commit(`scripts/pii_scan.py` 의 `out/` 차단)이 커밋을 막는다 |
+| Notion 시연 환경 | Notion 입력은 데이터팩과 같은 내용이지만 파일 해시로는 비교하지 않는다(정규화 결과가 다르다). 같은지는 Notion 상태 대조(E8-28, `eval/notion_status_parity`)의 일치 여부로 판단하고 그 요약만 매니페스트에 적는다 |
+| 갱신 | 데이터팩 · 지식 데이터 · 저장 응답 · 의존성이 바뀌면 새 기준선 폴더를 만들고 이 절에 커밋 · 날짜만 적는다. 이전 폴더는 지우지 않는다 |
+
+### 캐시와 live 를 나눈다
+
+| 구분 | 결과 | 비용 | 지연 |
+|---|---|---|---|
+| 저장 응답 리플레이 (이 기준선) | 위 표 | API 호출 0 | 엔진 리플레이 106일 약 23초 · 기준선 판정기 약 2초 (위 환경, 1회) |
+| live 모델 실행 | 해당 없음 — 이번 기준선에서 측정하지 않음 (사람 결정, 크레딧 절약) | 해당 없음 | 해당 없음 |
+
+LLM 표본 변동(같은 프롬프트에도 응답이 다름)은 live 실행에서만 드러난다. v2 에서 프롬프트 · 초안 입력이 바뀌면 저장 응답이 맞지 않아 `draft_cache_miss` 로 「측정 아님」이 된다. 그때 live 를 여러 번(기본 3회) 돌려 평균 · 최솟값과 호출 수 · 비용 · 지연을 이 표 옆에 따로 적는다 (E15-03).
+
+### 한계
+
+- 정답이 채다온 한 명 · 공지 두 건(v3.1 · v3.2)이다. 확장 정답은 E15-02.
+- 6절 「한계」 그대로: 마지막 날 점수는 개정판의 흔적과 대조한 값이고, Day-0 표가 독립 측정이다.
+- Notion 시연 입력 기준 측정은 개인 복제 워크스페이스에 기대므로 이 공개 기준선에 넣지 않는다.
+- 저장 응답과 지식 데이터는 로컬 전용이라 다른 사람이 재현하려면 같은 데이터팩 · 캐시 묶음이 필요하다.
