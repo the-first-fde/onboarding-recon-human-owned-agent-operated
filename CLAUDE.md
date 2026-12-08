@@ -2,7 +2,7 @@
 
 이 레포는 **온보딩 대사(reconciliation) 에이전트**(파파라치 에이전트)입니다. 체크박스 대신 메일 · 챗 스페이스 · 캘린더 · 노션 · 드라이브의 흔적으로 온보딩 항목(ON-01~56) 상태를 판정합니다. 2차 인터뷰(11-30) 뒤 중심은 **자료 최신화 대사**입니다 — 바뀐 규칙의 영향 위치 · 소급 대상을 찾아 초안을 내고 반영을 확인합니다 (ADR-006 · ADR-007 · BACKLOG E8).
 
-작업 전에 읽을 것: `docs/00_overview.md` → `docs/02_status_model.md` → `conventions/agent_authoring.md`. 두 사람 작업이 만나는 곳(이벤트 · 규칙 · 출력)을 건드리면 `docs/07_output_contract.md` · `docs/08_integration.md` 도.
+작업 전에 읽을 것: `docs/00_overview.md` → `docs/02_status_model.md` → `conventions/agent_authoring.md`. 모듈이 만나는 곳(이벤트 · 규칙 · 출력)을 건드리면 `docs/07_output_contract.md` · `docs/08_integration.md` 도.
 
 ## 절대 규칙
 

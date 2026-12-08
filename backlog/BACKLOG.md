@@ -1,6 +1,6 @@
 # BACKLOG
 
-> **v1(E0 ~ E8) 이력이다.** v2.0 작업(E9 ~ E15)은 GitHub Issues 마일스톤 「v2.0 M0 ~ M3」에서 관리하고 여기에 더하지 않는다. 기준은 `conventions/development_principles.md` 8절, 요구사항은 `docs/09_requirements_v2.md`.
+> **v1(E0 ~ E8) 이력이다.** v2.0 작업(E9 ~ E15)은 GitHub Issues 마일스톤 「v2.0 M0 ~ M3」에서 관리하고 여기에 더하지 않는다. 이 문서의 이슈 · PR 번호(#N)는 v1 레포 [the-first-fde/hr-recon-agent](https://github.com/the-first-fde/hr-recon-agent) 기준이다. 기준은 `conventions/development_principles.md` 8절, 요구사항은 `docs/09_requirements_v2.md`.
 
 제출 마감 **2026-12-03 (목) 23:59** 에서 거꾸로 짠 일정입니다. 담당 배분은 제안이고 바꿔도 됩니다. 상태는 체크박스로, 작업이 끝나면 PR 링크를 옆에 적습니다.
 

@@ -5,7 +5,7 @@
 ## 1. 무엇을 어디에
 
 ```
-hr-recon-agent/
+paparazzi-human-owned-agent-operated/
 ├─ README.md · CLAUDE.md      입구. 길어지면 docs로 옮긴다
 ├─ .claude/                   Claude Code 스킬 · 훅 · 설정
 ├─ .githooks/                 git 훅 (pre-commit)

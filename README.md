@@ -1,8 +1,12 @@
-# hr-recon-agent
+# paparazzi-human-owned-agent-operated
+
+> **Human-owned · Agent-operated · System-validated.** 사람이 규칙 · 계약 · 원본 수정과 승인을 갖고, 에이전트가 반복 작업을 맡고, 결과는 코드 · 테스트 · 스키마로 검증한다 ([`conventions/development_principles.md`](conventions/development_principles.md) 1절).
+
+이 레포는 v2.0 개인 개발 레포다. v1(팀 제출본, 2026-12-03)은 [the-first-fde/hr-recon-agent](https://github.com/the-first-fde/hr-recon-agent) 에 그대로 있고, 이 레포는 그 main 이력을 이어받았다. v1 기여: 박정현 · 이종은 · 윤예빈. `docs/00` ~ `08` · `backlog/BACKLOG.md` 에 적힌 이슈 · PR 번호는 v1 레포 기준이다.
 
 > **파파라치 에이전트.** 규칙이 바뀌면 그 규칙이 들어간 온보딩 문서와 지금 온보딩 중인 사람을 근거와 함께 찾아 수정 초안을 내고, 사람이 고친 뒤에는 제대로 반영됐는지 끝까지 확인하는 **대사(reconciliation) 에이전트**. 체크박스 대신 메일 · 챗 스페이스 · 캘린더 · 노션 · 드라이브의 실제 흔적을 본다.
 
-코드프레소 HR AX 과제 팀 레포입니다. 처음 왔다면 이 파일 → [`docs/00_overview.md`](docs/00_overview.md) → [`BACKLOG`](backlog/BACKLOG.md) 순서로 읽으세요.
+코드프레소 HR AX 과제에서 시작했다. 처음 왔다면 이 파일 → [`docs/00_overview.md`](docs/00_overview.md) → [`docs/09_requirements_v2.md`](docs/09_requirements_v2.md) 순서로 읽고, 작업은 GitHub Issues(v2.0 M0 ~ M3)에서 본다.
 
 **2차 인터뷰(2026-11-30) 뒤 방향:** 담당자는 업무를 거의 빠뜨리지 않고 확인은 하루 5분이면 된다. 시간이 드는 곳은 **바뀐 규칙을 여러 문서에 손으로 옮기는 최신화**다. 그래서 중심을 「업무 누락 탐지」에서 「자료 최신화 대사」로 옮겼다. 판정 엔진(증거 대사)은 그대로 쓰고, 기대 상태를 「최신 규칙」, 실제 상태를 「지금 문서」로 바꿔 본다 (ADR-006 · ADR-007 · BACKLOG E8).
 
