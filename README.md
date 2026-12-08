@@ -2,7 +2,7 @@
 
 > **Human-owned · Agent-operated · System-validated.** 사람이 규칙 · 계약 · 원본 수정과 승인을 갖고, 에이전트가 반복 작업을 맡고, 결과는 코드 · 테스트 · 스키마로 검증한다 ([`conventions/development_principles.md`](conventions/development_principles.md) 1절).
 
-이 레포는 v2.0 개인 개발 레포다. v1(팀 제출본, 2026-12-03)은 [the-first-fde/hr-recon-agent](https://github.com/the-first-fde/hr-recon-agent) 에 그대로 있고, 이 레포는 그 main 이력을 이어받았다. v1 기여: 박정현 · 이종은 · 윤예빈.
+이 레포는 v2.0 개인 개발 레포다. v1(팀 제출본, 2026-12-03)은 [the-first-fde/hr-recon-agent](https://github.com/the-first-fde/hr-recon-agent) 에 그대로 있고, 이 레포는 그 main 이력을 이어받았다. v1 기여: 박정현 · 이종은 · 윤예빈. `docs/00` ~ `08` · `backlog/BACKLOG.md` 에 적힌 이슈 · PR 번호는 v1 레포 기준이다.
 
 > **파파라치 에이전트.** 규칙이 바뀌면 그 규칙이 들어간 온보딩 문서와 지금 온보딩 중인 사람을 근거와 함께 찾아 수정 초안을 내고, 사람이 고친 뒤에는 제대로 반영됐는지 끝까지 확인하는 **대사(reconciliation) 에이전트**. 체크박스 대신 메일 · 챗 스페이스 · 캘린더 · 노션 · 드라이브의 실제 흔적을 본다.
 
