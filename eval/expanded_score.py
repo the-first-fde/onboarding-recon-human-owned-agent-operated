@@ -713,7 +713,7 @@ def main(argv=None) -> None:
 
 if __name__ == '__main__':
     try:
-        raise SystemExit(main())
+        main()
     except (OSError, ValueError):
         print('e1502: input or path error; no source content logged', file=sys.stderr)
         raise SystemExit(1) from None
