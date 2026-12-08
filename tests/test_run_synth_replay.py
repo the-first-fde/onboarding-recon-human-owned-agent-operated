@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+from test_e1502_expanded import checkout_tmp_path
 
 
 @pytest.fixture
@@ -209,9 +210,9 @@ def test_cli_error_is_sanitized(replay_module, monkeypatch, capsys):
 
 def test_output_boundary_is_enforced(replay_module, tmp_path):
     (tmp_path / 'mock' / 'dev').mkdir(parents=True)
-    with pytest.raises(ValueError, match='output_outside_allowed_roots'):
+    with pytest.raises(ValueError, match='path_outside_checkout'):
         replay_module.run_synth_replay(data_root=tmp_path, knowledge=tmp_path,
-                                      mock_root=tmp_path / 'mock', out=tmp_path / 'runs')
+                                      mock_root=tmp_path / 'mock', out=tmp_path.parent / 'runs')
 
 
 def test_public_readme_has_one_final_brief_section():
@@ -226,9 +227,10 @@ def test_public_readme_has_one_final_brief_section():
     assert 'PYTHONPATH=src:. python' not in section
     assert '../docs/05_evaluation.md#8-' in section
     assert len(section.splitlines()) < 40
+    assert '<worktree>' not in section and '<data>' not in section
     assert 'runs_dev.json' in section and 'runs_holdout.json' in section
     assert 'python -m eval.expanded_score --truth' in section
-    assert '--runs "<worktree>/out/eval/e1502/runs_dev.json"' in section
+    assert '--runs "out/eval/e1502/runs_dev.json"' in section
 
 
 def test_partial_success_merges_and_replaces_same_case(replay_module, inputs, monkeypatch):

@@ -14,6 +14,7 @@ import yaml
 from pydantic import ValidationError
 
 COPY_COMPARE_MAX_BYTES = 65536
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def input_errors(function):
@@ -53,29 +54,35 @@ def safe_path(path: Path, root: Path) -> Path:
     return path
 
 
+def _inside(path: Path, *roots: Path) -> Path:
+    """동일 모듈의 IO 직전에 checkout 경계를 검사한다 (S8707)."""
+    resolved = path.resolve()
+    if not any(resolved.is_relative_to(root.resolve()) for root in roots):
+        raise ValueError('path_outside_checkout')
+    root = next(root for root in roots if resolved.is_relative_to(root.resolve()))
+    safe_path(path, root)
+    return resolved
+
+
 def write_json(path: Path, value: object) -> None:
     if 'raw' in path.parts or path.name == 'synth_cases.yaml':
         raise ValueError('read_only_input')
-    safe_path(path, path.parent)
+    path = _inside(path, ROOT/'out', ROOT/'data'/'ground_truth'/'e1502', ROOT/'data'/'mock_synth')
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2, default=str)+'\n',
                     encoding='utf-8', newline='\n')
 
 
-def validate_output(path: Path, *data_roots: Path) -> None:
-    """CLI 출력은 worktree out 또는 명시된 로컬 생성물 경계에만 허용한다."""
+def validate_output(path: Path) -> None:
+    """호출자 인자로 경계를 넓히지 않고 checkout 생성물 폴더만 허용한다."""
     if 'raw' in path.parts or path.name == 'synth_cases.yaml':
         raise ValueError('read_only_input')
-    roots = (Path(__file__).resolve().parents[1]/'out', *data_roots)
-    if not any(path.absolute().is_relative_to(root.absolute()) for root in roots):
-        raise ValueError('output_outside_allowed_roots')
-    root = next(root for root in roots if path.absolute().is_relative_to(root.absolute()))
-    safe_path(path, root)
+    _inside(path, ROOT/'out', ROOT/'data'/'ground_truth'/'e1502', ROOT/'data'/'mock_synth')
 
 
 @input_errors
 def read_spec(path: Path) -> dict:
-    safe_path(path, path.parent)
+    path = _inside(path, ROOT/'data', ROOT/'out')
     # 날짜를 JSON 문자열로 바꾸되 YAML 불리언은 보존한다.
     try:
         result = yaml.safe_load(path.read_text(encoding='utf-8'))
@@ -100,6 +107,8 @@ def walk_files(root: Path):
 
 @input_errors
 def build_corpus_manifest(raw_dir: Path, kb_dir: Path) -> dict:
+    raw_dir = _inside(raw_dir, ROOT/'data', ROOT/'out')
+    kb_dir = _inside(kb_dir, ROOT/'data', ROOT/'out')
     documents, seen, copies = [], {}, {}
     skipped = 0
     for source, root in [('original', raw_dir), ('kms', kb_dir)]:
@@ -163,8 +172,8 @@ def main(argv=None) -> int:
     parser.add_argument('--kb-dir', required=True, type=Path)
     parser.add_argument('--out', required=True, type=Path)
     args = parser.parse_args(argv)
+    validate_output(args.out)
     result = build_corpus_manifest(args.raw_dir, args.kb_dir)
-    validate_output(args.out, args.raw_dir.parent/'ground_truth'/'e1502')
     write_json(args.out, result)
     print(json.dumps({'counts': result['counts'], 'duplicates': result['duplicates']}))
     return 0

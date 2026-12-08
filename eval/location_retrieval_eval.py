@@ -9,11 +9,30 @@ from pathlib import Path
 
 from recon.knowledge import KnowledgeBase, KnowledgeDoc
 from recon.retriever import RetrievalQuery, extract_keywords, retrieve_paragraphs
-from scripts.build_corpus_manifest import safe_path, write_json, validate_output, input_errors
+from scripts.build_corpus_manifest import safe_path, walk_files, write_json, validate_output, input_errors
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _inside(path: Path, *roots: Path) -> Path:
+    resolved = path.resolve()
+    if not any(resolved.is_relative_to(root.resolve()) for root in roots):
+        raise ValueError('path_outside_checkout')
+    root = next(root for root in roots if resolved.is_relative_to(root.resolve()))
+    safe_path(path, root)
+    return resolved
+
+
+def _knowledge_files():
+    """manifest의 루트를 쓰지 않고 checkout 목록에서 선택한다 (S2083)."""
+    root = _inside(ROOT/'data'/'knowledge', ROOT/'data')
+    return {path.as_posix(): path for path in walk_files(root)
+            if path.is_file() and path.suffix == '.md'} if root.exists() else {}
 
 
 def _documents(corpus):
     docs, entries = [], {}
+    files = None
     for row in corpus['documents']:
         if row.get('duplicate_of') and row.get('duplicate_kind', 'exact') == 'exact':
             continue
@@ -21,9 +40,14 @@ def _documents(corpus):
         body = row.get('body')
         if body is None:
             if row.get('retrieval_scope') == 'body':
-                root = Path(corpus['roots'][row['source']])
-                safe_path(path, root)
-                text = path.read_text(encoding='utf-8')
+                if row['source'] != 'kms':
+                    raise ValueError('body_source_not_allowed')
+                if files is None:
+                    files = _knowledge_files()
+                selected = files.get(row['source_path'])
+                if selected is None:
+                    raise ValueError('body_path_not_listed')
+                text = selected.read_text(encoding='utf-8')
                 body = text.split('---', 2)[2]
             else:
                 # 원본 사람별 기록·CSV 속성은 조회하지 않고 파일 메타데이터만 검색한다.
@@ -95,10 +119,10 @@ def main(argv=None) -> int:
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args(argv)
     validate_output(args.out)
-    for path in (args.corpus, args.truth):
-        safe_path(path, path.parent)
-    result = evaluate_location_retrieval(json.loads(args.corpus.read_text(encoding='utf-8')),
-        json.loads(args.truth.read_text(encoding='utf-8')), args.as_of)
+    corpus_path = _inside(args.corpus, ROOT/'data', ROOT/'out')
+    truth_path = _inside(args.truth, ROOT/'data', ROOT/'out')
+    result = evaluate_location_retrieval(json.loads(corpus_path.read_text(encoding='utf-8')),
+        json.loads(truth_path.read_text(encoding='utf-8')), args.as_of)
     write_json(args.out, result)
     print('queries='+str(len(result['queries'])))
     return 0

@@ -8,7 +8,7 @@ from types import SimpleNamespace as N
 
 import pytest
 
-from test_e1502_expanded import spec, proposal
+from test_e1502_expanded import spec, proposal, checkout_tmp_path
 from scripts.build_corpus_manifest import build_corpus_manifest, read_spec
 from scripts.build_expanded_truth import build_expanded_truth, build_location_truth
 from scripts.build_synth_cases import build_synth_cases
@@ -58,7 +58,7 @@ def test_p1_2_metadata_only_bias_is_explicit():
 def test_p1_3_original_day0_reflection_has_no_denominator(monkeypatch):
     monkeypatch.setattr(es,'_load_run',lambda *a:N(proposals=[proposal()]))
     t=build_expanded_truth(spec(),original())
-    row=es.score_expanded({'original':Path('fake')},t,'original',DAY)['groups'][0]
+    row=es.score_expanded({'original':(es.ROOT/'out'/'fake')},t,'original',DAY)['groups'][0]
     assert row['metrics']['VM-05']==dict(numerator=None,denominator=0,status='N/A',reason='반영 전')
 
 
@@ -71,9 +71,9 @@ def test_p2_1_reflection_signal_comes_from_label(monkeypatch,missing):
     monkeypatch.setattr(es,'_load_run',lambda *a:N(proposals=[]))
     t=build_expanded_truth(s,{})
     if missing:
-        with pytest.raises(ValueError): es.score_expanded({'T01':Path('fake')},t,'dev',DAY)
+        with pytest.raises(ValueError): es.score_expanded({'T01':(es.ROOT/'out'/'fake')},t,'dev',DAY)
     else:
-        groups=es.score_expanded({'T01':Path('fake')},t,'dev',DAY)['groups']
+        groups=es.score_expanded({'T01':(es.ROOT/'out'/'fake')},t,'dev',DAY)['groups']
         assert next(g for g in groups if g['signal_on']=='2026-10-01')['metrics']['VM-05']['denominator']==1
 
 
@@ -117,7 +117,7 @@ def test_p2_5_synthetic_location_na_is_reported_as_intentional():
 def test_p2_6_original_identity_does_not_follow_prediction_name(monkeypatch):
     p=proposal(case_id='wrong-id');p.retro[0].name='가상인T01'
     monkeypatch.setattr(es,'_load_run',lambda *a:N(proposals=[p]))
-    r=es.score_expanded({'original':Path('fake')},build_expanded_truth(spec(),original()),'original',DAY)
+    r=es.score_expanded({'original':(es.ROOT/'out'/'fake')},build_expanded_truth(spec(),original()),'original',DAY)
     assert r['groups'][0]['metrics']['VM-04a']['numerator']==0
 
 
@@ -137,7 +137,8 @@ def test_p2_7_non_mapping_knowledge_metadata(tmp_path):
 
 def test_p2_7_bad_front_matter_does_not_raise_indexerror(tmp_path):
     c=corpus();c['documents'][0].pop('body');c['documents'][0]['retrieval_scope']='body'
-    path=tmp_path/'private.md';path.write_text('SYNTH_SECRET',encoding='utf-8',newline='\n')
+    path=tmp_path.parent/'data'/'knowledge'/'private.md';path.parent.mkdir(parents=True)
+    path.write_text('SYNTH_SECRET',encoding='utf-8',newline='\n')
     c['documents'][0].update(source='kms',source_path=path.as_posix());c['roots']={'kms':tmp_path.as_posix()}
     with pytest.raises(ValueError) as error: le.evaluate_location_retrieval(c,locations(),DAY)
     assert str(path) not in str(error.value) and 'SYNTH_SECRET' not in str(error.value)
@@ -170,7 +171,7 @@ def test_p3_large_copy_comparison_is_skipped_and_reported(tmp_path,monkeypatch):
 
 def test_p3_false_positive_metrics_are_counts(monkeypatch):
     monkeypatch.setattr(es,'_load_run',lambda *a:N(proposals=[]))
-    r=es.score_expanded({'original':Path('fake')},build_expanded_truth(spec(),original()),'original',DAY)
+    r=es.score_expanded({'original':(es.ROOT/'out'/'fake')},build_expanded_truth(spec(),original()),'original',DAY)
     assert r['groups'][0]['metrics']['VM-03a']==dict(count=0,signal_count=1)
 
 
@@ -192,8 +193,8 @@ def test_p1_3_seven_locations_are_na_before_observation_not_row_date(monkeypatch
     o['targets']=[dict(doc_id=f'other-{n}',basis_date='2026-11-18',reflection='확인 필요') for n in range(2)]
     monkeypatch.setattr(es,'_load_run',lambda *a:N(proposals=[]))
     t=build_expanded_truth(spec(),o)
-    early=es.score_expanded({'original':Path('fake')},t,'original',DAY)['groups'][0]
-    later=es.score_expanded({'original':Path('fake')},t,'original',date(2026,11,19))['groups'][0]
+    early=es.score_expanded({'original':(es.ROOT/'out'/'fake')},t,'original',DAY)['groups'][0]
+    later=es.score_expanded({'original':(es.ROOT/'out'/'fake')},t,'original',date(2026,11,19))['groups'][0]
     assert early['metrics']['VM-02a']['denominator']==7
     assert early['metrics']['VM-05']['denominator']==0 and early['metrics']['VM-05']['reason']=='반영 전'
     assert later['metrics']['VM-05']['denominator']==7
@@ -232,7 +233,7 @@ def test_p2_2_missing_case_is_recorded_even_without_applicable_labels(tmp_path):
 def test_p2_6_same_id_with_changed_display_name_still_matches(monkeypatch):
     p=proposal();p.retro[0].name='다른 표시 이름'
     monkeypatch.setattr(es,'_load_run',lambda *a:N(proposals=[p]))
-    r=es.score_expanded({'original':Path('fake')},build_expanded_truth(spec(),original()),'original',DAY)
+    r=es.score_expanded({'original':(es.ROOT/'out'/'fake')},build_expanded_truth(spec(),original()),'original',DAY)
     assert r['groups'][0]['metrics']['VM-04a']['numerator']==1
 
 

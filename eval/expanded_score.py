@@ -17,6 +17,7 @@ from scripts.build_corpus_manifest import (safe_path, write_json, validate_outpu
                                           input_errors, require_mapping)
 
 UNSURE = '확인 필요'
+ROOT = Path(__file__).resolve().parents[1]
 HOLDOUT_AUDIT_PATH = Path(__file__).resolve().parents[1]/'out'/'eval'/'e1502'/'holdout_access.jsonl'
 LIMITATIONS = ['합성 위치 지표 N/A는 의도된 설계다. 원본 위치 분모를 케이스별로 반복하지 않는다.',
                '원본·합성·split·신호를 합산하지 않는다. 합성 결과는 현업 성능이 아니다.',
@@ -27,8 +28,17 @@ def fraction(numerator, denominator):
     return dict(numerator=numerator, denominator=denominator)
 
 
+def _inside(path: Path, *roots: Path) -> Path:
+    resolved = path.resolve()
+    if not any(resolved.is_relative_to(root.resolve()) for root in roots):
+        raise ValueError('path_outside_checkout')
+    root = next(root for root in roots if resolved.is_relative_to(root.resolve()))
+    safe_path(path, root)
+    return resolved
+
+
 def _audit(path, action, day, **fields):
-    safe_path(path, path.parent)
+    path = _inside(path, ROOT/'out')
     records = [json.loads(s) for s in path.read_text(encoding='utf-8').splitlines()] if path.exists() else []
     number = sum(r['action'] == 'score_attempt' for r in records) + (action == 'score_attempt')
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -55,7 +65,7 @@ def _authorize(split, allow_holdout, audit_path, day):
 
 def _truth_payload(truth):
     if isinstance(truth, Path):
-        safe_path(truth, truth.parent)
+        truth = _inside(truth, ROOT/'data', ROOT/'out')
         return truth.read_bytes()
     return json.dumps(require_mapping(truth), sort_keys=True, default=str).encode('utf-8')
 
@@ -92,8 +102,7 @@ def _load_truth(truth, split, audit_path, day):
 def _load_run(path, day):
     if path is None:
         return None
-    folder = Path(path)
-    safe_path(folder, folder)
+    folder = _inside(Path(path), ROOT/'out')
     target = safe_path(folder/day.isoformat()/'freshness.json', folder)
     if not target.exists():
         return None
@@ -108,7 +117,7 @@ def _run_metadata(path, run):
         return None
     result = {key: getattr(run, key, None) for key in ('runner', 'rules_version', 'knowledge_version')}
     result['run_path'] = Path(path).as_posix()
-    summary = safe_path(Path(path)/'run.json', Path(path))
+    summary = _inside(Path(path)/'run.json', ROOT/'out')
     if summary.exists():
         conditions = RunSummary.model_validate_json(summary.read_text(encoding='utf-8'))
         result.update({key: getattr(conditions, key) for key in
@@ -395,12 +404,13 @@ def main(argv=None) -> int:
     parser.add_argument('--audit', type=Path)
     parser.add_argument('--out', type=Path, required=True)
     args = parser.parse_args(argv)
-    validate_output(args.out)
     if args.split == 'holdout' and not args.allow_holdout:
         parser.error('holdout requires --allow-holdout and fixed --audit')
-    safe_path(args.runs, args.runs.parent)
-    runs = require_mapping(json.loads(args.runs.read_text(encoding='utf-8')))
-    result = score_expanded(runs, args.truth, args.split, args.day,
+    validate_output(args.out)
+    runs_path = _inside(args.runs, ROOT/'data', ROOT/'out')
+    truth_path = _inside(args.truth, ROOT/'data', ROOT/'out')
+    runs = require_mapping(json.loads(runs_path.read_text(encoding='utf-8')))
+    result = score_expanded(runs, truth_path, args.split, args.day,
                             allow_holdout=args.allow_holdout, audit_path=args.audit)
     write_json(args.out, result)
     print('groups='+str(len(result['groups'])))

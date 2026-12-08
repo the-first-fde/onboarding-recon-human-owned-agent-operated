@@ -12,11 +12,22 @@ from scripts.build_corpus_manifest import (read_spec, safe_path, write_json, val
 import json
 from scripts.build_freshness_truth import parse, RULE_PAGE, PAGE_TEMPLATE
 
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _inside(path: Path, *roots: Path) -> Path:
+    resolved = path.resolve()
+    if not any(resolved.is_relative_to(root.resolve()) for root in roots):
+        raise ValueError('path_outside_checkout')
+    root = next(root for root in roots if resolved.is_relative_to(root.resolve()))
+    safe_path(path, root)
+    return resolved
+
 
 @input_errors
 def build_location_truth(changelog: Path, supplement: Path) -> dict:
-    safe_path(changelog, changelog.parent)
-    safe_path(supplement, supplement.parent)
+    changelog = _inside(changelog, ROOT/'data', ROOT/'out')
+    supplement = _inside(supplement, ROOT/'data', ROOT/'out')
     text = changelog.read_text(encoding='utf-8')
     extra = supplement.read_text(encoding='utf-8')
     heading = re.search(r'^(#{2,4})\s+2[-.]2\b[^\n]*', extra, re.MULTILINE)
@@ -107,13 +118,13 @@ def main(argv=None) -> int:
         parser.add_argument('--'+arg, type=Path, required=True)
     parser.add_argument('--original-cases', type=Path)
     args = parser.parse_args(argv)
-    validate_output(args.out_dir, args.spec.parent)
+    validate_output(args.out_dir)
     spec = read_spec(args.spec)
     locations = build_location_truth(args.changelog, args.supplement)
     cases = ()
     if args.original_cases:
-        safe_path(args.original_cases, args.original_cases.parent)
-        cases = json.loads(args.original_cases.read_text(encoding='utf-8'))
+        original_cases = _inside(args.original_cases, ROOT/'data', ROOT/'out')
+        cases = json.loads(original_cases.read_text(encoding='utf-8'))
     locations['original'] = _original_identities(locations['original'], cases)
     write_json(args.out_dir/'location_truth.json', locations)
     expanded = build_expanded_truth(spec, locations['original'], original_cases=cases)

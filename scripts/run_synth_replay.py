@@ -15,6 +15,17 @@ from scripts.build_corpus_manifest import (
     require_mapping, safe_path, validate_output, walk_files, write_json,
 )
 
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _inside(path: Path, *roots: Path) -> Path:
+    resolved = path.resolve()
+    if not any(resolved.is_relative_to(root.resolve()) for root in roots):
+        raise ValueError('path_outside_checkout')
+    root = next(root for root in roots if resolved.is_relative_to(root.resolve()))
+    safe_path(path, root)
+    return resolved
+
 
 def _folders(mock_root, split, allow_holdout, case_ids):
     if split not in {'dev', 'holdout'}:
@@ -24,7 +35,7 @@ def _folders(mock_root, split, allow_holdout, case_ids):
         raise ValueError('holdout_requires_allow')
     if markers - {split}:
         raise ValueError('split_mock_mismatch')
-    safe_path(mock_root, mock_root)
+    mock_root = _inside(mock_root, ROOT/'data', ROOT/'out')
     if mock_root.name.casefold() == split:
         root = mock_root
     else:
@@ -48,7 +59,7 @@ def _folders(mock_root, split, allow_holdout, case_ids):
 
 
 def _read_runs(path):
-    safe_path(path, path.parent)
+    path = _inside(path, ROOT/'out')
     if not path.exists():
         return {}
     try:
@@ -89,6 +100,8 @@ def run_synth_replay(*, data_root: Path, knowledge: Path, mock_root: Path, out: 
     runs_path = out.parent / f'runs_{split}.json'
     validate_output(runs_path)
     runs = _read_runs(runs_path)
+    data_root = _inside(data_root, ROOT/'data', ROOT/'out')
+    knowledge = _inside(knowledge, ROOT/'data', ROOT/'out')
     cache = safe_path(data_root / 'mock' / 'llm_cache', data_root)
     for root in (knowledge, cache):
         safe_path(root, root)

@@ -13,6 +13,20 @@ from eval.expanded_score import score_expanded
 from eval.location_retrieval_eval import evaluate_location_retrieval
 
 
+@pytest.fixture(name='tmp_path', autouse=True)
+def checkout_tmp_path(tmp_path_factory, monkeypatch):
+    """기존 IO 테스트도 합성 checkout/out 경계 안에서 실행한다."""
+    from eval import expanded_score, location_retrieval_eval
+    from scripts import build_corpus_manifest, build_expanded_truth, build_synth_cases, run_synth_replay
+    root = tmp_path_factory.mktemp('e1502-checkout')
+    output = root/'out'
+    output.mkdir()
+    for module in (expanded_score, location_retrieval_eval, build_corpus_manifest,
+                   build_expanded_truth, build_synth_cases, run_synth_replay):
+        monkeypatch.setattr(module, 'ROOT', root)
+    return output
+
+
 def spec():
     return {'signals': {'v3.2': {'signal_on': '2026-11-18', 'template_on': '2026-11-19',
                                'items': ['ON-30'], 'retro_due': '2026-11-25'}},
@@ -128,7 +142,7 @@ def test_original_candidate_confirmed_due_and_reflection(monkeypatch):
         after='합성 보안')], targets=[], retro=[dict(version='v3.2', basis_date='2026-11-18',
         case_id='T01', name='가상인T01', item_id='ON-30', due='2026-11-25')])
     monkeypatch.setattr(es, '_load_run', lambda *args: N(proposals=[p]))
-    report = es.score_expanded({'original': Path('fake')}, build_expanded_truth(spec(), original),
+    report = es.score_expanded({'original': (es.ROOT/'out'/'fake')}, build_expanded_truth(spec(), original),
                                'original', date(2026, 11, 18))
     m = report['groups'][0]['metrics']
     assert m['VM-02a'] == {'numerator': 1, 'denominator': 1}
@@ -144,7 +158,7 @@ def test_not_target_and_unsure_are_not_positive_denominators(monkeypatch, tmp_pa
     from eval import expanded_score as es
     s = spec(); s['cases'][0]['labels'][0]['expected'] = 'not_target'
     monkeypatch.setattr(es, '_load_run', lambda *args: N(proposals=[proposal()]))
-    result = es.score_expanded({'T01': Path('fake')}, build_expanded_truth(s, {}),
+    result = es.score_expanded({'T01': (es.ROOT/'out'/'fake')}, build_expanded_truth(s, {}),
                                'dev', date(2026, 11, 23))['groups'][0]
     assert result['metrics']['VM-04a']['denominator'] == 0
     assert result['counts']['not_target_proposals'] == 1
@@ -160,8 +174,8 @@ def test_as_of_override_uses_final_unsure_not_day0_positive(monkeypatch):
     s['cases'][0]['labels'].append(dict(base, expected='unsure', as_of='final'))
     monkeypatch.setattr(es, '_load_run', lambda *args: N(proposals=[]))
     truth = build_expanded_truth(s, {})
-    early = es.score_expanded({'T01': Path('fake')}, truth, 'dev', date(2026, 11, 18))
-    late = es.score_expanded({'T01': Path('fake')}, truth, 'dev', date(2026, 11, 23))
+    early = es.score_expanded({'T01': (es.ROOT/'out'/'fake')}, truth, 'dev', date(2026, 11, 18))
+    late = es.score_expanded({'T01': (es.ROOT/'out'/'fake')}, truth, 'dev', date(2026, 11, 23))
     assert early['groups'][0]['metrics']['VM-04a']['denominator'] == 1
     assert late['groups'][0]['metrics']['VM-04a']['denominator'] == 0
     assert late['groups'][0]['counts']['unsure_truth'] == 1
@@ -233,7 +247,7 @@ def test_raw_and_spec_cannot_be_overwritten(tmp_path):
     from scripts.build_corpus_manifest import validate_output
     for target in (tmp_path/'raw'/'x.json', tmp_path/'synth_cases.yaml'):
         with pytest.raises(ValueError):
-            validate_output(target, tmp_path)
+            validate_output(target)
         with pytest.raises(ValueError):
             write_json(target, {})
 
@@ -246,7 +260,7 @@ def test_null_retro_item_uses_independently_paired_original_change(monkeypatch):
         item_id='ON-30', op='add', basis_date='2026-11-18', in_scope=True, after='합성 보안')]})
     truth['original'] = None  # split 전용 정답에서도 원본 소급 분모를 가져오지 않고 항목을 연결한다.
     monkeypatch.setattr(es, '_load_run', lambda *args: N(proposals=[p]))
-    result = es.score_expanded({'T01': Path('fake')}, truth, 'dev', date(2026, 11, 23))
+    result = es.score_expanded({'T01': (es.ROOT/'out'/'fake')}, truth, 'dev', date(2026, 11, 23))
     assert result['groups'][0]['metrics']['VM-04a'] == {'numerator': 1, 'denominator': 1}
 
 
@@ -254,9 +268,10 @@ def test_holdout_audit_failure_prevents_truth_access(tmp_path, monkeypatch):
     from eval import expanded_score as es
     called = []
     monkeypatch.setattr(es, '_load_run', lambda *args: called.append(args))
+    monkeypatch.setattr(es, '_truth_payload', lambda *args: pytest.fail('truth must not be opened'))
     audit = tmp_path/'directory.jsonl'; audit.mkdir()
     monkeypatch.setattr(es, 'HOLDOUT_AUDIT_PATH', audit)
-    with pytest.raises(IsADirectoryError):
+    with pytest.raises((IsADirectoryError, PermissionError)):
         es.score_expanded({}, {}, 'holdout', date(2026, 11, 23), allow_holdout=True, audit_path=audit)
     assert not called
 
@@ -300,7 +315,7 @@ def test_due_denominator_includes_wrong_target_due(monkeypatch):
     from eval import expanded_score as es
     s = spec(); s['cases'][0]['labels'][0]['expected'] = 'not_target'
     monkeypatch.setattr(es, '_load_run', lambda *args: N(proposals=[proposal()]))
-    result = es.score_expanded({'T01': Path('fake')}, build_expanded_truth(s, {}),
+    result = es.score_expanded({'T01': (es.ROOT/'out'/'fake')}, build_expanded_truth(s, {}),
                                'dev', date(2026, 11, 23))['groups'][0]
     assert result['metrics']['VM-04c'] == {'numerator': 0, 'denominator': 1}
 
@@ -310,9 +325,9 @@ def test_different_run_modes_are_not_combined(monkeypatch):
     from eval import expanded_score as es
     s = spec(); s['cases'][1]['split'] = 'dev'
     monkeypatch.setattr(es, '_load_run', lambda path, day: N(proposals=[],
-        runner='pipeline' if str(path) == 'first' else 'baseline'))
+        runner='pipeline' if Path(path).name == 'first' else 'baseline'))
     with pytest.raises(ValueError, match='mixed_run_conditions'):
-        es.score_expanded({'T01': Path('first'), 'T02': Path('second')}, build_expanded_truth(s, {}),
+        es.score_expanded({'T01': (es.ROOT/'out'/'first'), 'T02': (es.ROOT/'out'/'second')}, build_expanded_truth(s, {}),
                           'dev', date(2026,11,23))
 
 
@@ -374,10 +389,10 @@ def test_separate_case_runs_pair_each_null_item_proposal(monkeypatch):
     truth = build_expanded_truth(s, {'changes': [dict(doc_id='onboarding-checklist',
         item_id='ON-30', op='add', basis_date='2026-11-18', in_scope=True, after='합성 보안')]})
     def load(path, day):
-        p = proposal(case_id=str(path)); p.retro[0].item_id = None; p.reflection.new_item_id = None
+        p = proposal(case_id=Path(path).name); p.retro[0].item_id = None; p.reflection.new_item_id = None
         return N(proposals=[p])
     monkeypatch.setattr(es, '_load_run', load)
-    result = es.score_expanded({'T01':Path('T01'), 'T02':Path('T02')}, truth, 'dev', date(2026,11,23))
+    result = es.score_expanded({'T01':es.ROOT/'out'/'T01', 'T02':es.ROOT/'out'/'T02'}, truth, 'dev', date(2026,11,23))
     assert result['groups'][0]['metrics']['VM-04a'] == {'numerator':2, 'denominator':2}
 
 

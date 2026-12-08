@@ -12,6 +12,16 @@ from scripts.build_expanded_truth import validate_spec
 
 
 LIMIT_FIELDS = ('resigned_on', 'withdrawn_on', 'reinstated_on', 'probation_end', 'laptop_given_on')
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _inside(path: Path, *roots: Path) -> Path:
+    resolved = path.resolve()
+    if not any(resolved.is_relative_to(root.resolve()) for root in roots):
+        raise ValueError('path_outside_checkout')
+    root = next(root for root in roots if resolved.is_relative_to(root.resolve()))
+    safe_path(path, root)
+    return resolved
 
 
 @input_errors
@@ -22,7 +32,7 @@ def selected_signals(original_events: Path | None, signal_refs) -> list[dict]:
         raise ValueError('signal_source_and_unique_refs_required')
     if original_events is None:
         return []
-    safe_path(original_events, original_events.parent)
+    original_events = _inside(original_events, ROOT/'data', ROOT/'out')
     found = {}
     with original_events.open(encoding='utf-8') as stream:
         for line in stream:
@@ -50,7 +60,7 @@ def _event_order(event):
 def build_synth_cases(spec: dict, out_dir: Path, *, original_events: Path | None = None,
                       signal_refs=(), split: str | None = None) -> dict:
     validate_spec(spec)
-    safe_path(out_dir, out_dir)
+    out_dir = _inside(out_dir, ROOT/'out', ROOT/'data'/'mock_synth')
     signals = selected_signals(original_events, signal_refs)
     if split not in (None, 'dev', 'holdout'):
         raise ValueError('invalid_split')
@@ -110,7 +120,7 @@ def main(argv=None) -> int:
     parser.add_argument('--signal-refs', nargs='+', default=[])
     parser.add_argument('--split', choices=('dev', 'holdout'))
     args = parser.parse_args(argv)
-    validate_output(args.out_dir, args.spec.parents[2]/'mock_synth')
+    validate_output(args.out_dir)
     result = build_synth_cases(read_spec(args.spec), args.out_dir, original_events=args.original_events,
                                signal_refs=args.signal_refs, split=args.split)
     print('synthetic_cases='+str(result['case_count']))
