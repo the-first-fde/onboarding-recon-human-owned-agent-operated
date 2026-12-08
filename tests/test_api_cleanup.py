@@ -4,6 +4,8 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
+
+from ui_helpers import APP_TEST_TIMEOUT
 from fastapi.testclient import TestClient
 
 from recon.api import create_app
@@ -186,7 +188,7 @@ def test_status_body_filters_and_person_selection(engine, monkeypatch):
     from ui import api_client
     monkeypatch.setattr(api_client, 'get_runners', engine.runners)
     monkeypatch.setattr(api_client, 'get_status', lambda *args: engine.status('pipeline', '2026-09-03'))
-    app = page_app('status_page.py').run(timeout=10)
+    app = page_app('status_page.py').run(timeout=APP_TEST_TIMEOUT)
     from ui_helpers import select_row
     assert not app.exception and not app.error
     assert app.title[0].value == '온보딩 상태'
@@ -196,7 +198,7 @@ def test_status_body_filters_and_person_selection(engine, monkeypatch):
     select_row(app, 1)
     assert_body_filters(app, {'상태', '담당', '단계'})
     assert [item.label for item in app.main.toggle] == ['불일치만']
-    app.main.toggle[0].set_value(True).run(timeout=10)
+    app.main.toggle[0].set_value(True).run(timeout=APP_TEST_TIMEOUT)
     assert app.title[0].value == '나래 온보딩'
     assert any('조건에 맞는 항목이 없습니다' in item.value for item in app.info)
 
@@ -217,7 +219,7 @@ def test_freshness_body_column_filters_and_intersection(freshness_engine, monkey
     monkeypatch.setattr(api_client, 'get_runners', engine.runners)
     monkeypatch.setattr(api_client, 'get_freshness', lambda *args: doc)
     monkeypatch.setattr(api_client, 'get_status', lambda *args: engine.status('pipeline', '2026-09-03'))
-    app = page_app('freshness_page.py').run(timeout=10)
+    app = page_app('freshness_page.py').run(timeout=APP_TEST_TIMEOUT)
     assert_body_filters(app, {'반영 확인', '판정', '고칠 사람', '바뀐 규칙', '변경'})
     assert {item.label for item in app.sidebar.selectbox} == {'판정기'}
     assert not any(item.label == '입사자' for item in app.multiselect)
@@ -280,7 +282,7 @@ def test_file_mode_keeps_sidebar_selection_with_synthetic_files(freshness_engine
     monkeypatch.setattr(freshness_data, 'load_source', lambda path: load_fresh(path, allowed=(folder,)))
     app = page_app(page)
     app.session_state['data_source'] = '파일'
-    app.run(timeout=10)
+    app.run(timeout=APP_TEST_TIMEOUT)
     assert not app.exception and not app.error
     expected = '파일' if page == 'status_page.py' else '결과'
     assert [item.label for item in app.sidebar.selectbox] == [expected]
@@ -371,7 +373,7 @@ def test_review_versions_below_title_and_only_request_widgets_in_sidebar(freshne
     app = testing.AppTest.from_string(
         "import runpy\nimport streamlit as st\nfrom ui.api_client import select_source\n"
         "with st.sidebar:\n    select_source(st)\n"
-        f"runpy.run_path({str(path)!r})\n").run(timeout=10)
+        f"runpy.run_path({str(path)!r})\n").run(timeout=APP_TEST_TIMEOUT)
     assert not app.exception and not app.error
     assert [item.label for item in app.sidebar.radio] == ['데이터 출처']
     assert [item.label for item in app.sidebar.selectbox] == ['판정기']

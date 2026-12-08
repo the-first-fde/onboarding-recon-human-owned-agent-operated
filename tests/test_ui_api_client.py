@@ -6,6 +6,8 @@ from urllib.error import URLError
 
 import pytest
 
+from ui_helpers import APP_TEST_TIMEOUT
+
 from ui import api_client
 from ui.viewer_data import api_source
 from ui.freshness_data import api_source as freshness_source, case_progress
@@ -128,7 +130,7 @@ def test_pages_render_api_source_without_network(monkeypatch, page):
         **{'from': '2026-09-01', 'to': '2026-09-01'})])
     monkeypatch.setattr(api_client, 'get_status', lambda *args: status)
     monkeypatch.setattr(api_client, 'get_freshness', lambda *args: fresh)
-    app = testing.AppTest.from_file(str(Path(__file__).resolve().parents[1] / 'ui' / page)).run(timeout=10)
+    app = testing.AppTest.from_file(str(Path(__file__).resolve().parents[1] / 'ui' / page)).run(timeout=APP_TEST_TIMEOUT)
     assert not app.exception and not app.error
     assert 'API 결과' in [caption.value for caption in app.caption]
 
@@ -139,7 +141,7 @@ def test_app_defaults_to_api_and_keeps_file_choice(monkeypatch):
     def fail(*args, **kwargs):
         raise api_client.ApiClientError('API 연결 실패. 파일 모드로 바꿔 볼 수 있습니다.')
     monkeypatch.setattr(api_client, 'get_runners', fail)
-    app = testing.AppTest.from_file(str(Path(__file__).resolve().parents[1] / 'ui' / 'app.py')).run(timeout=10)
+    app = testing.AppTest.from_file(str(Path(__file__).resolve().parents[1] / 'ui' / 'app.py')).run(timeout=APP_TEST_TIMEOUT)
     assert not app.exception
     selector = next(radio for radio in app.radio if radio.label == '데이터 출처')
     assert selector.value == 'API' and selector.options == ['API', '파일']
