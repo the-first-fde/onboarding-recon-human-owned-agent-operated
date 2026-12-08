@@ -37,8 +37,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # ubuntu 는 아래 coverage job 이 커버리지와 함께 돌린다. 지원 버전은 3.12 하나다 (E15-08)
-        os: [macos-latest, windows-latest]
+        # Linux 는 아래 coverage job 이, macOS 는 push 전 로컬 전체 테스트가 맡는다 (E15-08, conventions/development_principles.md DoD).
+        # Windows 는 인코딩 · 경로 · 파일 잠금 차이가 커서 CI 에 남긴다. 지원 버전은 3.12 하나다
+        os: [windows-latest]
         python: ["3.12"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
