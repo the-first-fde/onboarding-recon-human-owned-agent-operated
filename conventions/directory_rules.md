@@ -28,11 +28,14 @@ onboarding-recon-human-owned-agent-operated/
 │  ├─ raw/                    데이터팩 원본 (읽기 전용)
 │  ├─ mock/                   리플레이 입력 이벤트
 │  ├─ mock_normal/            정상 온보딩 비교 케이스 (합성 가명 하윤슬, E1-06). scripts/build_normal_case.py 가 만든다
+│  ├─ mock_synth/{dev,holdout}/<case_id>/  E15-02 합성 입력. 한 폴더에 한 케이스, 정답 라벨 없음 (로컬 전용)
 │  ├─ mock_notion/            Notion 반영 리플레이 입력 (E8-29). mock 사본에서 Notion 이 빈 칸의 이벤트만 뺀다(Notion 에서 **비운** 칸만 반영, 새로 체크 · 입력한 칸은 mock 에 이벤트가 없으면 반영 안 됨). eval/notion_replay_input.py 가 만든다
 │  ├─ mock_normal_notion/     같은 방식의 정상 비교 케이스 입력 (E8-29)
 │  ├─ ground_truth/           정답 CSV
+│  │  └─ e1502/               승인 synth_cases.yaml(읽기 전용), 말뭉치·위치·split 정답·holdout 접근 기록 (로컬 전용)
 │  └─ knowledge/              업무 지식 (정책 · 절차 · 양식 판). 데이터팩 파생
 ├─ out/                       ⚠ 로컬 전용. 실행 결과
+│  └─ eval/e1502/              E15-02 생성·채점·검색 평가 결과 (원본·합성·split 분리)
 └─ legacy/                    ⚠ 로컬 전용(Git 제외). v1 이력 문서 사본. 추적은 v1 레포 고정 커밋 링크 (README 「v1 이력 문서」)
 ```
 

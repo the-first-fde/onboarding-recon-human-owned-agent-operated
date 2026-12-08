@@ -1,0 +1,141 @@
+"""E15-02 합성 입력을 기존 replay API와 저장 응답만으로 실행한다."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import yaml
+
+from eval import replay as rp
+from recon.collectors import MockCollector
+from recon.drafter import CachedClient, Drafter
+from recon.knowledge import load_knowledge
+from scripts.build_corpus_manifest import (
+    require_mapping, safe_path, validate_output, walk_files, write_json,
+)
+
+
+def _folders(mock_root, split, allow_holdout, case_ids):
+    if split not in {'dev', 'holdout'}:
+        raise ValueError('invalid_split')
+    markers = {part.casefold() for part in mock_root.parts} & {'dev', 'holdout'}
+    if not allow_holdout and (split == 'holdout' or 'holdout' in markers):
+        raise ValueError('holdout_requires_allow')
+    if markers - {split}:
+        raise ValueError('split_mock_mismatch')
+    safe_path(mock_root, mock_root)
+    if mock_root.name.casefold() == split:
+        root = mock_root
+    else:
+        matches = [child for child in mock_root.iterdir() if child.name.casefold() == split]
+        if len(matches) != 1:
+            raise ValueError('split_mock_mismatch')
+        root = safe_path(matches[0], mock_root)
+    folders = []
+    for folder in sorted(root.iterdir()):
+        safe_path(folder, root)
+        if not folder.is_dir():
+            continue
+        if folder.name.casefold() in {'dev', 'holdout'}:
+            raise ValueError('split_mock_mismatch')
+        folders.append(folder)
+    if case_ids is not None:
+        if len(case_ids) != len(set(case_ids)) or not set(case_ids) <= {p.name for p in folders}:
+            raise ValueError('invalid_case_selection')
+        folders = [p for p in folders if p.name in case_ids]
+    return folders
+
+
+def _read_runs(path):
+    safe_path(path, path.parent)
+    if not path.exists():
+        return {}
+    try:
+        runs = require_mapping(json.loads(path.read_text(encoding='utf-8')))
+    except ValueError:
+        raise ValueError('invalid_runs_mapping') from None
+    if not all(isinstance(key, str) and isinstance(value, str) for key, value in runs.items()):
+        raise ValueError('invalid_runs_mapping')
+    return runs
+
+
+def _replay_case(folder, target, rules, kb, cache):
+    # Collector 및 지식 로더가 링크를 따라가기 전에 입력 트리를 검사한다.
+    for _ in walk_files(folder):
+        pass
+    mapper = rp._make_mapper('cached', kb, 0, rules=rules, cache_dir=cache)
+    drafter = Drafter(CachedClient(None, cache))
+    rp.replay(
+        MockCollector(folder), rules, rp.DEFAULT_FROM, rp.DEFAULT_TO,
+        runner=rp.RUNNERS['pipeline'], runner_name='pipeline', run_dir=target,
+        mapper=mapper, knowledge=kb, kb=kb, drafter=drafter, drafter_mode='cached',
+        decisions_path=folder / 'decisions.jsonl',
+    )
+    metadata = safe_path(target / 'run.json', target)
+    run = require_mapping(json.loads(metadata.read_text(encoding='utf-8')))
+    if run.get('freshness_failed'):
+        raise ValueError('freshness_failed')
+
+
+def run_synth_replay(*, data_root: Path, knowledge: Path, mock_root: Path, out: Path,
+                     mapper='cached', drafter='cached', split='dev',
+                     allow_holdout=False, case_ids=None):
+    """split별 성공 목록을 병합하고 이번 실패는 목록에서 제외한다."""
+    if mapper != 'cached' or drafter != 'cached':
+        raise ValueError('cached_only')
+    folders = _folders(mock_root, split, allow_holdout, case_ids)
+    validate_output(out)
+    runs_path = out.parent / f'runs_{split}.json'
+    validate_output(runs_path)
+    runs = _read_runs(runs_path)
+    cache = safe_path(data_root / 'mock' / 'llm_cache', data_root)
+    for root in (knowledge, cache):
+        safe_path(root, root)
+        if root.exists():
+            for _ in walk_files(root):
+                pass
+    kb = load_knowledge(knowledge)
+    safe_path(rp.RULES_PATH, rp.RULES_PATH.parent)
+    rules = require_mapping(yaml.safe_load(rp.RULES_PATH.read_text(encoding='utf-8')))
+    attempts = []
+    for folder in folders:
+        target = safe_path(out / split / folder.name, out)
+        runs.pop(folder.name, None)
+        try:
+            _replay_case(folder, target, rules, kb, cache)
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError,
+                IndexError, StopIteration, yaml.YAMLError) as error:
+            reason = 'mapper_cache_miss' if isinstance(error, rp.MapperCacheMiss) else 'replay_failed'
+            attempts.append(dict(case_id=folder.name, status='NOT RUN', reason=reason))
+            continue
+        runs[folder.name] = target.as_posix()
+        attempts.append(dict(case_id=folder.name, status='PASS'))
+    report = dict(split=split, mapper='cached', drafter='cached',
+                  attempted=len(attempts), completed=sum(a['status'] == 'PASS' for a in attempts),
+                  recorded=len(runs), attempts=attempts)
+    write_json(runs_path, runs)
+    write_json(out.parent / f'{split}_replay_attempts.json', report)
+    return report
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('data-root', 'knowledge', 'mock-root', 'out'):
+        parser.add_argument('--' + name, type=Path, required=True)
+    for name in ('mapper', 'drafter'):
+        parser.add_argument('--' + name, choices=['cached'], default='cached')
+    parser.add_argument('--split', choices=['dev', 'holdout'], default='dev')
+    parser.add_argument('--allow-holdout', action='store_true')
+    parser.add_argument('--case-ids', nargs='+')
+    args = parser.parse_args(argv)
+    try:
+        report = run_synth_replay(**vars(args))
+    except (OSError, ValueError, RuntimeError, yaml.YAMLError):
+        parser.exit(2, 'invalid_replay_input\n')
+    print(f"{report['split']} completed={report['completed']}; attempted={report['attempted']}")
+    return int(report['completed'] != report['attempted'])
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
