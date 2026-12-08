@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from recon.knowledge import KnowledgeBase, KnowledgeDoc
-from recon.retriever import RetrievalQuery, extract_keywords, retrieve_paragraphs, split_paragraphs
+from recon.retriever import RetrievalQuery, extract_keywords, retrieve_paragraphs, split_paragraphs, _is_effective
 from scripts.build_corpus_manifest import safe_path, walk_files, write_json, validate_output, input_errors
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -64,10 +64,12 @@ def _documents(corpus):
     return KnowledgeBase(tuple(docs)), entries
 
 
-def _retrievable_locations(kb, expected):
+def _retrievable_locations(kb, expected, as_of=None):
     """검색 가능 분모는 말뭉치 내 문서·앵커의 존재로 정의한다."""
     available = set()
     for doc in kb.docs:
+        if as_of is not None and not _is_effective(doc, as_of):
+            continue
         paragraphs = split_paragraphs(doc)
         if paragraphs:
             available.add((doc.id, 'document'))
@@ -93,13 +95,15 @@ def evaluate_location_retrieval(corpus, truth, as_of):
             purpose='code', top_k=5, exclude_doc_ids=(source,) if source else ()) if keywords else ()
         expected = {(r['doc_id'], r['anchor']) for r in query['locations']}
         retrievable = _retrievable_locations(kb, expected)
-        recall, outside, retrievable_recall = {}, {}, {}
+        as_of_retrievable = _retrievable_locations(kb, expected, as_of)
+        recall, outside, retrievable_recall, as_of_recall = {}, {}, {}, {}
         for k in (1, 3, 5):
             found = {(c.doc_id, c.paragraph) for c in candidates[:k]}
             matched = {e for e in expected if e in found or
                        (e[1] == 'document' and any(d == e[0] for d, _ in found))}
             recall[str(k)] = dict(numerator=len(matched), denominator=len(expected))
             retrievable_recall[str(k)] = dict(numerator=len(matched & retrievable), denominator=len(retrievable))
+            as_of_recall[str(k)] = dict(numerator=len(matched & as_of_retrievable), denominator=len(as_of_retrievable))
             outside[str(k)] = sum((d, a) not in expected and (d, 'document') not in expected
                                   for d, a in found)
         leaks, unknown = 0, 0
@@ -113,6 +117,9 @@ def evaluate_location_retrieval(corpus, truth, as_of):
         reports.append(dict(source='original', split='original', signal=query['signal'],
             retrievable_truth_count=len(retrievable), unavailable_truth_count=len(expected-retrievable),
             retrievable_recall=retrievable_recall,
+            as_of_retrievable_truth_count=len(as_of_retrievable),
+            as_of_unavailable_truth_count=len(expected-as_of_retrievable),
+            as_of_retrievable_recall=as_of_recall,
             recall=recall, outside_candidates=outside, temporal_leaks=None if unknown else leaks,
             leak_status='NOT_VERIFIED' if unknown else 'VERIFIED',
             verified_temporal_leaks=leaks, unverified_candidates=unknown,
@@ -120,7 +127,7 @@ def evaluate_location_retrieval(corpus, truth, as_of):
             candidates=[dict(doc_id=c.doc_id, version=c.version, anchor=c.paragraph) for c in candidates]))
     return dict(as_of=as_of.isoformat(), queries=reports,
         limitations=['raw records are metadata-only; KMS body retrieval uses v1 retriever',
-                     '검색 가능 분모는 문서·앵커 존재 기준이며 시간 필터·키워드 매칭·순위 성공을 뜻하지 않음',
+                     '전체 검색 가능 분모는 모든 판의 문서·앵커 존재 기준; as_of 분모는 검색기와 같은 유효기간 필터 적용; 키워드·순위 성공을 뜻하지 않음',
                      '원본 43개는 파일명 메타데이터만 사용하여 distractor(사람별 기록·CSV) 효과와 정답 밖 후보 수·순위가 과소 추정됨; 본문 검색으로 확대하지 않음',
                      'unknown observation dates prevent a verified zero-leak claim',
                      'KMS earlier checklist versions are reconstructed historical summaries'])

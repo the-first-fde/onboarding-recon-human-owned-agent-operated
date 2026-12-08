@@ -113,9 +113,14 @@ def _listed_holdout_input(relative):
     return current
 
 
-def _verify_holdout(truth, audit_path, day):
+def _verify_holdout(truth, audit_path, day, run_dirs):
     try:
         manifest = require_mapping(json.loads(_manifest_path().read_text(encoding='utf-8')))
+    except (OSError, ValueError):
+        _audit(audit_path, 'manifest_rejected', day, reason='holdout_manifest_mismatch')
+        raise ValueError('holdout_manifest_mismatch') from None
+    _verify_replay_inputs(run_dirs, manifest, audit_path, day)
+    try:
         if not isinstance(truth, Path):
             raise ValueError('holdout_truth_file_required')
         inputs = _listed_holdout_input(manifest['inputs_path'])
@@ -125,13 +130,31 @@ def _verify_holdout(truth, audit_path, day):
         _audit(audit_path, 'manifest_rejected', day, reason='holdout_manifest_mismatch')
         raise ValueError('holdout_manifest_mismatch') from None
     _audit(audit_path, 'manifest_verified', day)
+    return manifest
+
+
+def _registered_holdout_paths():
+    """고정 manifest의 경로는 IO하지 않고 보호 대상 이름으로만 쓴다."""
+    target = _manifest_path()
+    if not target.exists():
+        return []
+    manifest = require_mapping(json.loads(target.read_text(encoding='utf-8')))
+    paths = []
+    for key in ('truth_path', 'inputs_path'):
+        relative = Path(manifest[key])
+        if relative.is_absolute() or '..' in relative.parts or not relative.parts or relative.parts[0] not in {'data', 'out'}:
+            raise ValueError('invalid_manifest_path')
+        paths.append(ROOT / relative)
+    return paths
 
 
 def _protect_output(output, truth, audit, *, protect_manifest=True):
     output = output.resolve()
-    protected = [Path(truth).resolve(), Path(audit or HOLDOUT_AUDIT_PATH).resolve()]
+    protected = [Path(truth).resolve(), HOLDOUT_AUDIT_PATH.resolve()]
+    if audit is not None:
+        protected.append(Path(audit).resolve())
     if protect_manifest:
-        protected.append(_manifest_path())
+        protected.extend([_manifest_path(), *_registered_holdout_paths()])
     if any(output == p or output in p.parents or p in output.parents for p in protected):
         raise ValueError('protected_output_path')
 
@@ -214,6 +237,26 @@ def _select_run_path(path, *children):
     return current
 
 
+def _replay_inputs(path):
+    target = _select_run_path(path, 'replay_inputs.json')
+    return require_mapping(json.loads(target.read_text(encoding='utf-8'))) if target else None
+
+
+def _verify_replay_inputs(run_dirs, manifest, audit, day):
+    """파일 내용 경로를 열지 않고 고정 목록과 실행 시점의 해시 목록을 비교한다."""
+    try:
+        for case, path in run_dirs.items():
+            sidecar = _replay_inputs(path)
+            expected = [row for row in manifest['input_files'] if Path(row['path']).parts[0] == case]
+            if not expected or sidecar != dict(schema_version='1.0', split='holdout', case_id=case,
+                    input_root=manifest['inputs_path'], files=expected):
+                raise ValueError('holdout_replay_inputs_mismatch')
+    except (OSError, ValueError, KeyError, TypeError):
+        _audit(audit, 'replay_inputs_rejected', day, reason='holdout_replay_inputs_mismatch')
+        raise ValueError('holdout_replay_inputs_mismatch') from None
+    _audit(audit, 'replay_inputs_verified', day, case_ids=sorted(run_dirs))
+
+
 def _load_run(path, day):
     target = _select_run_path(path, day.isoformat(), 'freshness.json')
     if target is None:
@@ -229,6 +272,11 @@ def _run_metadata(path, run):
         return None
     result = {key: getattr(run, key, None) for key in ('runner', 'rules_version', 'knowledge_version')}
     result['run_path'] = Path(path).as_posix()
+    try:
+        result['replay_inputs'] = _replay_inputs(path)
+    except (OSError, ValueError):
+        result['replay_inputs'] = None
+        result['replay_inputs_status'] = 'invalid'
     summary = _select_run_path(path, 'run.json')
     conditions, reasons = None, []
     try:
@@ -583,7 +631,7 @@ def _run_last_day(metadata):
 def score_expanded(run_dirs, truth, split, day, *, allow_holdout=False, audit_path=None):
     _authorize(split, allow_holdout, audit_path, day)
     if split == 'holdout':
-        _verify_holdout(truth, audit_path, day)
+        _verify_holdout(truth, audit_path, day, run_dirs)
     truth = _load_truth(truth, split, audit_path, day)
     metadata = {}
     groups = (_original_groups(run_dirs, truth, day, metadata) if split == 'original' else

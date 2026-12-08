@@ -12,7 +12,7 @@ from recon.collectors import MockCollector
 from recon.drafter import CachedClient, Drafter
 from recon.knowledge import load_knowledge
 from scripts.build_corpus_manifest import (
-    require_mapping, safe_path, validate_output, walk_files, write_json,
+    require_mapping, safe_path, validate_output, walk_files, write_json, file_sha256,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -71,6 +71,14 @@ def _read_runs(path):
     return runs
 
 
+def _input_snapshot(folder, split):
+    names = {'cases.json', 'events.jsonl', 'checklist.jsonl', 'distractors.jsonl', 'decisions.jsonl'}
+    files = [dict(path=p.relative_to(folder.parent).as_posix(), sha256=file_sha256(p))
+             for p in sorted(walk_files(folder)) if p.parent == folder and p.name in names]
+    return dict(schema_version='1.0', split=split, case_id=folder.name,
+                input_root=folder.parent.relative_to(ROOT).as_posix(), files=files)
+
+
 def _replay_case(folder, target, rules, kb, cache):
     # Collector 및 지식 로더가 링크를 따라가기 전에 입력 트리를 검사한다.
     for _ in walk_files(folder):
@@ -116,7 +124,13 @@ def run_synth_replay(*, data_root: Path, knowledge: Path, mock_root: Path, out: 
         target = safe_path(out / split / folder.name, out)
         runs.pop(folder.name, None)
         try:
+            sidecar = safe_path(target / 'replay_inputs.json', target)
+            sidecar.unlink(missing_ok=True)
+            snapshot = _input_snapshot(folder, split)
             _replay_case(folder, target, rules, kb, cache)
+            if snapshot != _input_snapshot(folder, split):
+                raise ValueError('replay_inputs_changed')
+            write_json(sidecar, snapshot)
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError,
                 IndexError, StopIteration, yaml.YAMLError) as error:
             reason = 'mapper_cache_miss' if isinstance(error, rp.MapperCacheMiss) else 'replay_failed'

@@ -253,3 +253,83 @@ def test_score_output_cannot_overwrite_protected_files(tmp_path, monkeypatch, ta
         es.main(['--truth', str(truth), '--runs', str(tmp_path/'runs.json'), '--split', 'holdout',
                  '--allow-holdout', '--audit', str(audit), '--day', str(DAY), '--out', str(targets[target])])
     assert truth.read_bytes() == before and not audit.exists()
+
+
+@pytest.mark.parametrize('change', ['missing', 'hash', 'case', 'split', 'path'])
+def test_holdout_replay_inputs_rejected_before_label_access(tmp_path, monkeypatch, change):
+    truth, inputs = holdout_files(tmp_path)
+    case = inputs/'T02'; case.mkdir()
+    (case/'events.jsonl').write_text('{}\n', encoding='utf-8', newline='\n')
+    manifest = es.freeze_holdout(truth, inputs)
+    folder = tmp_path/'run'; write_run(folder, cases=('T02',))
+    files = [r for r in manifest['input_files'] if r['path'].startswith('T02/')]
+    sidecar = dict(schema_version='1.0', split='holdout', case_id='T02',
+                   input_root=manifest['inputs_path'], files=files)
+    if change == 'hash':
+        sidecar['files'] = [dict(path=files[0]['path'], sha256='0'*64)]
+    elif change == 'case': sidecar['case_id'] = 'T01'
+    elif change == 'split': sidecar['split'] = 'dev'
+    elif change == 'path': sidecar['input_root'] = 'out/other/holdout'
+    if change != 'missing': write_json(folder/'replay_inputs.json', sidecar)
+    audit = tmp_path/'audit.jsonl'; monkeypatch.setattr(es, 'HOLDOUT_AUDIT_PATH', audit)
+    monkeypatch.setattr(es, '_load_truth', lambda *a: pytest.fail('labels accessed'))
+    original_hash = es.file_sha256
+    monkeypatch.setattr(es, 'file_sha256', lambda path: pytest.fail('truth bytes accessed') if path == truth else original_hash(path))
+    with pytest.raises(ValueError, match='holdout_replay_inputs_mismatch'):
+        es.score_expanded({'T02': folder}, truth, 'holdout', DAY, allow_holdout=True, audit_path=audit)
+    records = [json.loads(s) for s in audit.read_text(encoding='utf-8').splitlines()]
+    assert records[-1]['action'] == 'replay_inputs_rejected'
+    assert not any(r['action'] == 'truth_access' for r in records)
+
+
+def test_matching_holdout_sidecar_and_dev_metadata(tmp_path, monkeypatch):
+    truth, inputs = holdout_files(tmp_path)
+    case = inputs/'T02'; case.mkdir()
+    (case/'events.jsonl').write_text('{}\n', encoding='utf-8', newline='\n')
+    manifest = es.freeze_holdout(truth, inputs)
+    folder = tmp_path/'run'; write_run(folder, cases=('T02',))
+    sidecar = dict(schema_version='1.0', split='holdout', case_id='T02',
+        input_root=manifest['inputs_path'], files=[r for r in manifest['input_files'] if r['path'].startswith('T02/')])
+    write_json(folder/'replay_inputs.json', sidecar)
+    audit = tmp_path/'audit.jsonl'; monkeypatch.setattr(es, 'HOLDOUT_AUDIT_PATH', audit)
+    result = es.score_expanded({'T02': folder}, truth, 'holdout', DAY, allow_holdout=True, audit_path=audit)
+    assert result['official_eligible'] is True
+    assert result['run_metadata']['T02']['replay_inputs'] == sidecar
+    sidecar['split'] = 'dev'; sidecar['case_id'] = 'T01'
+    write_run(folder)
+    write_json(folder/'replay_inputs.json', sidecar)
+    dev = es.score_expanded({'T01': folder}, build_expanded_truth(spec(), {}), 'dev', DAY)
+    assert dev['run_metadata']['T01']['replay_inputs'] == sidecar
+    assert dev['official_eligible'] is True
+
+
+@pytest.mark.parametrize('split', ['dev', 'original'])
+@pytest.mark.parametrize('kind', ['truth', 'inputs', 'manifest', 'audit'])
+@pytest.mark.parametrize('relation', ['same', 'parent', 'child'])
+def test_all_splits_protect_frozen_paths_before_score_io(tmp_path, monkeypatch, split, kind, relation):
+    truth, inputs = holdout_files(tmp_path); es.freeze_holdout(truth, inputs)
+    audit = tmp_path/'fixed.jsonl'; monkeypatch.setattr(es, 'HOLDOUT_AUDIT_PATH', audit)
+    protected = dict(truth=truth, inputs=inputs, manifest=es._manifest_path(), audit=audit)[kind]
+    output = protected if relation == 'same' else protected.parent if relation == 'parent' else protected/'nested'
+    monkeypatch.setattr(es, 'score_expanded', lambda *a, **kw: pytest.fail('score IO'))
+    with pytest.raises(ValueError, match='protected_output_path'):
+        es.main(['--truth', str(tmp_path/'other_truth.json'), '--runs', str(tmp_path/'absent.json'),
+                 '--audit', str(tmp_path/'other_audit.jsonl'), '--split', split,
+                 '--day', str(DAY), '--out', str(output)])
+    assert not audit.exists()
+
+
+def test_as_of_retrievable_excludes_future_and_expired_anchors():
+    corpus = {'documents': [dict(doc_id='doc', version=version, kind='template', source_path='fake.md',
+        body=body, item_ids=['ON-15', 'ON-30'], effective_from=start, effective_to=end)
+        for version, body, start, end in [
+            ('old', '| ON-15 | 합성 보안 |', '2026-01-01', '2026-11-19'),
+            ('new', '| ON-30 | 합성 보안 |', '2026-11-19', None)]]}
+    truth = {'queries': [dict(signal='sig', signal_on='2026-11-18', text='합성 보안', locations=[
+        dict(doc_id='doc', anchor='ON-15'), dict(doc_id='doc', anchor='ON-30')])]}
+    for day in (date(2026,11,18), date(2026,11,19)):
+        row = le.evaluate_location_retrieval(corpus, truth, day)['queries'][0]
+        assert row['retrievable_truth_count'] == 2
+        assert row['as_of_retrievable_truth_count'] == row['as_of_unavailable_truth_count'] == 1
+        assert row['recall']['5'] == dict(numerator=1, denominator=2)
+        assert row['as_of_retrievable_recall']['5'] == dict(numerator=1, denominator=1)

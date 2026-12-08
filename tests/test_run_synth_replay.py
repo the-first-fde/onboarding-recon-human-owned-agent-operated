@@ -301,3 +301,36 @@ def test_invalid_existing_mapping_rejected_before_replay(replay_module, inputs, 
     with pytest.raises(ValueError):
         replay_module.run_synth_replay(**inputs)
     assert mapping.read_text(encoding='utf-8') == content
+
+
+@pytest.mark.parametrize('split', ['dev', 'holdout'])
+def test_replay_records_actual_input_hashes(replay_module, inputs, monkeypatch, split):
+    import hashlib
+    m = replay_module
+    folder = inputs['mock_root']/split/'C03'; folder.mkdir(parents=True)
+    for name in ('cases.json', 'events.jsonl', 'checklist.jsonl', 'distractors.jsonl', 'decisions.jsonl'):
+        (folder/name).write_text('{}\n', encoding='utf-8', newline='\n')
+    (folder/'labels.jsonl').write_text('not an input', encoding='utf-8', newline='\n')
+    monkeypatch.setattr(m.rp, '_make_mapper', lambda *a, **kw: None)
+    monkeypatch.setattr(m.rp, 'replay', lambda *a, **kw: publish_fake_run(kw))
+    report = m.run_synth_replay(**inputs, split=split, allow_holdout=split=='holdout', case_ids=['C03'])
+    assert report['completed'] == 1
+    row = json.loads((inputs['out']/split/'C03'/'replay_inputs.json').read_text(encoding='utf-8'))
+    assert row == dict(schema_version='1.0', split=split, case_id='C03',
+        input_root=folder.parent.relative_to(m.ROOT).as_posix(), files=[
+            dict(path=(Path('C03')/name).as_posix(), sha256=hashlib.sha256(b'{}\n').hexdigest())
+            for name in ('cases.json', 'checklist.jsonl', 'decisions.jsonl', 'distractors.jsonl', 'events.jsonl')])
+
+
+def test_input_mutation_during_replay_invalidates_success(replay_module, inputs, monkeypatch):
+    m = replay_module
+    folder = inputs['mock_root']/'dev'/'A01'
+    (folder/'events.jsonl').write_text('{}\n', encoding='utf-8', newline='\n')
+    monkeypatch.setattr(m.rp, '_make_mapper', lambda *a, **kw: None)
+    def replay(*a, **kw):
+        (folder/'events.jsonl').write_text('{"changed":true}\n', encoding='utf-8', newline='\n')
+        publish_fake_run(kw)
+    monkeypatch.setattr(m.rp, 'replay', replay)
+    report = m.run_synth_replay(**inputs, case_ids=['A01'])
+    assert report['completed'] == 0
+    assert not (inputs['out']/'dev'/'A01'/'replay_inputs.json').exists()
