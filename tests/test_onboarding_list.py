@@ -8,7 +8,7 @@ from recon.models import Case
 from recon.output import CaseStatus, StatusFile
 from test_pipeline import SyntheticCollector, make_case, make_event, make_rules, stamp
 from ui import api_client, viewer_data
-from ui_helpers import select_row
+from ui_helpers import APP_TEST_TIMEOUT, select_row
 
 
 @pytest.mark.parametrize('department', [None, '', '가상개발팀'])
@@ -58,7 +58,7 @@ def app(monkeypatch, no_external_network):
 
 
 def test_list_navigation_filters_and_missing_id(app):
-    app.run(timeout=10)
+    app.run(timeout=APP_TEST_TIMEOUT)
     assert not app.exception
     assert app.title[0].value == '온보딩 상태'
     assert [m.value for m in app.metric] == ['2명']

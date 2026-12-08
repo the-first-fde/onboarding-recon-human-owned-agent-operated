@@ -239,7 +239,7 @@ def test_deterministic_and_preserves_unrelated_files(raw, tmp_path):
 
 def test_cli_entrypoint(raw, tmp_path):
     help_result = subprocess.run([sys.executable, 'scripts/build_knowledge.py', '--help'],
-                                 capture_output=True, text=True)
+                                 capture_output=True, text=True, encoding='utf-8')
     assert help_result.returncode == 0, help_result.stderr
     assert '--raw' in help_result.stdout and '--out' in help_result.stdout
     # 별도 프로세스에서도 허용 기준만 합성 테스트 폴더로 바꾼다.
@@ -248,7 +248,7 @@ def test_cli_entrypoint(raw, tmp_path):
                  'build.OUT_BASE = Path(sys.argv[1]); '
                  'raise SystemExit(build.main(sys.argv[2:]))')
     result = subprocess.run([sys.executable, '-c', bootstrap, str(tmp_path), '--raw', str(raw),
-                             '--out', str(tmp_path / 'cli')], capture_output=True, text=True)
+                             '--out', str(tmp_path / 'cli')], capture_output=True, text=True, encoding='utf-8')
     assert result.returncode == 0, result.stderr
     assert len(load_knowledge(tmp_path / 'cli').docs) == 5
 

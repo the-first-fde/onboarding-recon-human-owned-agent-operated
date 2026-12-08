@@ -4,6 +4,8 @@ from pathlib import Path
 
 import pytest
 
+from ui_helpers import APP_TEST_TIMEOUT
+
 from ui import api_client
 
 
@@ -27,7 +29,7 @@ def calendar_app(dates, snapshots=()):
     app = testing.AppTest.from_string(SCRIPT)
     app.session_state['dates'] = dates
     app.session_state['snapshots'] = snapshots
-    return app.run(timeout=10)
+    return app.run(timeout=APP_TEST_TIMEOUT)
 
 
 def test_calendar_latest_click_and_disabled_dates(no_external_network):
@@ -194,6 +196,7 @@ def test_calendar_compact_style_is_scoped_and_outside_month_has_no_buttons(no_ex
 
 
 def test_date_buttons_stretch_without_changing_month_buttons(monkeypatch, no_external_network):
+    pytest.importorskip('streamlit')
     from streamlit.delta_generator import DeltaGenerator
     original = DeltaGenerator.button
     calls = []
