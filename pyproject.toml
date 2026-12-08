@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "recon"
 version = "0.1.0"
 description = "온보딩 대사(reconciliation) 에이전트"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
   "pyyaml>=6",
   "pydantic>=2",

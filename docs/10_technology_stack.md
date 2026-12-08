@@ -40,7 +40,7 @@ v1 이력(BACKLOG E0 ~ E8)과 병합 PR 은 그대로 두고, v2 이슈가 재�
 
 | 층 | 선택 | 버전 | 도입 이슈 | 결정 |
 |---|---|---|---|---|
-| 언어 | Python | 3.11 이상 (기준 환경 3.12.4) | 기존 | — |
+| 언어 | Python | 3.12 이상 (기준 환경 3.12.4, CI 3.12) | 기존 · E15-08 | — |
 | 도메인 계약 | Pydantic · PyYAML | 2.14.4 · 6.0.4 | 기존 | ADR-004 |
 | API | FastAPI · uvicorn | 0.165.1 · 0.55.0 | 기존 | ADR-008 |
 | DB | PostgreSQL + pgvector (Docker 이미지 `pgvector/pgvector:0.8.7-pg18-trixie`) | PostgreSQL 18 · pgvector 0.8.7 | E11-01 #14 | ADR-010 |
@@ -54,7 +54,7 @@ v1 이력(BACKLOG E0 ~ E8)과 병합 PR 은 그대로 두고, v2 이슈가 재�
 | Node | Node.js LTS | 22.12 이상 (Vite 8 요구), 기준 환경 22.23.1 | E14-01 | ADR-009 |
 | 기존 화면 | Streamlit | 1.68.0 | 기존 (E14-05 까지) | ADR-005 |
 
-호환 확인: LangGraph 1.2.25 는 `langchain-core >=1.4.7,<2` 를 요구하고 지금 환경(1.8.5)과 맞는다. 체크포인터는 `psycopg >=3.2` 로 위 psycopg 3.3.9 와 맞는다. SQLAlchemy 2.1 은 PyPI 표기상 Python 3.11 이상을 요구하고(2026-12-07 조회) `requires-python >=3.11` 과 맞는다.
+호환 확인: LangGraph 1.2.25 는 `langchain-core >=1.4.7,<2` 를 요구하고 지금 환경(1.8.5)과 맞는다. 체크포인터는 `psycopg >=3.2` 로 위 psycopg 3.3.9 와 맞는다. SQLAlchemy 2.1 은 PyPI 표기상 Python 3.11 이상을 요구하고(2026-12-07 조회) `requires-python >=3.12` 를 만족한다.
 
 ## 3. 넣지 않는 것
 
