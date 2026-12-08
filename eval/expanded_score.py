@@ -6,6 +6,7 @@ from collections import defaultdict
 from datetime import date, datetime, timezone
 import hashlib
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -99,12 +100,37 @@ def _load_truth(truth, split, audit_path, day):
     return value
 
 
-def _load_run(path, day):
+def _select_run_path(path, *children):
+    """runs의 문자열은 이름 비교에만 쓰고 IO 경로는 out 목록에서 고른다."""
     if path is None:
         return None
-    folder = _inside(Path(path), ROOT/'out')
-    target = safe_path(folder/day.isoformat()/'freshness.json', folder)
-    if not target.exists():
+    requested = Path(path)
+    if '..' in requested.parts:
+        return None
+    if not requested.is_absolute():
+        requested = Path.cwd()/requested
+    root = safe_path(ROOT/'out', ROOT/'out')
+    if not requested.is_relative_to(root):
+        return None
+    parts = (*requested.relative_to(root).parts, *children)
+    current = root
+    for name in parts:
+        try:
+            selected = next((entry for entry in current.iterdir()
+                             if os.path.normcase(entry.name) == os.path.normcase(name)), None)
+        except (FileNotFoundError, NotADirectoryError):
+            return None
+        if selected is None:
+            return None
+        if selected.is_symlink() or getattr(selected, 'is_junction', lambda: False)():
+            raise ValueError('linked_path')
+        current = selected
+    return current
+
+
+def _load_run(path, day):
+    target = _select_run_path(path, day.isoformat(), 'freshness.json')
+    if target is None:
         return None
     result = read_freshness(target)
     if kst_date(result.as_of) != day:
@@ -117,8 +143,8 @@ def _run_metadata(path, run):
         return None
     result = {key: getattr(run, key, None) for key in ('runner', 'rules_version', 'knowledge_version')}
     result['run_path'] = Path(path).as_posix()
-    summary = _inside(Path(path)/'run.json', ROOT/'out')
-    if summary.exists():
+    summary = _select_run_path(path, 'run.json')
+    if summary is not None:
         conditions = RunSummary.model_validate_json(summary.read_text(encoding='utf-8'))
         result.update({key: getattr(conditions, key) for key in
                        ('mapper_mode', 'drafter_mode', 'api_calls', 'full_range', 'limits')})

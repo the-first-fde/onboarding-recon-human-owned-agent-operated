@@ -1,5 +1,5 @@
 """E15-02 CI 경계 회귀: 가짜 checkout과 합성 파일만 사용한다."""
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import pytest
@@ -172,3 +172,127 @@ def test_audit_os_errors_prevent_truth_access(checkout, monkeypatch, error_type)
     monkeypatch.setattr(es, '_load_run', lambda *a: pytest.fail('run was accessed'))
     with pytest.raises(error_type):
         es.score_expanded({}, {}, 'holdout', date(2026, 11, 18), allow_holdout=True, audit_path=audit)
+
+
+@pytest.mark.parametrize('location', ['external', 'external_existing', 'missing', 'traversal'])
+def test_s6549_run_content_does_not_probe_requested_path(checkout, tmp_path, monkeypatch, location):
+    from test_e1502_expanded import spec
+    targets = {'external': tmp_path/'external'/'run',
+               'external_existing': tmp_path/'external'/'existing',
+               'missing': checkout/'out'/'unknown'/'run',
+               'traversal': checkout/'out'/'..'/'..'/'external'/'run'}
+    requested = targets[location]
+    if location == 'external_existing':
+        requested.mkdir(parents=True)
+        (requested/'run.json').write_text('{}', encoding='utf-8', newline='\n')
+    for method in ('resolve', 'exists', 'stat', 'is_dir', 'is_file', 'open'):
+        original = getattr(Path, method)
+
+        def guarded(path, *a, _original=original, **kw):
+            if path == requested or requested in path.parents:
+                pytest.fail('run JSON path reached filesystem probe')
+            return _original(path, *a, **kw)
+
+        monkeypatch.setattr(Path, method, guarded)
+    report = es.score_expanded({'T01': requested.as_posix()},
+                               bt.build_expanded_truth(spec(), {}), 'dev', date(2026, 11, 18))
+    assert report['missing_runs'] == ['T01'] and report['status'] == 'NOT RUN'
+    assert report['groups'][0]['metrics']['VM-04a']['numerator'] is None
+
+
+def test_s6549_metadata_does_not_resolve_or_probe_unknown_folder(checkout, monkeypatch):
+    from types import SimpleNamespace
+    requested = checkout/'out'/'missing'
+    original = Path.resolve
+
+    def guarded(path, *a, **kw):
+        if path == requested or requested in path.parents:
+            pytest.fail('metadata resolved unlisted run JSON path')
+        return original(path, *a, **kw)
+
+    monkeypatch.setattr(Path, 'resolve', guarded)
+    metadata = es._run_metadata(requested.as_posix(), SimpleNamespace(runner='pipeline'))
+    assert metadata['conditions'] == 'unknown: run.json missing; functional verification only'
+
+
+@pytest.mark.parametrize('relative', [False, True])
+def test_s6549_reads_only_paths_returned_from_directory_listings(checkout, monkeypatch, relative):
+    from recon.output import FreshnessFile
+    folder = checkout/'out'/'runs'/'dev'/'T01'
+    day = date(2026, 11, 18)
+    instant = datetime.fromisoformat('2026-11-18T18:00:00+09:00')
+    payload = FreshnessFile(schema_version='1.0', as_of=instant, runner='pipeline',
+        rules_version='synthetic', knowledge_version='synthetic', signals=[], proposals=[],
+        summary=FreshnessFile.summarize([], []))
+    summary = es.RunSummary(schema_version='1.0', generated_at=instant, runner='pipeline',
+        from_=date(2026, 8, 10), to=date(2026, 11, 23), at='18:00', full_range=True,
+        mapper_mode='cached', drafter_mode='cached', api_calls=0, blocked_events=0,
+        cache_hits=0, cache_writes=0, freshness_failed=[], limits=[])
+    cm.write_json(folder/day.isoformat()/'freshness.json', payload.model_dump(mode='json'))
+    cm.write_json(folder/'run.json', summary.model_dump(mode='json', by_alias=True))
+    listed = []
+    original_iterdir, original_read = Path.iterdir, Path.read_text
+
+    def listing(path):
+        entries = list(original_iterdir(path))
+        listed.extend(entries)
+        return iter(entries)
+
+    def read(path, *a, **kw):
+        if path.name in {'freshness.json', 'run.json'}:
+            assert any(path is entry for entry in listed)
+        return original_read(path, *a, **kw)
+
+    monkeypatch.setattr(Path, 'iterdir', listing)
+    monkeypatch.setattr(Path, 'read_text', read)
+    for method in ('resolve', 'exists'):
+        original = getattr(Path, method)
+
+        def guarded(path, *a, _original=original, **kw):
+            if path == folder or folder in path.parents:
+                pytest.fail('run folder used in resolve/exists')
+            return _original(path, *a, **kw)
+
+        monkeypatch.setattr(Path, method, guarded)
+    monkeypatch.chdir(checkout)
+    requested = folder.relative_to(checkout).as_posix() if relative else folder.as_posix()
+    result = es._load_run(requested, day)
+    metadata = es._run_metadata(requested, result)
+    assert result == payload
+    assert metadata['mapper_mode'] == metadata['drafter_mode'] == 'cached'
+    assert metadata['api_calls'] == 0 and metadata['limits'] == [] and metadata['full_range']
+
+
+@pytest.mark.parametrize('day_exists', [False, True])
+def test_s6549_missing_day_or_freshness_stays_not_run(checkout, day_exists):
+    from test_e1502_expanded import spec
+    folder = checkout/'out'/'runs'/'T01'
+    folder.mkdir(parents=True)
+    if day_exists:
+        (folder/'2026-11-18').mkdir()
+    result = es.score_expanded({'T01': folder.as_posix()},
+                              bt.build_expanded_truth(spec(), {}), 'dev', date(2026, 11, 18))
+    assert result['status'] == 'NOT RUN' and result['missing_runs'] == ['T01']
+
+
+def test_s6549_file_instead_of_run_folder_is_missing(checkout):
+    path = checkout/'out'/'not-directory'
+    path.write_text('synthetic', encoding='utf-8', newline='\n')
+    assert es._load_run(path.as_posix(), date(2026, 11, 18)) is None
+
+
+@pytest.mark.parametrize('component', ['run', 'day', 'freshness', 'summary'])
+@pytest.mark.parametrize('link_method', ['is_symlink', 'is_junction'])
+def test_s6549_rejects_links_in_listed_components(checkout, monkeypatch, component, link_method):
+    folder = checkout/'out'/'runs'/'T01'
+    day = folder/'2026-11-18'
+    day.mkdir(parents=True)
+    freshness, summary = day/'freshness.json', folder/'run.json'
+    for path in (freshness, summary):
+        path.write_text('{}', encoding='utf-8', newline='\n')
+    bad = {'run': folder, 'day': day, 'freshness': freshness, 'summary': summary}[component]
+    original = getattr(Path, link_method, lambda path: False)
+    monkeypatch.setattr(Path, link_method, lambda path: path == bad or original(path), raising=False)
+    children = ('run.json',) if component == 'summary' else ('2026-11-18', 'freshness.json')
+    with pytest.raises(ValueError, match='linked_path'):
+        es._select_run_path(folder.as_posix(), *children)
