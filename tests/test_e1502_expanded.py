@@ -30,9 +30,28 @@ def checkout_tmp_path(tmp_path_factory, monkeypatch):
 def freeze_test_holdout(path):
     from eval import expanded_score as es
     folder = path.parent/'holdout'
-    folder.mkdir(exist_ok=True)
+    (folder/'T02').mkdir(parents=True, exist_ok=True)
+    (folder/'T02'/'events.jsonl').write_text('{}\n', encoding='utf-8', newline='\n')
     (folder/'events.jsonl').write_text('{}\n', encoding='utf-8', newline='\n')
-    es.freeze_holdout(path, folder)
+    return frozen_test_runs(es.freeze_holdout(path, folder), path.parent)
+
+
+def output_hashes(folder):
+    from scripts.build_corpus_manifest import file_sha256, walk_files
+    return [{'path': p.relative_to(folder).as_posix(), 'sha256': file_sha256(p)}
+            for p in sorted(walk_files(folder)) if p.name != 'replay_inputs.json']
+
+
+def frozen_test_runs(manifest, root):
+    """정답 접근 감사 테스트를 위한 완전한 합성 실행 증명만 만든다."""
+    cases = {Path(row['path']).parts[0] for row in manifest['input_files'] if len(Path(row['path']).parts)>1}
+    runs = {}
+    for case in cases:
+        folder = root/'fake_runs'/case
+        write_json(folder/'run.json', {})
+        write_json(folder/'replay_inputs.json', {'schema_version': '1.0', 'split': 'holdout', 'case_id': case, 'input_root': manifest['inputs_path'], 'files': [r for r in manifest['input_files'] if Path(r['path']).parts[0] == case], 'output_files': output_hashes(folder)})
+        runs[case] = folder
+    return runs
 
 
 def spec():
@@ -95,14 +114,14 @@ def test_holdout_guard_logs_each_authorized_attempt(tmp_path, monkeypatch):
     truth = build_expanded_truth(spec(), {'changes': [], 'retro': [], 'targets': []}, split='holdout')
     path = tmp_path/'holdout_truth.json'
     write_json(path, truth)
-    freeze_test_holdout(path)
+    runs = freeze_test_holdout(path)
     audit = tmp_path/'access.jsonl'
     monkeypatch.setattr(es, 'HOLDOUT_AUDIT_PATH', audit)
     with pytest.raises(PermissionError):
         score_expanded({}, path, 'holdout', date(2026, 11, 23), audit_path=audit)
     assert not audit.exists()
     for _ in range(2):
-        report = score_expanded({}, path, 'holdout', date(2026, 11, 23),
+        report = score_expanded(runs, path, 'holdout', date(2026, 11, 23),
                                 allow_holdout=True, audit_path=audit)
     records = [json.loads(s) for s in audit.read_text(encoding='utf-8').splitlines()]
     assert sum(r['action'] == 'score_attempt' for r in records) == 2

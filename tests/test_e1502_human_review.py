@@ -5,7 +5,7 @@ from types import SimpleNamespace as N
 
 import pytest
 
-from test_e1502_expanded import checkout_tmp_path, spec, proposal
+from test_e1502_expanded import checkout_tmp_path, spec, proposal, frozen_test_runs, output_hashes
 from scripts.build_expanded_truth import build_expanded_truth
 from scripts.build_corpus_manifest import write_json
 from eval import expanded_score as es, location_retrieval_eval as le
@@ -183,7 +183,8 @@ def test_retrievable_truth_denominator_is_separate():
 def holdout_files(tmp_path):
     truth = tmp_path/'holdout_truth.json'
     write_json(truth, build_expanded_truth(spec(), {}, split='holdout'))
-    inputs = tmp_path/'holdout'; inputs.mkdir()
+    inputs = tmp_path/'holdout'; (inputs/'T02').mkdir(parents=True)
+    (inputs/'T02'/'events.jsonl').write_text('{}\n', encoding='utf-8', newline='\n')
     (inputs/'events.jsonl').write_text('{}\n', encoding='utf-8', newline='\n')
     return truth, inputs
 
@@ -191,12 +192,12 @@ def holdout_files(tmp_path):
 @pytest.mark.parametrize('changed', ['truth', 'inputs'])
 def test_frozen_holdout_changes_are_rejected_and_audited(tmp_path, monkeypatch, changed):
     truth, inputs = holdout_files(tmp_path)
-    es.freeze_holdout(truth, inputs)
+    runs = frozen_test_runs(es.freeze_holdout(truth, inputs), tmp_path)
     audit = tmp_path/'audit.jsonl'; monkeypatch.setattr(es, 'HOLDOUT_AUDIT_PATH', audit)
     target = truth if changed == 'truth' else inputs/'events.jsonl'
     target.write_text('{"changed": true}\n', encoding='utf-8', newline='\n')
     with pytest.raises(ValueError, match='holdout_manifest_mismatch'):
-        es.score_expanded({}, truth, 'holdout', DAY, allow_holdout=True, audit_path=audit)
+        es.score_expanded(runs, truth, 'holdout', DAY, allow_holdout=True, audit_path=audit)
     rows = [json.loads(s) for s in audit.read_text(encoding='utf-8').splitlines()]
     assert rows[-1]['action'] == 'manifest_rejected'
     assert not any(r['action'] == 'truth_access' for r in rows)
@@ -215,7 +216,7 @@ def test_freeze_cli_hashes_only_and_no_label_output(tmp_path, monkeypatch, capsy
     truth, inputs = holdout_files(tmp_path)
     monkeypatch.setattr(es, 'score_expanded', lambda *a, **kw: pytest.fail('freeze tried scoring'))
     monkeypatch.setattr(es, '_load_truth', lambda *a, **kw: pytest.fail('freeze parsed labels'))
-    assert es.main(['--freeze-holdout', '--truth', str(truth), '--holdout-input', str(inputs)]) == 0
+    assert es.main(['--freeze-holdout', '--truth', str(truth), '--holdout-input', str(inputs)]) is None
     assert capsys.readouterr().out == 'holdout manifest frozen; no scoring performed\n'
 
 
@@ -228,7 +229,7 @@ def test_manifest_cannot_probe_unapproved_data_tree(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('change', ['add', 'delete', 'missing_manifest'])
 def test_frozen_input_inventory_changes_rejected(tmp_path, monkeypatch, change):
-    truth, inputs = holdout_files(tmp_path); es.freeze_holdout(truth, inputs)
+    truth, inputs = holdout_files(tmp_path); runs = frozen_test_runs(es.freeze_holdout(truth, inputs), tmp_path)
     audit = tmp_path/'audit.jsonl'; monkeypatch.setattr(es, 'HOLDOUT_AUDIT_PATH', audit)
     if change == 'add':
         (inputs/'new.json').write_text('{}', encoding='utf-8', newline='\n')
@@ -237,7 +238,7 @@ def test_frozen_input_inventory_changes_rejected(tmp_path, monkeypatch, change):
     else:
         es._manifest_path().unlink()
     with pytest.raises(ValueError, match='holdout_manifest_mismatch'):
-        es.score_expanded({}, truth, 'holdout', DAY, allow_holdout=True, audit_path=audit)
+        es.score_expanded(runs, truth, 'holdout', DAY, allow_holdout=True, audit_path=audit)
     assert json.loads(audit.read_text(encoding='utf-8').splitlines()[-1])['action'] == 'manifest_rejected'
 
 
@@ -258,7 +259,7 @@ def test_score_output_cannot_overwrite_protected_files(tmp_path, monkeypatch, ta
 @pytest.mark.parametrize('change', ['missing', 'hash', 'case', 'split', 'path'])
 def test_holdout_replay_inputs_rejected_before_label_access(tmp_path, monkeypatch, change):
     truth, inputs = holdout_files(tmp_path)
-    case = inputs/'T02'; case.mkdir()
+    case = inputs/'T02'; case.mkdir(exist_ok=True)
     (case/'events.jsonl').write_text('{}\n', encoding='utf-8', newline='\n')
     manifest = es.freeze_holdout(truth, inputs)
     folder = tmp_path/'run'; write_run(folder, cases=('T02',))
@@ -284,12 +285,13 @@ def test_holdout_replay_inputs_rejected_before_label_access(tmp_path, monkeypatc
 
 def test_matching_holdout_sidecar_and_dev_metadata(tmp_path, monkeypatch):
     truth, inputs = holdout_files(tmp_path)
-    case = inputs/'T02'; case.mkdir()
+    case = inputs/'T02'; case.mkdir(exist_ok=True)
     (case/'events.jsonl').write_text('{}\n', encoding='utf-8', newline='\n')
     manifest = es.freeze_holdout(truth, inputs)
     folder = tmp_path/'run'; write_run(folder, cases=('T02',))
     sidecar = dict(schema_version='1.0', split='holdout', case_id='T02',
         input_root=manifest['inputs_path'], files=[r for r in manifest['input_files'] if r['path'].startswith('T02/')])
+    sidecar['output_files'] = output_hashes(folder)
     write_json(folder/'replay_inputs.json', sidecar)
     audit = tmp_path/'audit.jsonl'; monkeypatch.setattr(es, 'HOLDOUT_AUDIT_PATH', audit)
     result = es.score_expanded({'T02': folder}, truth, 'holdout', DAY, allow_holdout=True, audit_path=audit)
@@ -333,3 +335,57 @@ def test_as_of_retrievable_excludes_future_and_expired_anchors():
         assert row['as_of_retrievable_truth_count'] == row['as_of_unavailable_truth_count'] == 1
         assert row['recall']['5'] == dict(numerator=1, denominator=2)
         assert row['as_of_retrievable_recall']['5'] == dict(numerator=1, denominator=1)
+
+
+@pytest.mark.parametrize('selection', [[], ['H01'], ['H01', 'H02', 'extra']])
+def test_holdout_requires_exact_frozen_case_inventory_before_truth(tmp_path, monkeypatch, selection):
+    truth = tmp_path/'truth.json'; write_json(truth, {})
+    inputs = tmp_path/'holdout'
+    for case in ('H01', 'H02'):
+        (inputs/case).mkdir(parents=True)
+        (inputs/case/'events.jsonl').write_text('{}\n', encoding='utf-8', newline='\n')
+    es.freeze_holdout(truth, inputs)
+    audit = tmp_path/'audit.jsonl'; monkeypatch.setattr(es, 'HOLDOUT_AUDIT_PATH', audit)
+    monkeypatch.setattr(es, '_replay_inputs', lambda *a: pytest.fail('sidecar accessed before inventory validation'))
+    monkeypatch.setattr(es, 'file_sha256', lambda *a: pytest.fail('truth/input bytes accessed'))
+    with pytest.raises(ValueError, match='holdout_run_inventory_mismatch'):
+        es.score_expanded({case: tmp_path/case for case in selection}, truth, 'holdout', DAY,
+                          allow_holdout=True, audit_path=audit)
+    rows = [json.loads(s) for s in audit.read_text(encoding='utf-8').splitlines()]
+    assert rows[-1]['action'] == 'replay_inputs_rejected'
+    assert rows[-1]['reason'] == 'holdout_run_inventory_mismatch'
+    assert not any(r['action'] == 'truth_access' for r in rows)
+
+
+@pytest.mark.parametrize('change', ['modify', 'delete', 'extra', 'extra_nested_sidecar', 'missing_hashes'])
+def test_holdout_output_hashes_rejected_before_truth(tmp_path, monkeypatch, change):
+    from scripts.build_corpus_manifest import file_sha256
+    truth = tmp_path/'truth.json'; write_json(truth, {})
+    inputs = tmp_path/'holdout'
+    (inputs/'T02').mkdir(parents=True)
+    (inputs/'T02'/'events.jsonl').write_text('{}\n', encoding='utf-8', newline='\n')
+    manifest = es.freeze_holdout(truth, inputs)
+    folder = tmp_path/'run'; write_run(folder, cases=('T02',))
+    files = [{'path': p.relative_to(folder).as_posix(), 'sha256': file_sha256(p)} for p in sorted(folder.rglob('*')) if p.is_file()]
+    sidecar = {'schema_version': '1.0', 'split': 'holdout', 'case_id': 'T02', 'input_root': manifest['inputs_path'], 'files': manifest['input_files'], 'output_files': files}
+    if change == 'modify': (folder/'2026-11-23'/'freshness.json').write_text('{}', encoding='utf-8', newline='\n')
+    elif change == 'delete': (folder/'manifest.json').unlink()
+    elif change == 'extra': (folder/'extra.json').write_text('{}', encoding='utf-8', newline='\n')
+    elif change == 'extra_nested_sidecar': write_json(folder/'nested'/'replay_inputs.json', {})
+    else: sidecar.pop('output_files')
+    write_json(folder/'replay_inputs.json', sidecar)
+    audit = tmp_path/'audit.jsonl'; monkeypatch.setattr(es, 'HOLDOUT_AUDIT_PATH', audit)
+    original_hash = es.file_sha256
+    monkeypatch.setattr(es, 'file_sha256', lambda path: pytest.fail('truth accessed') if path == truth else original_hash(path))
+    monkeypatch.setattr(es, '_load_truth', lambda *a: pytest.fail('labels parsed'))
+    with pytest.raises(ValueError, match='holdout_replay_outputs_mismatch'):
+        es.score_expanded({'T02': folder}, truth, 'holdout', DAY, allow_holdout=True, audit_path=audit)
+    assert json.loads(audit.read_text(encoding='utf-8').splitlines()[-1])['reason'] == 'holdout_replay_outputs_mismatch'
+
+
+def test_score_cli_main_has_no_constant_status_return():
+    import ast
+    from pathlib import Path
+    tree = ast.parse(Path(es.__file__).read_text(encoding='utf-8'))
+    main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'main')
+    assert all(node.value is None for node in ast.walk(main) if isinstance(node, ast.Return))

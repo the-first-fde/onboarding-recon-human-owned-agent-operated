@@ -162,7 +162,7 @@ def test_failed_rerun_does_not_reuse_old_mapping(replay_module, inputs, monkeypa
     report = m.run_synth_replay(**inputs)
     assert report['completed'] == 0
     assert json.loads(output.read_text(encoding='utf-8')) == {}
-    assert old.exists()
+    assert not old.exists()
 
 
 def test_replay_internal_freshness_failure_is_not_success(replay_module, inputs, monkeypatch):
@@ -317,6 +317,7 @@ def test_replay_records_actual_input_hashes(replay_module, inputs, monkeypatch, 
     assert report['completed'] == 1
     row = json.loads((inputs['out']/split/'C03'/'replay_inputs.json').read_text(encoding='utf-8'))
     assert row == dict(schema_version='1.0', split=split, case_id='C03',
+        output_files=[{'path': 'run.json', 'sha256': hashlib.sha256((inputs['out'] / split / 'C03' / 'run.json').read_bytes()).hexdigest()}],
         input_root=folder.parent.relative_to(m.ROOT).as_posix(), files=[
             dict(path=(Path('C03')/name).as_posix(), sha256=hashlib.sha256(b'{}\n').hexdigest())
             for name in ('cases.json', 'checklist.jsonl', 'decisions.jsonl', 'distractors.jsonl', 'events.jsonl')])
@@ -334,3 +335,58 @@ def test_input_mutation_during_replay_invalidates_success(replay_module, inputs,
     report = m.run_synth_replay(**inputs, case_ids=['A01'])
     assert report['completed'] == 0
     assert not (inputs['out']/'dev'/'A01'/'replay_inputs.json').exists()
+
+
+def test_rerun_replaces_entire_result_and_binds_output_hashes(replay_module, inputs, monkeypatch):
+    import hashlib
+    m = replay_module
+    target = inputs['out']/'dev'/'A01'
+    (target/'old-day').mkdir(parents=True)
+    (target/'old-day'/'freshness.json').write_text('old', encoding='utf-8', newline='\n')
+    (target/'replay_inputs.json').write_text('{}', encoding='utf-8', newline='\n')
+    monkeypatch.setattr(m.rp, '_make_mapper', lambda *a, **kw: None)
+    seen = []
+    def replay(*a, **kw):
+        seen.append(kw['run_dir'])
+        publish_fake_run(kw)
+    monkeypatch.setattr(m.rp, 'replay', replay)
+    report = m.run_synth_replay(**inputs, case_ids=['A01'])
+    assert report['completed'] == 1
+    assert seen[0] != target and not seen[0].exists()
+    assert not (target/'old-day').exists()
+    row = json.loads((target/'replay_inputs.json').read_text(encoding='utf-8'))
+    assert row['output_files'] == [{'path': 'run.json', 'sha256': hashlib.sha256((target / 'run.json').read_bytes()).hexdigest()}]
+    assert set(target.parent.iterdir()) == {target}
+
+
+@pytest.mark.parametrize('failure', ['replay', 'sidecar', 'publish'])
+def test_failed_rerun_removes_old_and_partial_results(replay_module, inputs, monkeypatch, failure):
+    m = replay_module
+    target = inputs['out']/'dev'/'A01'
+    target.mkdir(parents=True)
+    (target/'replay_inputs.json').write_text('{}', encoding='utf-8', newline='\n')
+    mapping = inputs['out'].parent/'runs_dev.json'
+    mapping.write_text(json.dumps({'A01': target.as_posix(), 'B02': 'previous-B'}), encoding='utf-8', newline='\n')
+    monkeypatch.setattr(m.rp, '_make_mapper', lambda *a, **kw: None)
+    def replay(*a, **kw):
+        # 재실행 도중에도 이전 성공 목록은 제거되어 있어야 한다.
+        assert 'A01' not in json.loads(mapping.read_text(encoding='utf-8'))
+        publish_fake_run(kw)
+        if failure == 'replay': raise OSError('synthetic failure')
+    monkeypatch.setattr(m.rp, 'replay', replay)
+    write = m.write_json
+    def writer(path, value):
+        if failure == 'sidecar' and path.name == 'replay_inputs.json':
+            raise OSError('synthetic write failure')
+        write(path, value)
+    monkeypatch.setattr(m, 'write_json', writer)
+    replace = Path.replace
+    def publish(path, destination):
+        if failure == 'publish' and destination == target: raise OSError('synthetic publish failure')
+        return replace(path, destination)
+    monkeypatch.setattr(Path, 'replace', publish)
+    report = m.run_synth_replay(**inputs, case_ids=['A01'])
+    assert report['completed'] == 0
+    assert not target.exists()
+    assert list(target.parent.iterdir()) == []
+    assert json.loads(mapping.read_text(encoding='utf-8')) == {'B02': 'previous-B'}

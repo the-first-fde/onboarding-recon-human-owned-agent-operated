@@ -242,18 +242,41 @@ def _replay_inputs(path):
     return require_mapping(json.loads(target.read_text(encoding='utf-8'))) if target else None
 
 
+def _verify_run_inventory(run_dirs, manifest, audit, day):
+    expected = {Path(row['path']).parts[0] for row in manifest['input_files']
+                if len(Path(row['path']).parts) > 1}
+    if not expected or set(run_dirs) != expected:
+        _audit(audit, 'replay_inputs_rejected', day, reason='holdout_run_inventory_mismatch')
+        raise ValueError('holdout_run_inventory_mismatch')
+
+
+def _verify_replay_outputs(path, sidecar):
+    folder = _select_run_path(path)
+    if folder is None:
+        raise ValueError('holdout_replay_outputs_mismatch')
+    files = [{'path': p.relative_to(folder).as_posix(), 'sha256': file_sha256(p)}
+             for p in sorted(walk_files(folder)) if p != folder / 'replay_inputs.json']
+    if not files or sidecar.get('output_files') != files:
+        raise ValueError('holdout_replay_outputs_mismatch')
+
+
 def _verify_replay_inputs(run_dirs, manifest, audit, day):
-    """파일 내용 경로를 열지 않고 고정 목록과 실행 시점의 해시 목록을 비교한다."""
+    """고정 케이스·입력·출력 해시를 정답 bytes 접근보다 먼저 검증한다."""
+    _verify_run_inventory(run_dirs, manifest, audit, day)
+    reason = 'holdout_replay_inputs_mismatch'
     try:
         for case, path in run_dirs.items():
             sidecar = _replay_inputs(path)
             expected = [row for row in manifest['input_files'] if Path(row['path']).parts[0] == case]
-            if not expected or sidecar != dict(schema_version='1.0', split='holdout', case_id=case,
-                    input_root=manifest['inputs_path'], files=expected):
-                raise ValueError('holdout_replay_inputs_mismatch')
+            fields = {'schema_version': '1.0', 'split': 'holdout', 'case_id': case, 'input_root': manifest['inputs_path'], 'files': expected}
+            if not sidecar or any(sidecar.get(key) != value for key, value in fields.items()):
+                raise ValueError(reason)
+            reason = 'holdout_replay_outputs_mismatch'
+            _verify_replay_outputs(path, sidecar)
+            reason = 'holdout_replay_inputs_mismatch'
     except (OSError, ValueError, KeyError, TypeError):
-        _audit(audit, 'replay_inputs_rejected', day, reason='holdout_replay_inputs_mismatch')
-        raise ValueError('holdout_replay_inputs_mismatch') from None
+        _audit(audit, 'replay_inputs_rejected', day, reason=reason)
+        raise ValueError(reason) from None
     _audit(audit, 'replay_inputs_verified', day, case_ids=sorted(run_dirs))
 
 
@@ -671,12 +694,12 @@ def _arguments(argv):
 
 
 @input_errors
-def main(argv=None) -> int:
+def main(argv=None) -> None:
     args = _arguments(argv)
     if args.freeze_holdout:
         freeze_holdout(args.truth, args.holdout_input)
         print('holdout manifest frozen; no scoring performed')
-        return 0
+        return
     _protect_output(args.out, args.truth, args.audit)
     validate_output(args.out)
     runs_path = _inside(args.runs, ROOT/'data', ROOT/'out')
@@ -686,7 +709,6 @@ def main(argv=None) -> int:
                             allow_holdout=args.allow_holdout, audit_path=args.audit)
     write_json(args.out, result)
     print('groups='+str(len(result['groups'])))
-    return 0
 
 
 if __name__ == '__main__':

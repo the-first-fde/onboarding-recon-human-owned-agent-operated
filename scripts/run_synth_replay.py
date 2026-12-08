@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import shutil
+import tempfile
 
 import yaml
 
@@ -97,6 +99,37 @@ def _replay_case(folder, target, rules, kb, cache):
         raise ValueError('freshness_failed')
 
 
+def _remove_result(folder):
+    safe_path(folder, folder.parent)
+    if folder.exists():
+        shutil.rmtree(folder)
+
+
+def _output_snapshot(folder):
+    return [{'path': p.relative_to(folder).as_posix(), 'sha256': file_sha256(p)}
+            for p in sorted(walk_files(folder)) if p != folder / 'replay_inputs.json']
+
+
+def _publish_case(folder, target, rules, kb, cache, split):
+    """실행별 임시 폴더의 결과·해시를 함께 게시하고 실패한 이전 결과도 제거한다."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    staged = Path(tempfile.mkdtemp(prefix='.replay-', dir=target.parent))
+    try:
+        snapshot = _input_snapshot(folder, split)
+        _replay_case(folder, staged, rules, kb, cache)
+        if snapshot != _input_snapshot(folder, split):
+            raise ValueError('replay_inputs_changed')
+        snapshot['output_files'] = _output_snapshot(staged)
+        write_json(staged / 'replay_inputs.json', snapshot)
+        _remove_result(target)
+        staged.replace(target)
+    except Exception:
+        _remove_result(target)
+        raise
+    finally:
+        _remove_result(staged)
+
+
 def run_synth_replay(*, data_root: Path, knowledge: Path, mock_root: Path, out: Path,
                      mapper='cached', drafter='cached', split='dev',
                      allow_holdout=False, case_ids=None):
@@ -124,15 +157,11 @@ def run_synth_replay(*, data_root: Path, knowledge: Path, mock_root: Path, out: 
         target = safe_path(out / split / folder.name, out)
         runs.pop(folder.name, None)
         try:
-            sidecar = safe_path(target / 'replay_inputs.json', target)
-            sidecar.unlink(missing_ok=True)
-            snapshot = _input_snapshot(folder, split)
-            _replay_case(folder, target, rules, kb, cache)
-            if snapshot != _input_snapshot(folder, split):
-                raise ValueError('replay_inputs_changed')
-            write_json(sidecar, snapshot)
+            write_json(runs_path, runs)
+            _publish_case(folder, target, rules, kb, cache, split)
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError,
                 IndexError, StopIteration, yaml.YAMLError) as error:
+            _remove_result(target)
             reason = 'mapper_cache_miss' if isinstance(error, rp.MapperCacheMiss) else 'replay_failed'
             attempts.append(dict(case_id=folder.name, status='NOT RUN', reason=reason))
             continue
