@@ -1,5 +1,9 @@
 # 04. 보안 가드레일
 
+> **v2 상태: 유효** — v1 에서 이어받아 v2 에서도 지키는 문서다. v1 출처: [v1 `a1e64fa` 판](https://github.com/the-first-fde/hr-recon-agent/blob/a1e64fa/docs/04_security.md). 이 문서의 이슈 · PR 번호(#N)와 「BACKLOG Exx」는 v1 레포 기준이다.
+>
+> 일부 대체: S8 의 화면 문구는 ADR-009 가 바꿨고 본문에 반영돼 있다 (2026-12-07). 나머지 S1 ~ S10 은 그대로다.
+
 회사 가이드는 "무엇을 지킬지"는 말하지만 "어떻게"는 정하지 않았다(인터뷰). 이 문서가 이 에이전트의 "어떻게"다. 원칙은 하나다. **프롬프트로 부탁하지 않고 도구 단계에서 막는다.**
 
 근거: 데이터팩 공통 05 「AI 사용과 보안 가이드」 1부 수칙 1 · 3 · 4, 2부 인사 업무 AI 활용 기준.
@@ -63,5 +67,5 @@
 
 - `data/raw` · `data/mock` · `data/ground_truth` · `out/` 은 커밋하지 않는다.
 - 테스트 · 프롬프트 예시는 데이터팩의 가명과 가짜 값만 쓴다. 실제 연락처 · 주소 형식의 값을 쓰지 않는다.
-- 인터뷰 원문(녹음 · 텍스트)은 레포에 올리지 않는다. 요지만 `06_interview_insights.md` 에 둔다.
+- 인터뷰 원문(녹음 · 텍스트)은 레포에 올리지 않는다. 요지만 v1 [`06_interview_insights.md`](https://github.com/the-first-fde/hr-recon-agent/blob/a1e64fa/docs/06_interview_insights.md) 에 둔다 (v2 레포에는 두지 않음, README 「v1 이력 문서」).
 - 커밋 전 `scripts/pii_scan.py` 가 전화번호 · 주민번호 · 이메일 패턴과 `data/` 아래 파일을 막는다.

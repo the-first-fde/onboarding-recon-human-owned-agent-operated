@@ -13,7 +13,7 @@ git config core.hooksPath .githooks   # pre-commit: 개인정보 패턴 · data/
 - `main` 은 언제나 테스트가 통과하는 상태.
 - 작업 브랜치: `{이니셜}/{이슈ID}-{짧은-설명}` (v1 은 백로그 ID)
   - 박정현 `jh/E2-01-auto-rules` · 이종은 `je/E3-01-deadlines`
-- 이슈 ID 없는 작업은 GitHub Issue 를 먼저 만든다 (v2 작업 기준, `development_principles.md` 8절). v1 `backlog/BACKLOG.md` 는 더 늘리지 않는다.
+- 이슈 ID 없는 작업은 GitHub Issue 를 먼저 만든다 (v2 작업 기준, `development_principles.md` 8절). v1 `backlog/BACKLOG.md`(v1 레포)는 더 늘리지 않는다.
 
 ## 3. 커밋
 

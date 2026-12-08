@@ -1,5 +1,9 @@
 # 03. 증거 지도 — 56개 항목을 어디서 확인하나
 
+> **v2 상태: 유효** — v1 에서 이어받아 v2 에서도 지키는 문서다. v1 출처: [v1 `a1e64fa` 판](https://github.com/the-first-fde/hr-recon-agent/blob/a1e64fa/docs/03_evidence_map.md). 이 문서의 이슈 · PR 번호(#N)와 「BACKLOG Exx」는 v1 레포 기준이다.
+>
+> 새 ADR 이 직접 바꾼 조항은 없다. 항목별 원본은 `rules/evidence_rules.yaml` 이다.
+
 항목별 상세 규칙의 원본은 [`rules/evidence_rules.yaml`](../rules/evidence_rules.yaml) 입니다. 이 문서는 채널별로 묶어 본 요약이고, 둘이 다르면 YAML이 맞습니다.
 
 ## 1. 요약

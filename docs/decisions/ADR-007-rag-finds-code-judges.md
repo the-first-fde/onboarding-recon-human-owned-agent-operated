@@ -1,6 +1,7 @@
 # ADR-007. 최신화에서 RAG는 찾고, 판정은 코드가 한다
 
 - 상태: **결정됨** · 2026-11-30 (2차 인터뷰 뒤 팀 합의: 박정현 · 이종은 · 윤예빈)
+- v2: 유효 (새 ADR 이 대체한 결정 없음) · v1 출처 [v1 `a1e64fa` 판](https://github.com/the-first-fde/hr-recon-agent/blob/a1e64fa/docs/decisions/ADR-007-rag-finds-code-judges.md)
 - 관련: ADR-004 (판정은 코드, LLM은 매핑) · ADR-006 (원본에 쓰지 않음) · E3-07 KMS (`src/recon/knowledge.py`) · docs/04_security.md
 
 ## 맥락

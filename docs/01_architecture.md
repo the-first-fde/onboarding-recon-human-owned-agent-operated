@@ -1,5 +1,9 @@
 # 01. 아키텍처 — 파이프라인과 코드/LLM 분담
 
+> **v2 상태: 유효** — v1 에서 이어받아 v2 에서도 지키는 문서다. v1 출처: [v1 `a1e64fa` 판](https://github.com/the-first-fde/hr-recon-agent/blob/a1e64fa/docs/01_architecture.md). 이 문서의 이슈 · PR 번호(#N)와 「BACKLOG Exx」는 v1 레포 기준이다.
+>
+> 일부 대체: 화면(로컬 뷰어, ADR-005 결정 5)은 ADR-009, 「서버 없음 · 별도 DB 없음」은 ADR-008 · ADR-010 이 바꾼다. 실행 진입점은 ADR-011 이 하나 더한다(기존 `pipeline.run` 은 그대로). 파이프라인 ①~⑥ 과 코드/LLM 분담(판정은 코드)은 그대로다. LLM 실호출은 평가 모드에서 그대로 막고, 운영 모드에서만 사람 승인 · 호출 상한 아래 허용한다 (ADR-011 결정 9).
+
 ## 1. 한눈에
 
 ```mermaid

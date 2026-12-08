@@ -1,6 +1,7 @@
 # ADR-006. 에이전트는 노션 원본에 쓰지 않는다: 초안 → 사람이 수정 → 반영 확인
 
 - 상태: **결정됨** · 2026-11-30 (2차 인터뷰 뒤 팀 합의: 박정현 · 이종은 · 윤예빈)
+- v2: 유효 (대체된 결정은 「대체」 줄) · v1 출처 [v1 `a1e64fa` 판](https://github.com/the-first-fde/hr-recon-agent/blob/a1e64fa/docs/decisions/ADR-006-no-write-to-source.md)
 - 대체: 2026-12-07 — 결정 6 「화면은 읽기만 한다」는 ADR-009 결정 3 범위(사람의 검토 결정 · 재실행 요청만 API 로)로 바뀐다. 노션 원본에 쓰지 않는다는 결정은 그대로
 - 관련: ADR-002 (승인 후 반영) · ADR-005 (화면은 읽기만) · ADR-007 (RAG는 찾고 판정은 코드) · docs/02_status_model.md 4절 · docs/04_security.md
 
