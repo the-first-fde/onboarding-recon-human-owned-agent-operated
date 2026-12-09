@@ -494,3 +494,30 @@ def test_e818_same_or_future_last_run_selects_only_today(kb, last_run, effective
         assert len(client.calls) == 1
     else:
         assert result is None and not client.calls
+
+
+@pytest.mark.parametrize('ref,allowed', [('mail:synthetic', frozenset({('chat', 'space_post')})),
+                                        ('password:abc', frozenset({('gmail', 'received')}))])
+def test_r18_freshness_and_attempts_filter_untrusted_events(kb, monkeypatch, ref, allowed):
+    from recon.access import AccessPolicy
+    from recon import proposals, notion_live
+    policy = AccessPolicy(allowed)
+    event = Event(ts=instant(), channel='gmail', kind='received', ref=ref, text='합성 제외 본문')
+    class Collector(SyntheticCollector):
+        def events(self, *args):
+            return [event]
+    seen = []
+    original = proposals.detect_signals
+    def detect(events, *args, **kwargs):
+        seen.append(tuple(events))
+        return original(events, *args, **kwargs)
+    monkeypatch.setattr(proposals, 'detect_signals', detect)
+    monkeypatch.setattr(notion_live, 'detect_signals', detect)
+    client = FakeClient()
+    result = build_freshness(Collector(), {}, kb, instant(), prev=None, drafter=Drafter(client),
+                             runner='pipeline', rules_version='synthetic', policy=policy)
+    notion_live._unlinked_attempts(Collector(), kb, instant(), None, None, policy=policy)
+    assert seen == [(), ()]
+    assert result is not None
+    assert ref not in result.model_dump_json()
+    assert all(ref not in system + user for system, user in client.calls)

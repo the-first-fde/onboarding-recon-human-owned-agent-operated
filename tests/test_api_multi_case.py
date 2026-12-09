@@ -39,9 +39,9 @@ def engine(inputs):
 def test_combines_exact_cases_and_reuses_member_cache(engine, monkeypatch, runner):
     calls = []
     compute = engine._compute
-    def spy(name, folder):
+    def spy(name, folder, policy):
         calls.append(folder)
-        compute(name, folder)
+        compute(name, folder, policy)
     monkeypatch.setattr(engine, '_compute', spy)
     members = [engine._member_status(runner, name, DAY) for name in MEMBERS]
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -58,9 +58,9 @@ def test_combines_exact_cases_and_reuses_member_cache(engine, monkeypatch, runne
 def test_cold_concurrent_group_and_member_requests(engine, monkeypatch):
     calls = []
     compute = engine._compute
-    def spy(name, folder):
+    def spy(name, folder, policy):
         calls.append(folder)
-        compute(name, folder)
+        compute(name, folder, policy)
     monkeypatch.setattr(engine, '_compute', spy)
     with ThreadPoolExecutor(max_workers=4) as pool:
         futures = [pool.submit(engine.status, name, DAY) for name in (GROUP, GROUP, GROUP, GROUP)]
@@ -80,9 +80,9 @@ def test_invalid_members_fail_without_caching_partial_result(engine, failure):
     for name in MEMBERS:
         engine._member_status(GROUP, name, DAY)
     # Inject otherwise unreachable cached inconsistencies to verify rejection and recovery.
-    original = engine._members[GROUP, MEMBERS[1]][DAY]
+    original = engine._members[GROUP, MEMBERS[1], engine._policy().allowed][DAY]
     if failure == 'missing_day':
-        del engine._members[GROUP, MEMBERS[1]][DAY]
+        del engine._members[GROUP, MEMBERS[1], engine._policy().allowed][DAY]
     else:
         changed = original.model_copy(deep=True)
         if failure == 'as_of':
@@ -90,13 +90,13 @@ def test_invalid_members_fail_without_caching_partial_result(engine, failure):
         elif failure == 'rules_version':
             changed.rules_version = 'different'
         else:
-            changed.cases[0].case_id = engine._members[GROUP, MEMBERS[0]][DAY].cases[0].case_id
-        engine._members[GROUP, MEMBERS[1]][DAY] = changed
+            changed.cases[0].case_id = engine._members[GROUP, MEMBERS[0], engine._policy().allowed][DAY].cases[0].case_id
+        engine._members[GROUP, MEMBERS[1], engine._policy().allowed][DAY] = changed
     with pytest.raises(ApiError) as error:
         engine.status(GROUP, DAY)
     assert error.value.status_code == (503 if failure == 'missing_day' else 500)
     assert 'synthetic' not in str(error.value) and engine.root.as_posix() not in str(error.value)
-    engine._members[GROUP, MEMBERS[1]][DAY] = original
+    engine._members[GROUP, MEMBERS[1], engine._policy().allowed][DAY] = original
     assert len(engine.status(GROUP, DAY).cases) == 2
 
 
@@ -110,7 +110,7 @@ def test_missing_input_gives_503_and_unavailable_listing(engine, folder):
     assert response.status_code == 503 and '새로고침' in response.json()['detail']
     assert 'cases' not in response.json() and engine.root.as_posix() not in response.text
     # Inspect the private cache because an HTTP error alone cannot rule out a partial cache entry.
-    assert DAY not in engine._status.get(GROUP, {})
+    assert DAY not in engine._status.get((GROUP, engine._policy().allowed), {})
 
 
 def test_listing_health_freshness_and_no_path_arguments(engine):

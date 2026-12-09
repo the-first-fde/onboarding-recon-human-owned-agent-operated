@@ -22,6 +22,7 @@ import yaml
 from eval import equivalence
 from eval.kms_rag_baseline import Scenario, boundary_audit, run_scenario
 from eval.retrieval_eval import KS
+from recon.access import require_mcp_context_exception
 from recon.judge import KST
 from recon.knowledge import load_knowledge
 from recon.notion_live import Observation, fold
@@ -331,6 +332,7 @@ class LiveResult:
 
 async def probe_live(allow) -> LiveResult:
     """Use #118 only at runtime; retain names and validation codes, never rows."""
+    require_mcp_context_exception()
     # Do not broaden this one-page evaluation to other allowlist entries.
     if len(allow.entries) != 1 or allow.entries[0].doc_id != DOC_ID:
         return LiveResult('ERROR', 'NOT RUN', 'invalid_allowlist')

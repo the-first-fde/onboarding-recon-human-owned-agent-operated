@@ -14,6 +14,7 @@ from typing import Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from recon.access import FailClosedError, GuardedClient, ModelInputBlocked, enforce_model_input
 from recon.answer_markers import DOC_ANSWER_MARKERS, has_doc_answer_marker
 from recon.context import ContextError
 from recon.knowledge import KnowledgeDoc
@@ -87,6 +88,7 @@ class AnthropicDraftClient:
     request_observer: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
     def complete(self, system: str, user: str) -> str:
+        enforce_model_input(system, user)
         from anthropic import Anthropic
 
         with Anthropic(api_key=os.environ.get("ANTHROPIC_API_KEY"), max_retries=0) as client:
@@ -264,6 +266,7 @@ class Drafter:
         self.client, self.max_attempts = client, max_attempts
         self.attempt_results: dict[tuple[str, str], tuple[int, str]] = {}
         self._attempt_sequence = 0
+        self.gate_blocked = 0
         self.rejected_only = 0
         self.cache_misses = 0   # 저장된 초안이 없어 건너뛴 횟수. 리플레이가 run.json limits 에 남긴다 (E5-07)
         self.failures = 0       # 프롬프트 읽기 · 클라이언트 실패로 초안을 못 받은 횟수 (E5-08, draft_failed)
@@ -297,9 +300,18 @@ class Drafter:
             record("prompt_read_failed")
             return DraftOutcome((), (), self.client.model, PROMPT_VERSION, 0)
         client_failed = False
+        client = GuardedClient(self.client)
         for attempt in range(1, self.max_attempts + 1):
             try:
-                result = _parse_envelope(self.client.complete(system, user))
+                result = _parse_envelope(client.complete(system, user))
+            except ModelInputBlocked as error:
+                self.gate_blocked += 1
+                self.failures += 1
+                record(f"model_input_blocked:{error.code}")
+                _LOG.warning("draft_input_blocked code=%s", error.code)
+                return DraftOutcome((), (), self.client.model, PROMPT_VERSION, 0)
+            except FailClosedError:
+                raise
             except LookupError as error:
                 _LOG.warning("draft_cache_miss exception=%s", type(error).__name__)
                 self.cache_misses += 1
@@ -337,6 +349,7 @@ class CachedClient:
         self.model = inner.model if inner else (model or _draft_model())
 
     def complete(self, system: str, user: str) -> str:
+        enforce_model_input(system, user)
         metadata = {"model": self.model, "prompt_version": PROMPT_VERSION}
         payload = json.dumps([self.model, PROMPT_VERSION, system, user], ensure_ascii=False)
         key = hashlib.sha256(payload.encode("utf-8")).hexdigest()

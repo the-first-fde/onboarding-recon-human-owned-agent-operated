@@ -166,7 +166,7 @@ def test_run_and_cli_output_privacy_metadata_and_scoring_order(inputs, cli_root,
     client = Client()
     expected = cli_root / "data/expected.json"
     expected.write_text("NOT_JSON_UNTIL_MAPPING_FINISHES", encoding="utf-8")
-    monkeypatch.setattr(ev, "load_inputs", lambda: (Collector(case, event), rules, kb, []))
+    monkeypatch.setattr(ev, "load_inputs", lambda **kwargs: (Collector(case, event), rules, kb, []))
     monkeypatch.setattr(ev, "make_client", lambda *a, **k: client)
     original = ev.run_eval
 
@@ -197,9 +197,9 @@ def test_run_and_cli_output_privacy_metadata_and_scoring_order(inputs, cli_root,
 
 def test_cli_missing_key_and_inputs(monkeypatch, capsys):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    monkeypatch.setattr(ev, "load_inputs", lambda: pytest.fail("live gate must run first"))
+    monkeypatch.setattr(ev, "load_inputs", lambda **kwargs: pytest.fail("live gate must run first"))
     assert ev.main(["--live"]) == 1
-    monkeypatch.setattr(ev, "load_inputs", lambda: (_ for _ in ()).throw(FileNotFoundError()))
+    monkeypatch.setattr(ev, "load_inputs", lambda **kwargs: (_ for _ in ()).throw(FileNotFoundError()))
     assert ev.main([]) == 1
     assert "input_unavailable" in capsys.readouterr().err
 
@@ -293,7 +293,7 @@ def test_rows_survive_scoring_failure(inputs, cli_root, monkeypatch, failure, ca
     expected.write_text("invalid", encoding="utf-8")
     client = Client()
     monkeypatch.setattr(ev, "make_client", lambda *a, **k: client)
-    monkeypatch.setattr(ev, "load_inputs", lambda: (Collector(case, event), rules, kb, []))
+    monkeypatch.setattr(ev, "load_inputs", lambda **kwargs: (Collector(case, event), rules, kb, []))
     original = ev.run_eval
 
     def run(*args, **kwargs):
@@ -327,7 +327,7 @@ def test_missing_expect_and_bad_metadata_prevent_calls(inputs, cli_root, monkeyp
     case, event, rules, kb = inputs
     client = Client()
     monkeypatch.setattr(ev, "make_client", lambda *a, **k: client)
-    monkeypatch.setattr(ev, "load_inputs", lambda: (Collector(case, event), rules, kb, []))
+    monkeypatch.setattr(ev, "load_inputs", lambda **kwargs: (Collector(case, event), rules, kb, []))
     assert ev.main(["--live", "--expect", str(cli_root / "data/missing"), "--out", str(cli_root / "out")]) == 1
     assert not client.calls
     for version_function in ("_rules_version", "_knowledge_version"):
@@ -367,7 +367,7 @@ def test_cli_max_calls_applies_across_datasets(inputs, cli_root, monkeypatch):
     case, event, rules, kb = inputs
     client = Client()
     monkeypatch.setattr(ev, "make_client", lambda *a, **k: client)
-    monkeypatch.setattr(ev, "load_inputs", lambda: (Collector(case, event), rules, kb, []))
+    monkeypatch.setattr(ev, "load_inputs", lambda **kwargs: (Collector(case, event), rules, kb, []))
     assert ev.main(["--live", "--synthetic", "--max-calls", "1", "--out", str(cli_root / "out")]) == 0
     summary = json.loads(next((cli_root / "out").glob("live/*/summary.json")).read_text(encoding="utf-8"))
     rows = [json.loads(line) for line in next((cli_root / "out").glob("live/*/rows.jsonl")).read_text(encoding="utf-8").splitlines()]
@@ -429,7 +429,7 @@ def test_default_live_budget_and_negative_option(inputs, cli_root, monkeypatch):
             return [event.model_copy(update={"ref": f"synthetic:batch-{i}"}) for i in range(25)]
 
     monkeypatch.setattr(ev, "make_client", lambda *a, **k: client)
-    monkeypatch.setattr(ev, "load_inputs", lambda: (ManyEvents(case, event), rules, kb, []))
+    monkeypatch.setattr(ev, "load_inputs", lambda **kwargs: (ManyEvents(case, event), rules, kb, []))
     assert ev.main(["--live", "--max-calls", "-1", "--out", str(cli_root / "out")]) == 1
     assert not client.calls
     assert ev.main(["--live", "--out", str(cli_root / "out")]) == 0
@@ -650,7 +650,7 @@ def test_cli_accepts_and_uses_resolved_paths(
         args = ["--out", str(output), "--expect", str(expected)]
     client = Client()
     monkeypatch.setattr(ev, "make_client", lambda *a, **k: client)
-    monkeypatch.setattr(ev, "load_inputs", lambda: (Collector(case, event), rules, kb, []))
+    monkeypatch.setattr(ev, "load_inputs", lambda **kwargs: (Collector(case, event), rules, kb, []))
     original_folder = ev._run_folder
     original_read = Path.read_text
     reads = []
@@ -766,7 +766,7 @@ def test_fake_run_and_cli_persist_no_candidate_counts(inputs, cli_root, monkeypa
     assert summary.no_candidate_causes == counts
     assert (summary.matched, summary.missed, summary.false_positives, summary.dm_llm_calls) == (0, 0, 0, 0)
     assert summary.total_llm_calls == 5
-    monkeypatch.setattr(ev, "load_inputs", lambda: (collector, rules, kb, [dm]))
+    monkeypatch.setattr(ev, "load_inputs", lambda **kwargs: (collector, rules, kb, [dm]))
     monkeypatch.setattr(ev, "make_client", lambda *a, **k: BatchClient())
     assert ev.main(["--out", str(cli_root / "out")]) == 0
     folder = next((cli_root / "out/fake").iterdir())
@@ -777,3 +777,100 @@ def test_fake_run_and_cli_persist_no_candidate_counts(inputs, cli_root, monkeypa
         assert f"{cause}={count}" in markdown
     saved = [json.loads(line) for line in (folder / "rows.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [row["no_candidate_cause"] for row in saved] == causes + [None]
+
+
+def test_r20_evaluation_loads_one_policy_and_passes_same_object(inputs, monkeypatch):
+    import recon.access as access
+    case, event, rules, kb = inputs
+    loads, passed = [], []
+    original = access.load_access_policy
+    def load():
+        policy = original()
+        loads.append(policy)
+        return policy
+    monkeypatch.setattr(access, 'load_access_policy', load)
+    mapper = Mapper(Client(), kb, ())
+    candidate_fn, collect_fn = ev.candidates_for, ev.is_collectable
+    def candidates(*args, **kwargs):
+        passed.append(kwargs.get('policy'))
+        return candidate_fn(*args, **kwargs)
+    def collect(event, policy=None):
+        passed.append(policy)
+        return collect_fn(event, policy)
+    monkeypatch.setattr(ev, 'candidates_for', candidates)
+    monkeypatch.setattr(ev, 'is_collectable', collect)
+    class Collector:
+        def cases(self, at): return [case]
+        def events(self, *args): return [event, event.model_copy(update={'ref': 'synthetic:prior', 'ts': event.ts - timedelta(hours=1)})]
+    ev.run_eval(mapper, Collector(), rules, [], False)
+    assert len(loads) == 1
+    assert passed and all(policy is loads[0] for policy in passed)
+
+
+def test_r23_2_run_eval_preserves_injected_narrow_policy(inputs, monkeypatch):
+    from recon.access import AccessPolicy
+    case, event, rules, kb = inputs
+    policy = AccessPolicy(frozenset({('gmail', 'received')}))
+    client = Client()
+    mapper = Mapper(client, kb, (), policy=policy)
+    def unexpected_load():
+        pytest.fail('injected policy must not be reloaded or widened')
+    monkeypatch.setattr(ev, 'default_access_policy', unexpected_load)
+    seen = []
+    original = ev.candidates_for
+    def candidates(*args, **kwargs):
+        seen.append(kwargs['policy'])
+        return original(*args, **kwargs)
+    monkeypatch.setattr(ev, 'candidates_for', candidates)
+    rows = ev.run_eval(mapper, Collector(case, event), rules, [], False)
+    assert seen == [policy] and seen[0] is policy
+    assert mapper.policy is policy
+    assert rows[0].status == 'no_rule_candidate'
+    assert not client.calls
+
+
+def _r25_protected_rows(mapper, event, case, rules, monkeypatch):
+    candidates = [ev.CandidateItem(item_id='ON-24', name='합성 항목', owner='인사')]
+    mapped = ev._map_row(mapper, event, case, candidates, [], 'datapack')
+    original = ev.MeteredClient.map_with_budget_status
+    def budget_outcome(self, *args, **kwargs):
+        outcome, _ = original(self, *args, **kwargs)
+        return outcome, True  # Exercise the budget-result branch with a protected outcome.
+    with monkeypatch.context() as patch:
+        patch.setattr(ev.MeteredClient, 'map_with_budget_status', budget_outcome)
+        budget = ev._map_row(mapper, event, case, candidates, [], 'datapack')
+    no_candidate = ev.evaluate_event(mapper, event, case=case, rules=rules, events=[event])
+    dm = ev.evaluate_dm(mapper, event.model_copy(update={'kind': 'dm'}), case=case, rules=rules)
+    assert budget.reason_code == 'call_budget_exceeded'
+    assert no_candidate.status == 'no_rule_candidate'
+    assert dm.dataset == 'blocked_dm'
+    return [mapped, budget, no_candidate, dm]
+
+
+@pytest.mark.parametrize('ref', ['fake@example.com', 'password:abc'])
+def test_r25_all_eval_branches_and_cli_outputs_protect_ref(inputs, cli_root, monkeypatch, caplog, ref):
+    case, event, rules, kb = inputs
+    event = event.model_copy(update={'ref': ref})
+    client = Client()
+    mapper = Mapper(client, kb, ())
+    with caplog.at_level(logging.INFO):
+        rows = _r25_protected_rows(mapper, event, case, rules, monkeypatch)
+    expected_ref = mapper.map(event, cases=[case], candidates=[], history=[],
+                              query=ev.RetrievalQuery(item_ids=('ON-24',)), as_of=event.ts.date()).event_ref
+    assert all(row.event_ref == expected_ref for row in rows)
+    assert expected_ref.startswith('ref-unsafe:')
+    assert ref not in ''.join(row.model_dump_json() for row in rows) + caplog.text
+    assert not client.calls
+    monkeypatch.setattr(ev, 'load_inputs', lambda **kwargs: (Collector(case, event), rules, kb, []))
+    monkeypatch.setattr(ev, 'make_client', lambda *args, **kwargs: client)
+    def run(mapper, *args, **kwargs):
+        return _r25_protected_rows(mapper, event, case, rules, monkeypatch)
+    monkeypatch.setattr(ev, 'run_eval', run)
+    assert ev.main(['--out', str(cli_root / 'out')]) == 0
+    folder = next((cli_root / 'out/fake').iterdir())
+    saved = [json.loads(line) for line in (folder / 'rows.jsonl').read_text(encoding='utf-8').splitlines()]
+    assert len(saved) == 4 and all(row['event_ref'] == expected_ref for row in saved)
+    for path in folder.rglob('*'):
+        if path.is_file():
+            assert ref not in path.read_text(encoding='utf-8')
+    assert ref not in caplog.text and not client.calls

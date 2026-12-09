@@ -19,6 +19,11 @@ from recon.notion import AllowEntry, Allowlist
 from recon.notion_live import Observation
 
 
+@pytest.fixture(autouse=True)
+def accepted_mcp_context_exception(monkeypatch):
+    """Exercise existing synthetic SDK fixtures under explicit exception only."""
+    monkeypatch.setenv("RECON_MCP_CONTEXT_EXCEPTION", "accepted")
+
 def _e824_source():
     checkout = os.environ.get('E824_CHECKOUT')
     source = Path(checkout) / 'src' if checkout else s.ROOT / 'src'

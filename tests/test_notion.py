@@ -33,6 +33,12 @@ BODY = "판 v1 · 2026-01-01\n## 1. 설명\n설명만\n## 4. 체크리스트\n##
 
 
 @pytest.fixture(autouse=True)
+def accepted_mcp_context_exception(monkeypatch):
+    """Exercise existing synthetic SDK fixtures under explicit exception only."""
+    monkeypatch.setenv("RECON_MCP_CONTEXT_EXCEPTION", "accepted")
+
+
+@pytest.fixture(autouse=True)
 def synthetic_sdk(monkeypatch, request):
     if request.node.name == "test_real_sdk_options_only":
         return  # R5만 실제 SDK의 옵션 자료형을 검사한다.

@@ -49,6 +49,10 @@ def inputs(tmp_path, monkeypatch):
                                   encoding='utf-8', newline='\n')
     rules = tmp_path / 'rules'
     rules.mkdir()
+    from pathlib import Path
+    (rules / 'sources.yaml').write_text(
+        (Path(__file__).resolve().parents[1] / 'rules' / 'sources.yaml').read_text(encoding='utf-8'),
+        encoding='utf-8', newline='\n')
     (rules / 'evidence_rules.yaml').write_text('version: synthetic\ntemplate: v3\nroles: {}\nitems: []\n',
                                              encoding='utf-8', newline='\n')
     return tmp_path, data

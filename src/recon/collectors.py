@@ -10,6 +10,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Protocol
 
+from recon.access import AccessPolicy, DEFAULT, default_access_policy, is_safe_ref, load_access_policy
 from recon.clock import kst_date
 from recon.models import Case, CheckState, Event
 
@@ -20,9 +21,27 @@ class Collector(Protocol):
     def checklist_state(self, case: Case, as_of: datetime) -> dict[str, CheckState]: ...
 
 
-def is_collectable(event: Event) -> bool:
+def is_collectable(event: Event, policy: AccessPolicy | None = None) -> bool:
     """수집 단계 사전 필터 (docs/04 S4): 챗 개인 메시지는 조회하지 않는다. McpCollector 도 같은 함수를 쓴다."""
-    return not (event.channel == "chat" and event.kind == "dm")
+    policy = policy if policy is not None else default_access_policy()
+    return is_safe_ref(event.ref) and (event.channel, event.kind) in policy.allowed and not (event.channel == "chat" and event.kind == "dm")
+
+
+class PolicyCollector:
+    """Apply one execution policy even to an injected collector."""
+
+    def __init__(self, inner: Collector, policy: AccessPolicy):
+        self.inner, self.policy = inner, policy
+
+    def cases(self, as_of):
+        return self.inner.cases(as_of)
+
+    def checklist_state(self, case, as_of):
+        return self.inner.checklist_state(case, as_of)
+
+    def events(self, case, since, until):
+        return [event for event in self.inner.events(case, since, until)
+                if is_collectable(event, self.policy)]
 
 
 class MockCollector:
@@ -37,11 +56,13 @@ class MockCollector:
       blocked_dm.jsonl 은 차단 검증용 fixture 라 읽지 않는다
     """
 
-    def __init__(self, mock_dir: Path = Path("data/mock")) -> None:
+    def __init__(self, mock_dir: Path = Path("data/mock"), *,
+                 policy: AccessPolicy | None = None, policy_path: Path = DEFAULT) -> None:
+        self.policy = policy if policy is not None else load_access_policy(policy_path)
         self.mock_dir = mock_dir
         self._cases = [Case.model_validate(c) for c in self._json("cases.json")]
         loaded = (Event.model_validate(e) for name in ("events.jsonl", "distractors.jsonl") for e in self._jsonl(name))
-        self._events = sorted((e for e in loaded if is_collectable(e)), key=lambda e: e.ts)
+        self._events = sorted((e for e in loaded if is_collectable(e, self.policy)), key=lambda e: e.ts)
         # 문자열이 아니라 시각으로 정렬한다 (시간대 표기가 섞여도 순서가 맞게)
         self._checks = sorted(self._jsonl("checklist.jsonl"), key=lambda c: datetime.fromisoformat(c["ts"]))
         if len(self._cases) > 1:

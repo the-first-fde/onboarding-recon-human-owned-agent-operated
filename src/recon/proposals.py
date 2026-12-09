@@ -12,7 +12,9 @@ from typing import Annotated
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
+from recon.access import AccessPolicy, default_access_policy
 from recon.answer_markers import has_doc_answer_marker
+from recon.collectors import is_collectable
 from recon.context import ContextError
 from recon.drafter import (
     TITLE_FIELD, VERSION_SUMMARY_FIELD, Drafter, DraftItem, row_cells, template_rows,
@@ -555,7 +557,9 @@ def build_freshness(collector, rules, kb: KnowledgeBase, as_of: datetime, *,
                     prev: FreshnessFile | None, drafter: Drafter | None,
                     runner: str, rules_version: str,
                     decisions: Mapping[str, Decision] | None = None,
-                    last_run: date | None = None) -> FreshnessFile | None:
+                    last_run: date | None = None,
+                    policy: AccessPolicy | None = None) -> FreshnessFile | None:
+    policy = default_access_policy() if policy is None else policy
     if as_of.tzinfo is None or as_of.utcoffset() is None:
         raise ValueError("as_of must be timezone-aware")
     as_of = as_of.astimezone(KST)
@@ -565,7 +569,8 @@ def build_freshness(collector, rules, kb: KnowledgeBase, as_of: datetime, *,
     events = {}
     for case in cases:
         for event in collector.events(case, datetime.min.replace(tzinfo=KST), as_of):
-            events.setdefault(event.ref, event)
+            if is_collectable(event, policy):
+                events.setdefault(event.ref, event)
     signals = {s.signal_id: s for s in prev.signals} if prev else {}
     proposals = {p.proposal_id: p for p in prev.proposals} if prev else {}
     attempted = {_source_key(s.knowledge) for s in signals.values() if s.knowledge}

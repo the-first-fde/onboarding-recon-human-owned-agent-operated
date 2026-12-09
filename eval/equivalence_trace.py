@@ -13,9 +13,11 @@ import yaml
 
 from eval.equivalence import (_atomic_text, build_synthetic_snapshots, output_path,
                               text_hash)
+from recon.access import default_access_policy
 from recon.drafter import DRAFT_MODEL, PROMPT_VERSION, build_draft_context
 from recon.judge import KST
 from recon.knowledge import KnowledgeDoc
+from recon.notion_live import write_policy_state
 from recon.output import FreshnessFile, FreshnessSummary, freshness_path, write_json
 from recon.tracing import PROJECT_NAME, STEPS, LangSmithTracer, make_tracer
 from scripts import run_notion_freshness as script
@@ -91,6 +93,7 @@ def _seed_runs(runs: Path) -> None:
             reflection={'반영됨': 0, '남음': 0, '확인 필요': 0, '반영하지 않음': 0},
             retro={'반영됨': 0, '남음': 0, '확인 필요': 0}))
     write_json(previous, freshness_path(at.date(), runs / '20261117T180000'))
+    write_policy_state(runs / '20261117T180000', default_access_policy())
 
 
 def _files(root: Path) -> dict[str, bytes]:

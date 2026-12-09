@@ -126,7 +126,7 @@ def test_repeat_observation_has_same_proposals_and_no_drafter_call(roots):
     assert second.proposals[0].reflection.status == '남음'
     assert all(s.ts <= second.as_of for s in second.signals)
     assert all(s.signal_id != 'mail:future' for s in second.signals)
-    assert live.latest_run(roots[1]) == second
+    assert live.latest_run(roots[1], policy=live.default_access_policy()) == second
 
 
 @pytest.mark.parametrize('status', ['반영됨', '남음', '확인 필요', '반영하지 않음'])
@@ -247,8 +247,10 @@ def test_latest_run_does_not_fall_back_from_corrupt_latest(roots):
     bad = roots[1] / '99999999T999999' / '2026-02-11'
     bad.mkdir(parents=True)
     (bad / 'freshness.json').write_text('SECRET BODY', encoding='utf-8')
+    state = previous.parent.parent / '_policy.json'
+    (bad.parent / '_policy.json').write_bytes(state.read_bytes())
     with pytest.raises(live.LiveRunError, match='invalid_previous'):
-        live.latest_run(roots[1])
+        live.latest_run(roots[1], policy=live.default_access_policy())
     assert previous.exists()
 
 
@@ -275,14 +277,14 @@ def test_r8_latest_run_ignores_non_run_entries(roots, entry, is_dir):
         ignored.mkdir()
     else:
         ignored.write_text('synthetic notes', encoding='utf-8')
-    assert live.latest_run(roots[1]) == previous
+    assert live.latest_run(roots[1], policy=live.default_access_policy()) == previous
 
 
 def test_r8_latest_run_without_run_folders_returns_none(roots):
     notes = roots[1] / 'zz-notes'
     notes.mkdir(parents=True)
     (roots[1] / '99999999T999999').write_text('synthetic notes', encoding='utf-8')
-    assert live.latest_run(roots[1]) is None
+    assert live.latest_run(roots[1], policy=live.default_access_policy()) is None
 
 
 def command():
@@ -595,3 +597,211 @@ def test_rejected_only_is_success_with_source_warning(roots, caplog):
                          drafter, {}, rules_version='synthetic') is None
     assert drafter.rejected_only == 1
     assert 'draft_rejected_only source=sample-policy@v1' in caplog.text
+
+
+@pytest.mark.parametrize('new_observation', [False, True])
+def test_r26_policy_reduction_rejects_previous_disk_result(roots, monkeypatch, new_observation):
+    from recon.access import load_access_policy
+    policy_path = roots[0].parent / 'sources.yaml'
+    policy_path.write_text('sources: {gmail: [received], chat: [space_post]}', encoding='utf-8', newline='\n')
+    monkeypatch.setattr(live, 'default_access_policy', lambda: load_access_policy(policy_path))
+    snapshot(roots[0], 'first')
+    previous = run(roots, FakeClient())
+    assert read(previous).signals[0].channel == 'gmail'
+    original = previous.read_bytes()
+    policy_path.write_text('sources: {chat: [space_post]}', encoding='utf-8', newline='\n')
+    if new_observation:
+        snapshot(roots[0], 'second', 11)
+    def forbidden(*args, **kwargs):
+        pytest.fail('policy mismatch must stop before reusing results or recomputing drafts')
+    monkeypatch.setattr(live, 'build_freshness', forbidden)
+    monkeypatch.setattr(live, 'read_freshness', forbidden)
+    with pytest.raises(live.LiveRunError, match='^policy_changed$'):
+        run(roots, FakeClient())
+    assert previous.read_bytes() == original
+    assert list(roots[1].rglob('freshness.json')) == [previous]
+    assert [p.name for p in roots[1].iterdir()] == ['20260210T180000']
+
+
+@pytest.mark.parametrize('failure,code', [('missing', 'policy_unverified'), ('json', 'policy_unverified'),
+                                         ('shape', 'policy_unverified'), ('unreadable', 'policy_unverified'),
+                                         ('changed', 'policy_changed')])
+def test_r26_unverified_policy_fails_closed_even_for_same_folder(roots, monkeypatch, failure, code):
+    snapshot(roots[0], 'first')
+    previous = run(roots, FakeClient())
+    original = previous.read_bytes()
+    state = previous.parent.parent / '_policy.json'
+    if failure == 'missing':
+        state.unlink(missing_ok=True)
+    elif failure == 'json':
+        state.write_text('synthetic broken JSON', encoding='utf-8', newline='\n')
+    elif failure == 'shape':
+        state.write_text('{"policy_sha256": 1}', encoding='utf-8', newline='\n')
+    elif failure == 'changed':
+        state.write_text(json.dumps({'policy_sha256': '0' * 64}), encoding='utf-8', newline='\n')
+    else:
+        read_text = Path.read_text
+        def denied(path, *args, **kwargs):
+            if path == state:
+                raise PermissionError('synthetic inaccessible state')
+            return read_text(path, *args, **kwargs)
+        monkeypatch.setattr(Path, 'read_text', denied)
+    def forbidden(*args, **kwargs):
+        pytest.fail('unverified policy must stop before reuse or recomputation')
+    monkeypatch.setattr(live, 'build_freshness', forbidden)
+    monkeypatch.setattr(live, 'read_freshness', forbidden)
+    with pytest.raises(live.LiveRunError, match=f'^{code}$') as error:
+        run(roots, FakeClient())
+    assert 'synthetic' not in str(error.value)
+    assert previous.read_bytes() == original
+    assert list(roots[1].rglob('freshness.json')) == [previous]
+
+
+def test_r26_same_normalized_policy_is_published_atomically_and_reused(roots, monkeypatch):
+    from recon.access import load_access_policy
+    policy_path = roots[0].parent / 'sources.yaml'
+    policy_path.write_text('sources: {gmail: [received], chat: [space_post]}', encoding='utf-8', newline='\n')
+    monkeypatch.setattr(live, 'default_access_policy', lambda: load_access_policy(policy_path))
+    rename = Path.rename
+    published = []
+    def publish(path, destination):
+        state = path / '_policy.json'
+        payload = json.loads(state.read_text(encoding='utf-8'))
+        assert set(payload) == {'policy_sha256'}
+        assert len(payload['policy_sha256']) == 64
+        assert len(list(path.glob('*/freshness.json'))) == 1
+        published.append(destination)
+        return rename(path, destination)
+    monkeypatch.setattr(Path, 'rename', publish)
+    snapshot(roots[0], 'first')
+    first = run(roots, FakeClient())
+    state = first.parent.parent / '_policy.json'
+    original_state, original_result = state.read_bytes(), first.read_bytes()
+    policy_path.write_text('sources:\n  chat: [space_post]\n  gmail: [received, received]\n', encoding='utf-8', newline='\n')
+    client = FakeClient()
+    assert run(roots, client) == first
+    assert not client.calls
+    assert state.read_bytes() == original_state and first.read_bytes() == original_result
+    assert published == [first.parent.parent]
+
+
+def test_r26_policy_state_write_failure_cannot_publish_partial_run(roots, monkeypatch):
+    snapshot(roots[0], 'first')
+    write_text = Path.write_text
+    def fail_state(path, *args, **kwargs):
+        if path.name == '_policy.json':
+            raise PermissionError('synthetic state write failure')
+        return write_text(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'write_text', fail_state)
+    with pytest.raises(live.LiveRunError, match='^write_failed$'):
+        run(roots, FakeClient())
+    assert not roots[1].exists() or not list(roots[1].iterdir())
+
+
+
+def test_r27_1_latest_run_requires_keyword_policy(roots):
+    with pytest.raises(TypeError, match='policy'):
+        live.latest_run(roots[1])
+    with pytest.raises(TypeError):
+        live.latest_run(roots[1], live.default_access_policy())
+
+
+
+def test_r27_2_public_policy_writer_round_trips_normalized_policy(roots):
+    from recon.access import AccessPolicy
+    folder = roots[1] / 'synthetic'
+    folder.mkdir(parents=True)
+    policy = AccessPolicy(frozenset({('gmail', 'received'), ('chat', 'space_post')}))
+    live.write_policy_state(folder, policy)
+    state = folder / '_policy.json'
+    original = state.read_bytes()
+    payload = json.loads(state.read_text(encoding='utf-8'))
+    assert set(payload) == {'policy_sha256'}
+    assert len(payload['policy_sha256']) == 64
+    assert original.endswith(b'\n') and b'\r' not in original
+    equivalent = AccessPolicy(frozenset(reversed(sorted(policy.allowed))))
+    live.write_policy_state(folder, equivalent)
+    assert state.read_bytes() == original
+    with pytest.raises(live.LiveRunError, match='^invalid_path$'):
+        live.write_policy_state(roots[1].parent.parent, policy)
+
+
+@pytest.mark.parametrize('producer', ['live', 'trace_fixture'])
+def test_r27_2_producers_share_public_policy_writer(roots, monkeypatch, producer):
+    from eval import equivalence_trace
+    writer = live.write_policy_state
+    calls = []
+    def tracked(folder, policy):
+        calls.append((folder, policy))
+        writer(folder, policy)
+    if producer == 'live':
+        monkeypatch.setattr(live, 'write_policy_state', tracked)
+        snapshot(roots[0], 'first')
+        result = run(roots, FakeClient())
+        folder = result.parent.parent
+    else:
+        monkeypatch.setattr(equivalence_trace, 'write_policy_state', tracked)
+        equivalence_trace._seed_runs(roots[1])
+        folder = roots[1] / '20261117T180000'
+    assert len(calls) == 1
+    assert calls[0][1] == live.default_access_policy()
+    assert (folder / '_policy.json').is_file()
+    assert live.latest_run(roots[1], policy=live.default_access_policy()) is not None
+
+
+
+@pytest.mark.parametrize('change,code', [('missing', 'policy_unverified'),
+                                         ('extra_key', 'policy_unverified'),
+                                         ('expanded', 'policy_changed')])
+def test_r27_3_latest_run_direct_rejects_unverified_or_expanded_policy(roots, monkeypatch, change, code):
+    from recon.access import AccessPolicy
+    policy = AccessPolicy(frozenset({('gmail', 'received')}))
+    monkeypatch.setattr(live, 'default_access_policy', lambda: policy)
+    snapshot(roots[0], 'first')
+    previous = run(roots, FakeClient())
+    original = previous.read_bytes()
+    state = previous.parent.parent / '_policy.json'
+    if change == 'missing':
+        state.unlink()
+    elif change == 'extra_key':
+        payload = json.loads(state.read_text(encoding='utf-8'))
+        payload['synthetic_extra'] = True
+        state.write_text(json.dumps(payload), encoding='utf-8', newline='\n')
+    else:
+        policy = AccessPolicy(policy.allowed | {('chat', 'space_post')})
+    reads = []
+    read_freshness = live.read_freshness
+    def tracked(path):
+        reads.append(path)
+        return read_freshness(path)
+    monkeypatch.setattr(live, 'read_freshness', tracked)
+    with pytest.raises(live.LiveRunError, match=f'^{code}$'):
+        live.latest_run(roots[1], policy=policy)
+    assert reads == []
+    assert previous.read_bytes() == original
+    assert list(roots[1].rglob('freshness.json')) == [previous]
+
+
+@pytest.mark.parametrize('older_bad,latest_bad', [(True, False), (False, True)])
+def test_r27_3_latest_run_verifies_only_latest_folder(roots, monkeypatch, older_bad, latest_bad):
+    snapshot(roots[0], 'first')
+    older = run(roots, FakeClient())
+    snapshot(roots[0], 'second', 11)
+    latest = run(roots, FakeClient())
+    for path, bad in ((older, older_bad), (latest, latest_bad)):
+        if bad:
+            (path.parent.parent / '_policy.json').unlink()
+    reads = []
+    read_text = Path.read_text
+    def tracked(path, *args, **kwargs):
+        if path.name == '_policy.json':
+            reads.append(path)
+        return read_text(path, *args, **kwargs)
+    monkeypatch.setattr(Path, 'read_text', tracked)
+    if latest_bad:
+        with pytest.raises(live.LiveRunError, match='^policy_unverified$'):
+            live.latest_run(roots[1], policy=live.default_access_policy())
+    else:
+        assert live.latest_run(roots[1], policy=live.default_access_policy()) == read(latest)
+    assert reads == [latest.parent.parent / '_policy.json']
+    assert older.exists() and latest.exists()

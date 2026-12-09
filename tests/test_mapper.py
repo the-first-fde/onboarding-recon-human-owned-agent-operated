@@ -584,7 +584,7 @@ def test_no_candidate_cause_priority_and_privacy(
     ("normal", {"case": "다른가상인", "item_id": None}, "rejected", "case_not_allowed", 1),
     ("normal", {"signal": "invalid"}, "rejected", "signal_not_allowed", 1),
     ("normal", {"quote": "없는 합성 인용"}, "rejected", "quote_not_in_input", 1),
-    ("filtered", {}, "filtered", "not_mappable", 0),
+    ("filtered", {}, "filtered", "source_not_allowed", 0),
     ("context", {}, "rejected", "context_error", 0),
     ("client", {}, "rejected", "client_error", 2),
     ("invalid", {}, "rejected", "invalid_response", 2),

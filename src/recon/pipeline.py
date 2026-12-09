@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from types import MappingProxyType
 
+from recon.access import AccessPolicy, ModelInputBlocked, default_access_policy
 from recon.answer_markers import has_event_answer_marker
 from recon.collectors import Collector, is_collectable, template_version_on
 from recon.context import CandidateItem
@@ -60,10 +61,11 @@ def item_name(kb: KnowledgeBase, case: Case, item_id: str, day: date, *, fallbac
 
 
 def candidates_for(event: Event, case: Case, rules: dict, events: Sequence[Event],
-                   as_of: datetime, *, kb: KnowledgeBase) -> RuleCandidates:
+                   as_of: datetime, *, kb: KnowledgeBase, policy: AccessPolicy | None = None) -> RuleCandidates:
     """당일 양식의 활성 항목에서 현재 ref의 후보와 signal을 함께 계산한다."""
+    policy = default_access_policy() if policy is None else policy
     active = active_items(kb, case, _timestamp(event).date())
-    pool = [e for e in events if is_collectable(e) and not _answer_marker(e)
+    pool = [e for e in events if is_collectable(e, policy) and not _answer_marker(e)
             and (e.case_hint is None or e.case_hint == case.name)]
     candidates, signals = [], {}
     for rule in sorted(rules["items"], key=lambda r: r["id"]):
@@ -84,7 +86,8 @@ def run(collector: Collector, rules: dict, as_of: datetime, *,
         mapper: Mapper | None = None,
         knowledge: KnowledgeBase | None = None,
         memo: dict[tuple[str, str], MappingOutcome] | None = None,
-        holidays: frozenset[date] | set[date] | None = None) -> StatusFile:
+        holidays: frozenset[date] | set[date] | None = None,
+        policy: AccessPolicy | None = None) -> StatusFile:
     """as_of 기준으로 진행 중인 모든 케이스를 판정해 status.json 한 장을 돌려준다.
 
     - rules  : yaml.safe_load(rules/evidence_rules.yaml) 결과
@@ -96,6 +99,7 @@ def run(collector: Collector, rules: dict, as_of: datetime, *,
 
     파일을 쓰지 않는다. 쓰기는 부르는 쪽이 recon.output.write_json(status_path(day)) 로 한다.
     """
+    policy = default_access_policy() if policy is None else policy
     if mapper is not None and knowledge is None:
         raise ValueError("mapper requires explicit knowledge")
     if as_of.tzinfo is None or as_of.utcoffset() is None:
@@ -108,9 +112,9 @@ def run(collector: Collector, rules: dict, as_of: datetime, *,
     memo = {} if memo is None else memo
     cases = []
     for case in collector.cases(as_of):
-        events = _usable_events(collector.events(case, since=_EVENTS_SINCE, until=as_of), as_of)
+        events = _usable_events(collector.events(case, since=_EVENTS_SINCE, until=as_of), as_of, policy)
         checks = collector.checklist_state(case, as_of)
-        mapped = (_mapped_evidence(mapper, case, rules, events, knowledge, memo)
+        mapped = (_mapped_evidence(mapper, case, rules, events, knowledge, memo, policy)
                   if mapper is not None else {})
         cases.append(_judge_case(case, rules, events, checks, as_of, prev_items, knowledge,
                                  mapped, holidays))
@@ -149,17 +153,17 @@ def _judge_case(case: Case, rules: dict, events: list[Event],
         summary=CaseStatus.summarize(items), items=items)
 
 
-def _usable_events(events: list[Event], as_of: datetime) -> list[Event]:
+def _usable_events(events: list[Event], as_of: datetime, policy: AccessPolicy | None = None) -> list[Event]:
     """수집기 구현과 관계없이 미래 이벤트와 개인 메시지를 이중 차단한다."""
-    return [event for event in events
-            if not (event.channel == "chat" and event.kind == "dm") and event.ts <= as_of]
+    policy = default_access_policy() if policy is None else policy
+    return [event for event in events if is_collectable(event, policy) and event.ts <= as_of]
 
 
 def _mapped_evidence(mapper: Mapper, case: Case, rules: dict, events: Sequence[Event],
-                     kb: KnowledgeBase, memo: dict[tuple[str, str], MappingOutcome]
+                     kb: KnowledgeBase, memo: dict[tuple[str, str], MappingOutcome], policy: AccessPolicy
                      ) -> dict[str, list[EvidenceOut]]:
     """이벤트 시각에 격리한 매핑 결과만 실행 메모에 보존한다."""
-    pool = sorted((e for e in events if is_collectable(e) and not _answer_marker(e)
+    pool = sorted((e for e in events if is_collectable(e, policy) and not _answer_marker(e)
                    and (e.case_hint is None or e.case_hint == case.name)
                    and should_map(e, case, mapper.general_affairs)),
                   key=lambda e: (_timestamp(e), e.ref))
@@ -170,7 +174,7 @@ def _mapped_evidence(mapper: Mapper, case: Case, rules: dict, events: Sequence[E
             continue
         seen.add(event.ref)
         timestamp = _timestamp(event)
-        selection = candidates_for(event, case, rules, events, timestamp, kb=kb)
+        selection = candidates_for(event, case, rules, events, timestamp, kb=kb, policy=policy)
         if not selection:
             continue
         key = case.case_id, event.ref
@@ -179,8 +183,10 @@ def _mapped_evidence(mapper: Mapper, case: Case, rules: dict, events: Sequence[E
             memo[key] = mapper.map(
                 event, cases=[case], candidates=selection.items, history=history,
                 query=RetrievalQuery(item_ids=tuple(c.item_id for c in selection)),
-                as_of=timestamp.date())
+                as_of=timestamp.date(), policy=policy)
         outcome = memo[key]
+        if (outcome.reason_code or "").startswith("model_input_blocked:"):
+            raise ModelInputBlocked(outcome.reason_code.split(":", 1)[1])
         result = outcome.result
         if (outcome.status != "accepted" or result is None or result.case != case.name
                 or result.confidence < MappingResult.MIN_CONFIDENCE

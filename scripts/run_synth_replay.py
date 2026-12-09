@@ -11,6 +11,7 @@ import tempfile
 import yaml
 
 from eval import replay as rp
+from recon.access import FailClosedError
 from recon.collectors import MockCollector
 from recon.drafter import CachedClient, Drafter
 from recon.knowledge import load_knowledge
@@ -215,6 +216,8 @@ def run_synth_replay(*, data_root: Path, knowledge: Path, mock_root: Path, out: 
         try:
             write_json(runs_path, runs)
             _publish_case(folder, target, rules, kb, cache, split, protected=protected)
+        except FailClosedError:
+            raise
         except (OSError, ValueError, RuntimeError, KeyError, TypeError, AttributeError,
                 IndexError, StopIteration, yaml.YAMLError) as error:
             _remove_result(target, protected=protected)
@@ -243,6 +246,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         report = run_synth_replay(**vars(args))
+    except FailClosedError as error:
+        parser.exit(2, str(error) + "\n")
     except (OSError, ValueError, RuntimeError, yaml.YAMLError):
         parser.exit(2, 'invalid_replay_input\n')
     print(f"{report['split']} completed={report['completed']}; attempted={report['attempted']}")

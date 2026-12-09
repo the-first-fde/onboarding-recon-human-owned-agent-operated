@@ -13,6 +13,11 @@ from eval import notion_status_parity as p
 IDS = tuple(f'{n:08d}-1111-4111-8111-111111111111' for n in range(1, 6))
 
 
+@pytest.fixture(autouse=True)
+def accepted_mcp_context_exception(monkeypatch):
+    """Exercise existing synthetic SDK fixtures under explicit exception only."""
+    monkeypatch.setenv("RECON_MCP_CONTEXT_EXCEPTION", "accepted")
+
 def allow():
     return p.ParityAllowlist(employees_source_id=IDS[0], requests_source_id=IDS[1], cases=(
         p.ParityCase(name='가상하나', page_id=IDS[2], mock='primary'),

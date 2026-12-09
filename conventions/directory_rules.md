@@ -16,7 +16,7 @@ onboarding-recon-human-owned-agent-operated/
 │  ├─ decisions/              ADR. 한 번 결정하면 고치지 않고 새 ADR로 뒤집는다
 │  └─ samples/                계약 예시 파일 (작은 JSON). 실행 결과는 넣지 않는다. freshness/<날짜>/ 는 scripts/build_freshness_samples.py 로 만든다
 ├─ conventions/               팀 작업 규칙 (이 문서 포함)
-├─ rules/                     판정 엔진의 입력 규칙 (YAML)
+├─ rules/                     판정 엔진의 입력 규칙 (YAML). sources.yaml = 수집 허용 목록(채널 × kind, E10-01, docs/04 S4)
 ├─ prompts/                   LLM 프롬프트. 파일 하나 = 프롬프트 한 버전
 ├─ src/recon/                 에이전트 코드 (패키지)
 ├─ schemas/                   출력 계약 JSON Schema. 생성물 (scripts/export_schemas.py), 직접 고치지 않음

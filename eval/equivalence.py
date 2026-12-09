@@ -22,6 +22,7 @@ from typing import Sequence
 
 import yaml
 
+from recon.access import FailClosedError, GuardedClient, ModelInputBlocked
 from recon.collectors import MockCollector
 from recon import notion_normalize
 from recon.drafter import CachedClient, DRAFT_MODEL, PROMPT_VERSION, Drafter
@@ -679,6 +680,8 @@ def compare_clients(*, mock_dir: Path, knowledge_dir: Path, out_root: Path,
             except LiveRunError as error:
                 docs.append(None)
                 errors.append({"side": "baseline" if index == 0 else "adapter", "code": error.code})
+            except FailClosedError:
+                raise
             except Exception:
                 docs.append(None)
                 errors.append({"side": "baseline" if index == 0 else "adapter", "code": "unexpected_error"})
@@ -765,13 +768,19 @@ def compare_live_clients(pairs, *, clients=None, max_calls=4) -> dict:
         for side, client in enumerate(clients):
             result["calls"] += 1
             try:
-                raw = client.complete(system, user)
+                raw = GuardedClient(client).complete(system, user)
+            except FailClosedError:
+                raise
+            except ModelInputBlocked as error:
+                code = f"model_input_blocked:{error.code}"
             except Exception:
-                execution_errors.append({"pair": index,
-                    "side": "baseline" if side == 0 else "adapter", "code": "client_failed"})
-                summaries.append({"schema": False, "error": "client_failed"})
+                code = "client_failed"
+            else:
+                summaries.append(_validated_response(raw, *pairs[index]))
                 continue
-            summaries.append(_validated_response(raw, *pairs[index]))
+            execution_errors.append({"pair": index,
+                "side": "baseline" if side == 0 else "adapter", "code": code})
+            summaries.append({"schema": False, "error": code})
         diff = None if execution_errors else first_difference(*summaries)
         result["pairs"].append({"system": text_hash(system), "user": text_hash(user),
                                 "results": summaries, "path": diff,
@@ -819,6 +828,9 @@ def _client_main(args):
         _atomic_text(destination / "report.json", json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         _atomic_text(destination / "report.md", "# E8-25 모델 호출부 비교\n\n```json\n" +
                      json.dumps(payload, ensure_ascii=False, indent=2) + "\n```\n")
+    except FailClosedError as error:
+        print(str(error))
+        return 2
     except Exception:
         print("equivalence: comparison_failed")
         return 2

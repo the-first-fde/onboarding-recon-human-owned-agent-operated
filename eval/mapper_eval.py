@@ -16,12 +16,13 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 import yaml
 
+from recon.access import AccessPolicy, default_access_policy
 from recon.collectors import Collector, MockCollector, is_collectable
 from recon.context import CandidateItem
 from recon.pipeline import RuleCandidates, _answer_marker, _timestamp, candidates_for
 from recon import knowledge
 from recon.mapper import (AnthropicClient, LlmClient, Mapper, MappingOutcome, NoCandidateCause, OutcomeStatus, PROMPT_VERSION,
-                          should_map)
+                          safe_event_ref, should_map)
 from recon.models import Case, Event
 from recon.output import write_json
 from recon.retriever import RetrievalQuery
@@ -172,7 +173,7 @@ def _map_row(mapper: Mapper, event: Event, case: Case, candidates: Sequence[Cand
     finally:
         meter.dataset = previous_dataset
     result = None if blocked else outcome.result
-    return EvalRow(dataset=dataset, event_ref=event.ref, case_id=case.case_id,
+    return EvalRow(dataset=dataset, event_ref=outcome.event_ref, case_id=case.case_id,
                    candidate_ids=tuple(c.item_id for c in candidates),
                    status="rejected" if blocked else outcome.status,
                    reason_code="call_budget_exceeded" if blocked else outcome.reason_code,
@@ -188,14 +189,14 @@ def evaluate_event(mapper: Mapper, event: Event, *, case: Case, rules: dict,
                    events: Sequence[Event], dataset: Dataset = "datapack",
                    candidate_registry: CandidateRegistry | None = None) -> EvalRow:
     """현재 시각 이전의 허용 케이스 이력만 전달한다. 정답은 받지 않는다."""
-    selection = candidates_for(event, case, rules, events, _timestamp(event), kb=mapper.kb)
+    selection = candidates_for(event, case, rules, events, _timestamp(event), kb=mapper.kb, policy=mapper.policy)
     if candidate_registry is not None:
         candidate_registry.record(event, case, selection)
     if not selection:
-        return EvalRow(dataset=dataset, event_ref=event.ref, case_id=case.case_id,
+        return EvalRow(dataset=dataset, event_ref=safe_event_ref(event.ref), case_id=case.case_id,
                        status="no_rule_candidate", reason_code="no_rule_candidate", attempts=0)
     history = [e for e in events if _timestamp(e) < _timestamp(event)
-               and not _answer_marker(e) and is_collectable(e)
+               and not _answer_marker(e) and is_collectable(e, mapper.policy)
                and (e.case_hint is None or e.case_hint == case.name)
                and should_map(e, case, mapper.general_affairs)]
     return _map_row(mapper, event, case, selection.items, history, dataset)
@@ -214,7 +215,10 @@ def evaluate_dm(mapper: Mapper, event: Event, *, case: Case, rules: dict) -> Eva
 
 def run_eval(mapper: Mapper, collector: Collector, rules: dict, dm_events: Sequence[Event],
              synthetic: bool, *,
-             candidate_registry: CandidateRegistry | None = None) -> list[EvalRow]:
+             candidate_registry: CandidateRegistry | None = None,
+             policy: AccessPolicy | None = None) -> list[EvalRow]:
+    policy = mapper.policy if policy is None else policy
+    mapper = replace(mapper, policy=policy)
     mapper, _ = _metered(mapper)
     rows = []
     for case in collector.cases(_END):
@@ -294,11 +298,12 @@ def make_client(mode: Mode, *, allow_live: bool,
     return AnthropicClient()
 
 
-def load_inputs() -> tuple[Collector, dict, knowledge.KnowledgeBase, list[Event]]:
+def load_inputs(*, policy: AccessPolicy | None = None) -> tuple[Collector, dict, knowledge.KnowledgeBase, list[Event]]:
     mock, knowledge_root = ROOT / "data/mock", ROOT / "data/knowledge"
     if not mock.is_dir() or not knowledge_root.is_dir():
         raise FileNotFoundError("input_unavailable")
-    collector = MockCollector(mock)
+    policy = default_access_policy() if policy is None else policy
+    collector = MockCollector(mock, policy=policy)
     rules = yaml.safe_load((ROOT / "rules/evidence_rules.yaml").read_text(encoding="utf-8"))
     kb = knowledge.load_knowledge(knowledge_root)
     dm = [Event.model_validate_json(line) for line in
@@ -319,7 +324,7 @@ def _knowledge_version(kb: knowledge.KnowledgeBase) -> str:
 
 def _run_folder(root: Path, mode: Mode, generated_at: datetime) -> Path:
     stamp = generated_at.strftime("%Y%m%dT%H%M%S")
-    parent = root / mode
+    parent = _inside(root / mode, ROOT.resolve() / "out")
     parent.mkdir(parents=True, exist_ok=True)
     index = 0
     while True:
@@ -331,8 +336,11 @@ def _run_folder(root: Path, mode: Mode, generated_at: datetime) -> Path:
             index += 1
 
 
-def _resolve_path(path: Path) -> Path:
+def _inside(path: Path, root: Path) -> Path:
+    """Return a resolved path inside the fixed checkout boundary before IO."""
     resolved = path.resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError("path_outside_checkout")
     # Python 3.13에서는 순환 링크가 예외 없이 남을 수 있다.
     if resolved.is_symlink():
         raise ValueError("unresolved_symlink")
@@ -355,13 +363,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         root = ROOT.resolve()
         # 허용 경계 자체의 링크를 따라가 범위가 넓어지지 않게 한다.
         out_root, data_root = root / "out", root / "data"
-        args.out = _resolve_path(args.out)
-        args.out.relative_to(out_root)
+        out_dir = _inside(args.out, out_root)
         # 기존 모드 폴더가 외부를 가리키는 링크인 경우도 쓰기 전에 차단한다.
-        _resolve_path(args.out / mode).relative_to(out_root)
-        if args.expect is not None:
-            args.expect = _resolve_path(args.expect)
-            args.expect.relative_to(data_root)
+        _inside(out_dir / mode, out_root)
+        expect_path = _inside(args.expect, data_root) if args.expect is not None else None
     except (OSError, RuntimeError, ValueError):
         print("invalid_path", file=sys.stderr)
         return 1
@@ -372,11 +377,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("live_requires_explicit_flag_and_key", file=sys.stderr)
         return 1
     # 내용은 실행 뒤에만 읽는다. 경로가 없으면 비용 발생 전에 종료한다.
-    if args.expect is not None and not args.expect.exists():
+    if expect_path is not None and not expect_path.exists():
         print("expected_unavailable", file=sys.stderr)
         return 1
     try:
-        collector, rules, kb, dm = load_inputs()
+        policy = default_access_policy()
+        collector, rules, kb, dm = load_inputs(policy=policy)
         rules_version = _rules_version(rules)
         knowledge_version = _knowledge_version(kb)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError):
@@ -384,17 +390,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     generated_at = datetime.now(KST)
     try:
-        folder = _run_folder(args.out, mode, generated_at)
+        folder = _run_folder(out_dir, mode, generated_at)
     except OSError:
         print("output_unavailable", file=sys.stderr)
         return 1
     meter = MeteredClient(client, max_calls=args.max_calls if args.live else None)
-    mapper = Mapper(meter, kb, ())
-    rows = run_eval(mapper, collector, rules, dm, args.synthetic, candidate_registry=registry)
+    mapper = Mapper(meter, kb, (), policy=policy)
+    rows = run_eval(mapper, collector, rules, dm, args.synthetic, candidate_registry=registry, policy=policy)
     # 채점 전에 저장해 기대값 파손·삭제 또는 채점 실패에도 호출 결과를 남긴다.
     (folder / "rows.jsonl").write_text("".join(r.model_dump_json() + "\n" for r in rows), encoding="utf-8", newline="\n")
     try:
-        raw = json.loads(args.expect.read_text(encoding="utf-8")) if args.expect else {}
+        raw = json.loads(expect_path.read_text(encoding="utf-8")) if expect_path is not None else {}
         expected = {ref: (value["item_id"], value["signal"]) for ref, value in raw.items()}
         summary = score(rows, expected, mode=mode, model=client.model,
                         rules_version=rules_version, knowledge_version=knowledge_version,
