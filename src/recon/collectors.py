@@ -37,15 +37,29 @@ class PolicyCollector:
 
     def __init__(self, inner: Collector, policy: AccessPolicy):
         self.inner, self.policy = inner, policy
+        self._reports: dict[datetime, CollectionReport | str] = {}
 
     def report(self, as_of):
-        report = require_collection(self.inner, as_of, self.policy)
+        """Collect once per timestamp; retries require a new wrapper instance."""
+        as_of = aware(as_of)
+        cached = self._reports.get(as_of)
+        if isinstance(cached, CollectionReport):
+            return cached
+        if isinstance(cached, str):
+            raise CollectionFailed(cached)
+        try:
+            report = require_collection(self.inner, as_of, self.policy)
+        except CollectionFailed as error:
+            self._reports[as_of] = error.code
+            raise
         allowed = {f'{channel}:{kind}' for channel, kind in self.policy.allowed}
         outcomes = [item for item in report.outcomes if item.source in allowed]
         outcomes.extend(SourceOutcome(f'{channel}:{kind}', 'excluded', as_of)
                         for channel, kinds in KINDS.items() for kind in kinds
                         if (channel, kind) not in self.policy.allowed)
-        return CollectionReport(as_of, tuple(outcomes))
+        result = CollectionReport(as_of, tuple(outcomes))
+        self._reports[as_of] = result
+        return result
 
     def _call(self, name, *args):
         try:

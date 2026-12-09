@@ -30,8 +30,9 @@ def test_h1_event_boundary_and_memo_fingerprint(monkeypatch):
     inputs = []
     class Mapper:
         general_affairs = ()
+        def __init__(self): self.kb = kb
         def map(self, event, **kwargs):
-            quotes = retrieve(kb, RetrievalQuery(doc_ids=('synthetic', 'later')),
+            quotes = retrieve(self.kb, RetrievalQuery(doc_ids=('synthetic', 'later')),
                               as_of=kwargs['as_of'], observed_as_of=kwargs['observed_as_of'])
             inputs.append((kwargs['candidates'], quotes, kwargs['as_of'], kwargs['observed_as_of']))
             return MappingOutcome(status='accepted', event_ref=event.ref, model='synthetic', attempts=0,
@@ -39,7 +40,7 @@ def test_h1_event_boundary_and_memo_fingerprint(monkeypatch):
                                      quote='합성', reason='Synthetic'))
     mapper, memo, policy = Mapper(), {}, default_access_policy()
     def run(at, cache, knowledge=kb):
-        return pipeline._mapped_evidence(mapper, make_case(), {}, [event], knowledge.observable(at), cache, policy, at)
+        return pipeline._mapped_evidence(mapper, make_case(), {}, [event], knowledge.observable(at), cache, policy)
     first = run(instant(), memo)
     continuous = run(instant('2026-11-20T18:00:00+09:00'), memo)
     standalone = run(instant('2026-11-20T18:00:00+09:00'), {})

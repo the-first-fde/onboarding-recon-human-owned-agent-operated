@@ -582,7 +582,8 @@ def build_freshness(collector, rules, kb: KnowledgeBase, as_of: datetime, *,
     if as_of.tzinfo is None or as_of.utcoffset() is None:
         raise ValueError("as_of must be timezone-aware")
     as_of = as_of.astimezone(KST)
-    collector = PolicyCollector(collector, policy)
+    if not isinstance(collector, PolicyCollector):
+        collector = PolicyCollector(collector, policy)
     require_collection(collector, as_of, policy)
     kb = kb.observable(as_of)
     registry = load_derived_docs() if drafter is not None else ()

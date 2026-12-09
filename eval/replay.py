@@ -157,6 +157,10 @@ class _ReplayMapper:
         return self.mapper.policy
 
     @property
+    def kb(self):
+        return self.mapper.kb
+
+    @property
     def general_affairs(self):
         return self.mapper.general_affairs
 
@@ -441,6 +445,8 @@ def _make_drafter(mode: str) -> Drafter | None:
 
 
 def _load_freshness_knowledge(path: Path, *, allow_replay: bool = False) -> KnowledgeBase | None:
+    if path.is_symlink():
+        raise KnowledgeError("knowledge_unavailable")
     if not path.exists():
         return None
     if not path.is_dir():

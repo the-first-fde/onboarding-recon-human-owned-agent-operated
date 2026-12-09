@@ -175,7 +175,7 @@ def test_replay_mapper_block_preserves_published_output(tmp_path):
     from test_pipeline import SyntheticCollector, make_case, make_event, make_rules, mapping_rule, stamp
     from recon.mapper import MappingOutcome
     # Custom/injected mapper must also escalate a blocked outcome.
-    mapper = Mock(general_affairs=(), client=Mock(model="fake"))
+    mapper = Mock(general_affairs=(), client=Mock(model="fake"), kb=KnowledgeBase((documents()[1],)))
     mapper.map.return_value = MappingOutcome(status="rejected", reason_code="model_input_blocked:credential",
                                              event_ref="synthetic", model="fake", attempts=0)
     collector = SyntheticCollector(cases=[make_case(template_history=[], template_version="v1")], events=[make_event(channel="chat", kind="space_post", actor="가온", text="합성 인용")])

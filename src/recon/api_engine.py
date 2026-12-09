@@ -30,6 +30,7 @@ from recon.proposals import build_freshness, knowledge_version
 from recon.reflection import DEFAULT_DECISIONS, load_decisions
 
 ROOT = Path(__file__).resolve().parents[2]
+HEALTH_AT = time(18)
 INPUT_FOLDERS = ('mock_notion', 'mock_normal_notion')
 RUNNERS = {name: (name, INPUT_FOLDERS) for name in ('pipeline', 'baseline')}
 
@@ -566,7 +567,7 @@ class ApiEngine:
             pass
         try:
             standard['knowledge_version'] = knowledge_version(
-                self._knowledge().observable(datetime.combine(DEFAULT_TO, time(18), KST)), DEFAULT_TO)
+                self._knowledge().observable(datetime.combine(DEFAULT_TO, HEALTH_AT, KST)), DEFAULT_TO)
         except Exception:
             pass
         live = dict(standard, knowledge_version=None)
@@ -574,7 +575,7 @@ class ApiEngine:
             observations = self._observations()
             if observations:
                 live['knowledge_version'] = NOTION_PREFIX + knowledge_version(
-                    fold(observations).observable(datetime.combine(DEFAULT_TO, time(18), KST)), DEFAULT_TO)
+                    fold(observations).observable(datetime.combine(DEFAULT_TO, HEALTH_AT, KST)), DEFAULT_TO)
         except Exception:
             pass
         self._metadata = standard, live
