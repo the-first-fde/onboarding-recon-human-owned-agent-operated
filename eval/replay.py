@@ -441,15 +441,15 @@ def _make_drafter(mode: str) -> Drafter | None:
 
 
 def _load_freshness_knowledge(path: Path, *, allow_replay: bool = False) -> KnowledgeBase | None:
-    if not path.is_dir():
+    if not path.exists():
         return None
+    if not path.is_dir():
+        raise KnowledgeError("knowledge_unavailable")
     try:
         return load_knowledge(path, allow_replay=allow_replay)
     except (KnowledgeError, ValueError) as error:
-        if str(error) in {"replay_assumption_not_allowed", "observed_knowledge_cannot_be_promoted"}:
-            raise
-        _LOG.warning("freshness_knowledge_failed exception=%s", type(error).__name__)
-        return None
+        code = str(error) if str(error) in {"replay_assumption_not_allowed", "observed_knowledge_cannot_be_promoted"} else "knowledge_unavailable"
+        raise KnowledgeError(code) from None
 
 
 def _inside_out(path: Path) -> Path:
@@ -513,14 +513,15 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError):
         print("invalid_path: --out 은 저장소 out/ 아래 폴더여야 합니다", file=sys.stderr)
         return 1
-    if not is_full_range(args.start, args.end):
-        print(f"주의: 부분 기간 {args.start} ~ {args.end} — 개발 · 디버깅용. 채점 · 제출은 전체 기간 결과만 쓴다")
-
     try:
+        freshness_kb = kb if kb is not None else _load_freshness_knowledge(
+            args.knowledge, allow_replay=args.allow_replay_assumptions)
+        if not is_full_range(args.start, args.end):
+            print(f"주의: 부분 기간 {args.start} ~ {args.end} — 개발 · 디버깅용. 채점 · 제출은 전체 기간 결과만 쓴다")
         bundle = replay(collector, rules, args.start, args.end, at=args.at, runner=RUNNERS[args.runner],
                         runner_name=args.runner, run_dir=run_dir, mapper=mapper, knowledge=kb,
                         drafter=_make_drafter(args.drafter), drafter_mode=args.drafter,
-                        kb=kb if kb is not None else _load_freshness_knowledge(args.knowledge, allow_replay=args.allow_replay_assumptions),
+                        kb=freshness_kb,
                         decisions_path=decisions_path, policy=policy, allow_replay=args.allow_replay_assumptions)
     except NotImplementedError as e:
         if args.runner == "pipeline" and str(e) == UNIMPLEMENTED:
@@ -532,9 +533,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{error}", file=sys.stderr)
         return 1
     except KnowledgeError as error:
-        if str(error) not in {"replay_assumption_not_allowed", "observed_knowledge_cannot_be_promoted"}:
-            raise
-        print(str(error), file=sys.stderr)
+        code = str(error) if str(error) in {"replay_assumption_not_allowed", "observed_knowledge_cannot_be_promoted"} else "knowledge_unavailable"
+        print(code, file=sys.stderr)
         return 1
     except MapperCacheMiss:
         print("mapper_cache_miss: 저장된 매퍼 응답이 없습니다 → 먼저 --mapper anthropic 으로 채웁니다 "

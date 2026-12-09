@@ -59,7 +59,7 @@ def synthetic_inputs(root: Path) -> tuple[Path, Path]:
                         'checklist.jsonl': ''}.items():
         _text(mock / name, value)
     template = KnowledgeDoc(observed_at='2000-01-01T00:00:00+09:00',
-        observed_precision='second', observed_basis='declared synthetic capture', observed_kind='observed', id='onboarding-checklist', kind='template', version='v1',
+        observed_precision='second', observed_basis='declared synthetic replay assumption', observed_kind='replay_assumption', id='onboarding-checklist', kind='template', version='v1',
         effective_from=date(2026, 11, 18), title='Synthetic template', source='synthetic',
         item_ids=('ON-01',), access_scope='llm_allowed',
         body='## Synthetic section\n| ID | 항목 | 담당 |\n| --- | --- | --- |\n| ON-01 | Setup | HR |\n',
@@ -70,7 +70,7 @@ def synthetic_inputs(root: Path) -> tuple[Path, Path]:
         metadata = doc.model_dump(mode='json', exclude={'body', 'path'})
         _text(knowledge / f'doc-{index}.md', '---\n' + yaml.safe_dump(metadata,
               allow_unicode=True) + '---\n' + doc.body)
-    system, user = build_draft_context(policy, template, as_of=date(2026, 11, 18))
+    system, user = build_draft_context(policy, template, as_of=date(2026, 11, 18), allow_replay=True)
     key = text_hash(json.dumps([DRAFT_MODEL, PROMPT_VERSION, system, user], ensure_ascii=False))
     response = {'drafts': [{'item_id': 'ON-01', 'section': None, 'op': 'modify',
         'proposed': 'Synthetic safer setup', 'quote': 'Synthetic policy.',
@@ -81,7 +81,7 @@ def synthetic_inputs(root: Path) -> tuple[Path, Path]:
           'prompt_version': PROMPT_VERSION, 'response': json.dumps(response, ensure_ascii=False)},
           ensure_ascii=False))
     build_synthetic_snapshots(knowledge, root / 'snapshots',
-                              [datetime(2026, 11, 18, 18, tzinfo=KST)])
+                              [datetime(2026, 11, 18, 18, tzinfo=KST)], allow_replay=True)
     return mock, root / 'snapshots'
 
 

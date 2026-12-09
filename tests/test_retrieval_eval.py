@@ -128,7 +128,7 @@ def test_local_full_day_loop_and_no_label_reads(tmp_path, monkeypatch):
 
     monkeypatch.setattr(builtins, 'open', guarded(original))
     monkeypatch.setattr(__import__('io'), 'open', guarded(original_io))
-    report = evaluation.run_local(root, DAY, date(2026, 11, 20))
+    report = evaluation.run_local(root, DAY, date(2026, 11, 20), allow_replay=True)
     assert report.days == 2 and report.query_count == 2
     assert report.recall_status == 'N/A' and not report.queries
     assert report.leaks.total == 0 and report.leaks.denominators['dm'] == 2
@@ -359,7 +359,7 @@ def test_r77_cli_paths_are_relative_to_repository(tmp_path, monkeypatch):
     report = evaluation.run_synthetic(tmp_path / 'fixture')
     calls = []
     writes = []
-    monkeypatch.setattr(evaluation, 'run_local', lambda *args: calls.append(args) or report)
+    monkeypatch.setattr(evaluation, 'run_local', lambda *args, **kwargs: calls.append(args) or report)
     monkeypatch.setattr(evaluation, 'write_report', lambda *args: writes.append(args))
     monkeypatch.chdir(tmp_path)
 
@@ -503,7 +503,7 @@ def test_p1_local_daily_sources_and_no_labels(tmp_path, monkeypatch):
         return search(kb, source, **kwargs)
 
     monkeypatch.setattr(evaluation, 'related_paragraphs', spy)
-    stats = evaluation.run_local(root, DAY, date(2026, 11, 20)).paragraphs
+    stats = evaluation.run_local(root, DAY, date(2026, 11, 20), allow_replay=True).paragraphs
     end = date(2026, 11, 20)
     assert calls == ([(name, day) for day in (DAY, end)
                       for name in ('alpha', 'beta', 'private')]
@@ -557,13 +557,13 @@ def test_p1_resume_local_source_blocks(tmp_path, monkeypatch, category, unblocke
         def cases(self, cutoff):
             return []
 
-    monkeypatch.setattr(evaluation, 'load_knowledge', lambda _: KnowledgeBase((source,)))
+    monkeypatch.setattr(evaluation, 'load_knowledge', lambda _, *, allow_replay: KnowledgeBase((source,), allow_replay=allow_replay))
     monkeypatch.setattr(evaluation, 'MockCollector', EmptyCollector)
     if unblocked:
         search = evaluation.related_paragraphs
         monkeypatch.setattr(evaluation, 'related_paragraphs',
                             lambda kb, doc, **kw: () if doc.id == source.id else search(kb, doc, **kw))
-    stats = evaluation.run_local(root, DAY, DAY).paragraphs
+    stats = evaluation.run_local(root, DAY, DAY, allow_replay=True).paragraphs
     assert stats.sources == stats.calls == 1
     assert stats.blocked[category] == (0 if unblocked else 1) + 1  # 원본 + probe
     assert getattr(stats.leaks, category) == (1 if unblocked else 0)
@@ -582,7 +582,7 @@ def test_p1_resume_local_probe_failures_are_counted(tmp_path, monkeypatch):
         return search(kb, source, **kwargs)
 
     monkeypatch.setattr(evaluation, 'related_paragraphs', unblocked)
-    stats = evaluation.run_local(root, DAY, DAY).paragraphs
+    stats = evaluation.run_local(root, DAY, DAY, allow_replay=True).paragraphs
     assert stats.leaks.total == 4
     assert stats.blocked['code_only'] == 1  # 일별 실제 차단만 남는다.
     assert stats.blocked['dm'] == stats.blocked['future'] == stats.blocked['answer_marker'] == 0
@@ -641,7 +641,7 @@ def test_p1_resume_local_injected_candidates(tmp_path, monkeypatch, kind):
         return (row.model_copy(update={'candidates': (candidate,)}),)
 
     monkeypatch.setattr(evaluation, 'related_paragraphs', injected)
-    stats = evaluation.run_local(root, DAY, DAY).paragraphs
+    stats = evaluation.run_local(root, DAY, DAY, allow_replay=True).paragraphs
     if kind in evaluation.LEAK_TYPES:
         assert getattr(stats.leaks, kind) == 1
     elif kind == 'self':
@@ -699,8 +699,8 @@ def test_pr1_local_paragraph_cache_is_reused_and_scoped_to_run(tmp_path, monkeyp
     for _ in range(2):
         splits.clear()
         redactions.clear()
-        reports.append(evaluation.run_local(root, DAY, date(2026, 11, 20)).paragraphs)
-        kb = evaluation.load_knowledge(root / 'knowledge')
+        reports.append(evaluation.run_local(root, DAY, date(2026, 11, 20), allow_replay=True).paragraphs)
+        kb = evaluation.load_knowledge(root / 'knowledge', allow_replay=True)
         assert sorted(splits) == sorted((doc.id, doc.version) for doc in kb.docs)
         assert len(redactions) == sum(len(split(doc)) for doc in kb.docs)
     assert reports[0] == reports[1]

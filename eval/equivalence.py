@@ -259,10 +259,10 @@ def mcp_fixture(doc, allow_entry: AllowEntry) -> str:
 
 
 def build_synthetic_snapshots(knowledge_dir: Path, out_root: Path,
-                              schedule: Sequence[datetime], *, via: str = "mcp") -> list[Path]:
+                              schedule: Sequence[datetime], *, via: str = "mcp", allow_replay: bool = False) -> list[Path]:
     out_root = output_path(out_root)
     knowledge_dir = input_path(knowledge_dir)
-    kb = load_knowledge(knowledge_dir)
+    kb = load_knowledge(knowledge_dir, allow_replay=allow_replay)
     folders = []
     for at in schedule:
         texts = {}

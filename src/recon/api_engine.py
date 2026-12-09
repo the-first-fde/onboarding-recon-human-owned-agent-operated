@@ -334,7 +334,7 @@ class ApiEngine:
     def _record_version(self, runner: str, kind: str, doc, kb=None):
         version = {'rules_version': doc.rules_version, 'as_of': doc.as_of.isoformat(),
                    'knowledge_version': (doc.knowledge_version if kind == 'freshness'
-                                         else knowledge_version(kb, doc.as_of.date()) if kb else None)}
+                                         else knowledge_version(kb.observable(doc.as_of), doc.as_of.astimezone(KST).date()) if kb else None)}
         self._versions[runner] = dict(self._versions.get(runner, {}), **{kind: version})
 
     def status(self, runner: str = 'pipeline', day=None) -> StatusFile:
@@ -565,14 +565,16 @@ class ApiEngine:
         except Exception:
             pass
         try:
-            standard['knowledge_version'] = knowledge_version(self._knowledge(), DEFAULT_TO)
+            standard['knowledge_version'] = knowledge_version(
+                self._knowledge().observable(datetime.combine(DEFAULT_TO, time(18), KST)), DEFAULT_TO)
         except Exception:
             pass
         live = dict(standard, knowledge_version=None)
         try:
             observations = self._observations()
-            live['knowledge_version'] = NOTION_PREFIX + knowledge_version(
-                fold(observations), max(observations, key=lambda o: o.observed_at).observed_at.date())
+            if observations:
+                live['knowledge_version'] = NOTION_PREFIX + knowledge_version(
+                    fold(observations).observable(datetime.combine(DEFAULT_TO, time(18), KST)), DEFAULT_TO)
         except Exception:
             pass
         self._metadata = standard, live

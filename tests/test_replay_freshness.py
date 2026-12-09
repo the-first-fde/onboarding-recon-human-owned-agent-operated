@@ -92,7 +92,7 @@ def test_r1_cli_uses_draft_adapter(tmp_path, monkeypatch):
     assert isinstance(drafter.client.inner, AnthropicDraftClient)
 
 
-def test_r1_bad_knowledge_preserves_default_status(tmp_path, monkeypatch, caplog):
+def test_r1_bad_knowledge_stops_and_preserves_existing_status(tmp_path, monkeypatch, caplog, capsys):
     from eval import replay as module
     mock = tmp_path / "data/mock"
     mock.mkdir(parents=True)
@@ -105,13 +105,22 @@ def test_r1_bad_knowledge_preserves_default_status(tmp_path, monkeypatch, caplog
     monkeypatch.setattr(module, "ROOT", tmp_path)
     monkeypatch.setattr(module, "RULES_PATH", rules_path)
     monkeypatch.setattr(module, "MockCollector", lambda path, **kwargs: SyntheticCollector())
-    assert module.main(["--runner", "baseline", "--from", "2026-02-10", "--to", "2026-02-11",
-                        "--knowledge", str(knowledge), "--out", str(tmp_path / "out/output")]) == 0
+    output = tmp_path / "out/output"
     for day in (date(2026, 2, 10), date(2026, 2, 11)):
-        assert status_path(day, tmp_path / "out/output").exists()
-        assert not freshness_path(day, tmp_path / "out/output").exists()
-    assert "freshness_knowledge_failed" in caplog.text
-    assert "PRIVATE BAD KNOWLEDGE" not in caplog.text
+        path = status_path(day, output)
+        path.parent.mkdir(parents=True)
+        path.write_text("Synthetic existing status", encoding="utf-8", newline="\n")
+    before = {p.relative_to(output): p.read_bytes() for p in output.rglob('*') if p.is_file()}
+    assert module.main(["--runner", "baseline", "--from", "2026-02-10", "--to", "2026-02-11",
+                        "--knowledge", str(knowledge), "--out", str(output)]) == 1
+    assert {p.relative_to(output): p.read_bytes() for p in output.rglob('*') if p.is_file()} == before
+    for day in (date(2026, 2, 10), date(2026, 2, 11)):
+        assert status_path(day, output).exists()
+        assert not freshness_path(day, output).exists()
+    captured = capsys.readouterr()
+    assert captured.err == "knowledge_unavailable\n"
+    assert "PRIVATE BAD KNOWLEDGE" not in captured.out + captured.err + caplog.text
+
 
 
 @pytest.mark.parametrize("exception", [ValueError, KnowledgeError])
@@ -138,13 +147,13 @@ def test_r1_freshness_failure_preserves_status_and_previous_result(tmp_path, kb,
 
 
 @pytest.mark.parametrize("exception", [ValueError, KnowledgeError])
-def test_r1_load_boundary_warns_without_exception_payload(tmp_path, monkeypatch, caplog, exception):
+def test_r1_load_boundary_fails_without_exception_payload(tmp_path, monkeypatch, caplog, exception):
     from eval import replay as module
     def broken(path, **kwargs):
         raise exception("PRIVATE LOADER ERROR")
     monkeypatch.setattr(module, "load_knowledge", broken)
-    assert module._load_freshness_knowledge(tmp_path) is None
-    assert "freshness_knowledge_failed" in caplog.text and exception.__name__ in caplog.text
+    with pytest.raises(KnowledgeError, match="^knowledge_unavailable$"):
+        module._load_freshness_knowledge(tmp_path)
     assert "PRIVATE LOADER ERROR" not in caplog.text
 
 

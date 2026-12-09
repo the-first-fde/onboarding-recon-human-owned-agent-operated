@@ -23,7 +23,7 @@ from recon.knowledge import CHECKLIST_DOC_ID, KnowledgeBase, active_items, is_re
 from recon.mapper import Mapper, MappingOutcome, redact, should_map
 from recon.models import Case, CheckState, Event, MappingResult
 from recon.output import SCHEMA_VERSION, CaseStatus, EvidenceOut, ItemStatus, StatusFile
-from recon.retriever import RetrievalQuery
+from recon.retriever import RetrievalQuery, is_effective
 
 _EVENTS_SINCE = datetime.min.replace(tzinfo=timezone(timedelta(hours=9)))
 
@@ -86,7 +86,7 @@ def run(collector: Collector, rules: dict, as_of: datetime, *,
         prev: StatusFile | None = None,
         mapper: Mapper | None = None,
         knowledge: KnowledgeBase | None = None,
-        memo: dict[tuple[str, str], MappingOutcome] | None = None,
+        memo: dict[tuple[str, str, tuple[tuple[str, str], ...]], MappingOutcome] | None = None,
         holidays: frozenset[date] | set[date] | None = None,
         policy: AccessPolicy | None = None) -> StatusFile:
     """as_of 기준으로 진행 중인 모든 케이스를 판정해 status.json 한 장을 돌려준다.
@@ -95,7 +95,7 @@ def run(collector: Collector, rules: dict, as_of: datetime, *,
     - prev   : 전날 결과. history · days_wrong 를 이어 쌓는 데 쓴다. None 이면 첫날
     - knowledge : 매퍼 사용 시 필수. 매퍼 없이 None이면 모든 규칙과 기존 소급 기한을 쓴다
     - mapper : None 이면 LLM 을 부르지 않는다 (등급 A · H 만으로 판정)
-    - memo   : 실행 내 (case_id, ref) 매핑 결과. 리플레이는 날짜 사이에 같은 dict를 전달한다
+    - memo   : 실행 내 (case_id, ref, 지식 판 지문) 매핑 결과. 리플레이는 날짜 사이에 같은 dict를 전달한다
     - holidays : 평소 기한을 앞 평일로 당길 공휴일 집합. None 이면 주말만 보정한다
 
     파일을 쓰지 않는다. 쓰기는 부르는 쪽이 recon.output.write_json(status_path(day)) 로 한다.
@@ -164,7 +164,7 @@ def _usable_events(events: list[Event], as_of: datetime, policy: AccessPolicy | 
 
 
 def _mapped_evidence(mapper: Mapper, case: Case, rules: dict, events: Sequence[Event],
-                     kb: KnowledgeBase, memo: dict[tuple[str, str], MappingOutcome], policy: AccessPolicy, observed_as_of: datetime
+                     kb: KnowledgeBase, memo: dict[tuple[str, str, tuple[tuple[str, str], ...]], MappingOutcome], policy: AccessPolicy, observed_as_of: datetime
                      ) -> dict[str, list[EvidenceOut]]:
     """이벤트 시각에 격리한 매핑 결과만 실행 메모에 보존한다."""
     pool = sorted((e for e in events if is_collectable(e, policy) and not _answer_marker(e)
@@ -178,16 +178,19 @@ def _mapped_evidence(mapper: Mapper, case: Case, rules: dict, events: Sequence[E
             continue
         seen.add(event.ref)
         timestamp = _timestamp(event)
-        selection = candidates_for(event, case, rules, events, timestamp, kb=kb, policy=policy)
+        event_kb = kb.observable(timestamp)
+        selection = candidates_for(event, case, rules, events, timestamp, kb=event_kb, policy=policy)
         if not selection:
             continue
-        key = case.case_id, event.ref
+        fingerprint = tuple(sorted({(doc.id, doc.version) for doc in event_kb.docs
+                                    if is_effective(doc, timestamp.date())}))
+        key = case.case_id, event.ref, fingerprint
         if key not in memo:
             history = [e for e in pool if _timestamp(e) < timestamp]
             memo[key] = mapper.map(
                 event, cases=[case], candidates=selection.items, history=history,
                 query=RetrievalQuery(item_ids=tuple(c.item_id for c in selection)),
-                as_of=observed_as_of.astimezone(KST).date(), policy=policy, observed_as_of=observed_as_of)
+                as_of=timestamp.date(), policy=policy, observed_as_of=timestamp)
         outcome = memo[key]
         if (outcome.reason_code or "").startswith("model_input_blocked:"):
             raise ModelInputBlocked(outcome.reason_code.split(":", 1)[1])

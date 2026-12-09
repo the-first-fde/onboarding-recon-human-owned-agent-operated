@@ -14,7 +14,8 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from recon.access import AccessPolicy, default_access_policy
 from recon.answer_markers import has_doc_answer_marker
-from recon.collectors import is_collectable
+from recon.collectors import PolicyCollector, is_collectable
+from recon.snapshot import require_collection
 from recon.context import ContextError
 from recon.drafter import (
     TITLE_FIELD, VERSION_SUMMARY_FIELD, Drafter, DraftItem, row_cells, template_rows,
@@ -581,6 +582,8 @@ def build_freshness(collector, rules, kb: KnowledgeBase, as_of: datetime, *,
     if as_of.tzinfo is None or as_of.utcoffset() is None:
         raise ValueError("as_of must be timezone-aware")
     as_of = as_of.astimezone(KST)
+    collector = PolicyCollector(collector, policy)
+    require_collection(collector, as_of, policy)
     kb = kb.observable(as_of)
     registry = load_derived_docs() if drafter is not None else ()
     target_ids = set(TARGET_DOCS) | {doc.doc_id for doc in registry}
