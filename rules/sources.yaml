@@ -1,0 +1,8 @@
+# Explicit collection allowlist. DM cannot be enabled by configuration.
+sources:
+  gmail: [sent, received, reply, esign_notice]
+  chat: [space_post, space_reply, space_member_added]
+  calendar: [event_created, event_ended, declined]
+  notion: [db_field_set, db_row_created, page_created, page_checkbox, page_block_filled, page_edited, form_submission]
+  form: [response, status_note]
+  drive: [file_created, sheet_row_added]

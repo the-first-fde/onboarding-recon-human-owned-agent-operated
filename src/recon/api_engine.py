@@ -17,6 +17,7 @@ import yaml
 from eval import baseline
 from eval.replay import CachedMapClient, DEFAULT_FROM, DEFAULT_TO, days
 from recon import pipeline
+from recon.access import FailClosedError
 from recon.collectors import MockCollector
 from recon.drafter import CachedClient, DRAFT_MODEL, Drafter
 from recon.judge import KST
@@ -60,7 +61,10 @@ def parse_day(value: str | date | None) -> date | None:
 
 def log_failure(error: Exception, runner: str, stage: str) -> None:
     name = runner if runner in RUNNERS else 'unknown'
-    print(f'api_failure type={type(error).__name__} runner={name} stage={stage}', file=sys.stderr)
+    if isinstance(error, FailClosedError):
+        print(f'api_failure code={error.code} runner={name} stage={stage}', file=sys.stderr)
+    else:
+        print(f'api_failure type={type(error).__name__} runner={name} stage={stage}', file=sys.stderr)
 
 
 def is_junction(path: Path) -> bool:

@@ -20,6 +20,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from eval.kms_security_page import _atomic_text, _output, _select_input, runtime_shas
+from recon.access import require_mcp_context_exception
 from recon.judge import KST
 from recon.notion import FETCH_TOOL, QUERY_TOOL, ReadSession
 from recon.notion_normalize import NotionReadError
@@ -433,6 +434,7 @@ class ParitySession(ReadSession):
 
 
 async def probe_live(allow) -> LiveObservation:
+    require_mcp_context_exception()
     from recon.notion import (
         _list_server_tools,
         _private_sdk_logs,

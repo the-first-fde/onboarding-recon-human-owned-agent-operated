@@ -35,6 +35,7 @@ import yaml
 
 from eval import baseline, mapper_eval
 from recon import pipeline
+from recon.access import FailClosedError, ModelInputBlocked, enforce_model_input
 from recon.collectors import Collector, MockCollector
 from recon.drafter import PROMPT_VERSION, CachedClient, Drafter
 from recon.drafter import AnthropicDraftClient as AnthropicClient
@@ -104,6 +105,7 @@ class CachedMapClient:
             raise ValueError("cache_dir must be data/mock/llm_cache")
 
     def complete(self, system: str, user: str) -> str:
+        enforce_model_input(system, user)
         meta = {"model": self.model, "prompt_version": MAP_PROMPT_VERSION}
         payload = json.dumps([self.model, MAP_PROMPT_VERSION, system, user], ensure_ascii=False)
         key = hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -467,6 +469,9 @@ def main(argv: list[str] | None = None) -> int:
         collector = MockCollector(mock)
         rules = yaml.safe_load(RULES_PATH.read_text(encoding="utf-8"))
         mapper = _make_mapper(args.mapper, kb, args.max_calls, rules=rules)
+    except FailClosedError as error:
+        print(str(error), file=sys.stderr)
+        return 1
     except (OSError, ValueError, TypeError, KeyError, yaml.YAMLError):
         print("input_or_mapper_unavailable", file=sys.stderr)
         return 1
@@ -490,6 +495,9 @@ def main(argv: list[str] | None = None) -> int:
                   file=sys.stderr)
             return 2
         raise   # 엔진 안쪽의 다른 미구현은 숨기지 않는다
+    except (ModelInputBlocked, FailClosedError) as error:
+        print(f"{error}", file=sys.stderr)
+        return 1
     except MapperCacheMiss:
         print("mapper_cache_miss: 저장된 매퍼 응답이 없습니다 → 먼저 --mapper anthropic 으로 채웁니다 "
               "(출력 폴더는 바꾸지 않았습니다)", file=sys.stderr)

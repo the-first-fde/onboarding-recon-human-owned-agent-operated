@@ -13,6 +13,7 @@ from uuid import UUID
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from recon.access import require_mcp_context_exception
 from recon.knowledge import KnowledgeKind
 from recon.notion_normalize import DOC_ID, NotionFetch, NotionReadError, checked_path, validate_properties
 
@@ -123,6 +124,7 @@ def _page_id(value: str) -> str:
 
 class ReadSession:
     def __init__(self, allow: Allowlist, *, require_tool_exposure: bool = False):
+        require_mcp_context_exception()
         self.allow = allow
         self.tool_exposure_verified = not require_tool_exposure
         self.query_completed = False
@@ -243,6 +245,7 @@ class ReadSession:
 
 
 def build_options(allow: Allowlist, session: ReadSession | None = None, disallowed: tuple[str, ...] = ()):
+    require_mcp_context_exception()
     from claude_agent_sdk import ClaudeAgentOptions, HookMatcher
     session = session or ReadSession(allow)
     return ClaudeAgentOptions(
@@ -261,6 +264,7 @@ def build_options(allow: Allowlist, session: ReadSession | None = None, disallow
 
 
 async def fetch_pages(allow: Allowlist) -> dict[str, str]:
+    require_mcp_context_exception()
     with _private_sdk_logs():
         return await _fetch_pages(allow)
 
@@ -295,6 +299,7 @@ async def _wait_for_mcp_connected(client) -> dict:
 
 
 async def _list_server_tools(allow: Allowlist) -> tuple[str, ...]:
+    require_mcp_context_exception()
     from claude_agent_sdk import ClaudeSDKClient
     # 도구 목록 연결에는 질의를 보내지 않는다.
     async with ClaudeSDKClient(options=build_options(allow)) as client:
@@ -337,6 +342,7 @@ async def _receive_read_response(client, session: ReadSession) -> None:
 
 
 async def _fetch_pages(allow: Allowlist) -> dict[str, str]:
+    require_mcp_context_exception()
     session = ReadSession(allow, require_tool_exposure=True)
     try:
         try:

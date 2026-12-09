@@ -18,6 +18,7 @@ from recon.drafter import TITLE_FIELD, VERSION_SUMMARY_FIELD, row_cells
 from recon.evidence import evaluate_rule
 from recon.judge import KST, judge_item
 from recon.knowledge import CHECKLIST_DOC_ID, KnowledgeBase, active_items, is_retroactive
+from recon.access import ModelInputBlocked
 from recon.mapper import Mapper, MappingOutcome, redact, should_map
 from recon.models import Case, CheckState, Event, MappingResult
 from recon.output import SCHEMA_VERSION, CaseStatus, EvidenceOut, ItemStatus, StatusFile
@@ -181,6 +182,8 @@ def _mapped_evidence(mapper: Mapper, case: Case, rules: dict, events: Sequence[E
                 query=RetrievalQuery(item_ids=tuple(c.item_id for c in selection)),
                 as_of=timestamp.date())
         outcome = memo[key]
+        if (outcome.reason_code or "").startswith("model_input_blocked:"):
+            raise ModelInputBlocked(outcome.reason_code.split(":", 1)[1])
         result = outcome.result
         if (outcome.status != "accepted" or result is None or result.case != case.name
                 or result.confidence < MappingResult.MIN_CONFIDENCE

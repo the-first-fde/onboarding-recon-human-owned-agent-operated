@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict
 
+from recon.access import FailClosedError, GuardedClient, ModelInputBlocked, enforce_model_input
 from recon.models import Case, Event, MappingResult
 
 _KST = timezone(timedelta(hours=9))
@@ -26,7 +27,7 @@ _PATTERNS = (
         r"(?<!\d)(?:(?:01[016789]|02|0[3-6][1-5]|070)[- .]?\d{3,4}"
         r"|1[568]\d{2})[- .]?\d{4}(?!\d)"
     ),
-    re.compile(r"[\w.!#$%&'*+/=?^`{|}~-]+@[\w-]+\.[\w.-]+"),  # 이메일
+    re.compile(r"[\w.!#$%&'*+/=?^`{|}~-]{1,64}@[\w-]+\.[\w.-]+"),  # 이메일
 )
 
 
@@ -90,6 +91,7 @@ class AnthropicClient:
         "RECON_LLM_MODEL", "claude-haiku-5-5"))
 
     def complete(self, system: str, user: str) -> str:
+        enforce_model_input(system, user)
         from anthropic import Anthropic
 
         # SDK 자체의 재시도를 끄고 Mapper의 총 호출 상한을 지킨다.
@@ -179,6 +181,7 @@ class Mapper:
     general_affairs: Collection[str]
     instructions: str = field(default_factory=load_prompt)
     budget: ContextBudget = field(default_factory=_default_budget)
+    gate_blocked: int = field(default=0, init=False, compare=False)
 
     def map(self, event: Event, *, cases: Sequence[Case],
             candidates: Sequence[CandidateItem], history: Sequence[Event],
@@ -216,9 +219,15 @@ class Mapper:
         redacted_input = json.loads(current.text)
         redacted_title = redacted_input["title"] or ""
         redacted_text = redacted_input["text"] or ""
+        client = GuardedClient(self.client)
         for attempt in range(1, MAX_ATTEMPTS + 1):
             try:
-                raw = self.client.complete(system, user)
+                raw = client.complete(system, user)
+            except ModelInputBlocked as error:
+                object.__setattr__(self, "gate_blocked", self.gate_blocked + 1)
+                return finish("rejected", f"model_input_blocked:{error.code}", 0)
+            except FailClosedError:
+                raise
             except Exception:
                 # 외부 클라이언트의 예외 메시지·traceback에 본문이 있을 수 있다.
                 reason = "client_error"

@@ -6,6 +6,7 @@ import logging
 import os
 from typing import Callable
 
+from recon.access import enforce_model_input
 from recon.drafter import DRAFT_MAX_TOKENS, _draft_model, _STOP_REASONS
 
 _LOG = logging.getLogger(__name__)
@@ -17,6 +18,7 @@ class LangChainDraftClient:
     chat_factory: Callable | None = field(default=None, repr=False, compare=False)
 
     def complete(self, system: str, user: str) -> str:
+        enforce_model_input(system, user)
         from langsmith import tracing_context
         from langchain_core.messages import HumanMessage, SystemMessage
 
