@@ -324,7 +324,7 @@ def _knowledge_version(kb: knowledge.KnowledgeBase) -> str:
 
 def _run_folder(root: Path, mode: Mode, generated_at: datetime) -> Path:
     stamp = generated_at.strftime("%Y%m%dT%H%M%S")
-    parent = root / mode
+    parent = _inside(root / mode, ROOT.resolve() / "out")
     parent.mkdir(parents=True, exist_ok=True)
     index = 0
     while True:
@@ -336,8 +336,11 @@ def _run_folder(root: Path, mode: Mode, generated_at: datetime) -> Path:
             index += 1
 
 
-def _resolve_path(path: Path) -> Path:
+def _inside(path: Path, root: Path) -> Path:
+    """Return a resolved path inside the fixed checkout boundary before IO."""
     resolved = path.resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError("path_outside_checkout")
     # Python 3.13에서는 순환 링크가 예외 없이 남을 수 있다.
     if resolved.is_symlink():
         raise ValueError("unresolved_symlink")
@@ -360,13 +363,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         root = ROOT.resolve()
         # 허용 경계 자체의 링크를 따라가 범위가 넓어지지 않게 한다.
         out_root, data_root = root / "out", root / "data"
-        args.out = _resolve_path(args.out)
-        args.out.relative_to(out_root)
+        args.out = _inside(args.out, out_root)
         # 기존 모드 폴더가 외부를 가리키는 링크인 경우도 쓰기 전에 차단한다.
-        _resolve_path(args.out / mode).relative_to(out_root)
+        _inside(args.out / mode, out_root)
         if args.expect is not None:
-            args.expect = _resolve_path(args.expect)
-            args.expect.relative_to(data_root)
+            args.expect = _inside(args.expect, data_root)
     except (OSError, RuntimeError, ValueError):
         print("invalid_path", file=sys.stderr)
         return 1
