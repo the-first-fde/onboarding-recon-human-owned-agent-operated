@@ -363,11 +363,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         root = ROOT.resolve()
         # 허용 경계 자체의 링크를 따라가 범위가 넓어지지 않게 한다.
         out_root, data_root = root / "out", root / "data"
-        args.out = _inside(args.out, out_root)
+        out_dir = _inside(args.out, out_root)
         # 기존 모드 폴더가 외부를 가리키는 링크인 경우도 쓰기 전에 차단한다.
-        _inside(args.out / mode, out_root)
-        if args.expect is not None:
-            args.expect = _inside(args.expect, data_root)
+        _inside(out_dir / mode, out_root)
+        expect_path = _inside(args.expect, data_root) if args.expect is not None else None
     except (OSError, RuntimeError, ValueError):
         print("invalid_path", file=sys.stderr)
         return 1
@@ -378,7 +377,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("live_requires_explicit_flag_and_key", file=sys.stderr)
         return 1
     # 내용은 실행 뒤에만 읽는다. 경로가 없으면 비용 발생 전에 종료한다.
-    if args.expect is not None and not args.expect.exists():
+    if expect_path is not None and not expect_path.exists():
         print("expected_unavailable", file=sys.stderr)
         return 1
     try:
@@ -391,7 +390,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     generated_at = datetime.now(KST)
     try:
-        folder = _run_folder(args.out, mode, generated_at)
+        folder = _run_folder(out_dir, mode, generated_at)
     except OSError:
         print("output_unavailable", file=sys.stderr)
         return 1
@@ -401,7 +400,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # 채점 전에 저장해 기대값 파손·삭제 또는 채점 실패에도 호출 결과를 남긴다.
     (folder / "rows.jsonl").write_text("".join(r.model_dump_json() + "\n" for r in rows), encoding="utf-8", newline="\n")
     try:
-        raw = json.loads(args.expect.read_text(encoding="utf-8")) if args.expect else {}
+        raw = json.loads(expect_path.read_text(encoding="utf-8")) if expect_path is not None else {}
         expected = {ref: (value["item_id"], value["signal"]) for ref, value in raw.items()}
         summary = score(rows, expected, mode=mode, model=client.model,
                         rules_version=rules_version, knowledge_version=knowledge_version,
