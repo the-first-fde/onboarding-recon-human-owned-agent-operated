@@ -56,6 +56,14 @@ def redact(text: str) -> str:
     return "".join(pieces)
 
 
+def safe_event_ref(ref: str) -> str:
+    """Preserve trusted refs; use the same process-private identifier everywhere else."""
+    if is_safe_ref(ref):
+        return ref
+    return "ref-unsafe:" + hmac.new(
+        _UNSAFE_REF_KEY, ref.encode("utf-8", errors="surrogatepass"), "sha256").hexdigest()[:12]
+
+
 def should_map(event: Event, case: Case, general_affairs: Collection[str]) -> bool:
     """매핑 대상 사전 필터: 채널 · 기간 · 스페이스 작성자 또는 이름 (E4-02)."""
     if not case.name.strip():
@@ -210,8 +218,7 @@ class Mapper:
 
         policy = self.policy if policy is None else policy
 
-        safe_ref = (event.ref if is_safe_ref(event.ref) else
-                    "ref-unsafe:" + hmac.new(_UNSAFE_REF_KEY, event.ref.encode("utf-8", errors="surrogatepass"), "sha256").hexdigest()[:12])
+        safe_ref = safe_event_ref(event.ref)
 
         def finish(status: OutcomeStatus, reason: str | None, attempts: int,
                    result: MappingResult | None = None, *,

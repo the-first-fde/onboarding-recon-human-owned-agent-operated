@@ -22,7 +22,7 @@ from recon.context import CandidateItem
 from recon.pipeline import RuleCandidates, _answer_marker, _timestamp, candidates_for
 from recon import knowledge
 from recon.mapper import (AnthropicClient, LlmClient, Mapper, MappingOutcome, NoCandidateCause, OutcomeStatus, PROMPT_VERSION,
-                          should_map)
+                          safe_event_ref, should_map)
 from recon.models import Case, Event
 from recon.output import write_json
 from recon.retriever import RetrievalQuery
@@ -173,7 +173,7 @@ def _map_row(mapper: Mapper, event: Event, case: Case, candidates: Sequence[Cand
     finally:
         meter.dataset = previous_dataset
     result = None if blocked else outcome.result
-    return EvalRow(dataset=dataset, event_ref=event.ref, case_id=case.case_id,
+    return EvalRow(dataset=dataset, event_ref=outcome.event_ref, case_id=case.case_id,
                    candidate_ids=tuple(c.item_id for c in candidates),
                    status="rejected" if blocked else outcome.status,
                    reason_code="call_budget_exceeded" if blocked else outcome.reason_code,
@@ -193,7 +193,7 @@ def evaluate_event(mapper: Mapper, event: Event, *, case: Case, rules: dict,
     if candidate_registry is not None:
         candidate_registry.record(event, case, selection)
     if not selection:
-        return EvalRow(dataset=dataset, event_ref=event.ref, case_id=case.case_id,
+        return EvalRow(dataset=dataset, event_ref=safe_event_ref(event.ref), case_id=case.case_id,
                        status="no_rule_candidate", reason_code="no_rule_candidate", attempts=0)
     history = [e for e in events if _timestamp(e) < _timestamp(event)
                and not _answer_marker(e) and is_collectable(e, mapper.policy)

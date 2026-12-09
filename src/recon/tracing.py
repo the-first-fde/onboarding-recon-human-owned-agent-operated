@@ -16,7 +16,8 @@ PROJECT_NAME = 'e825'
 STEPS = frozenset({'run', 'freshness'})
 ERRORS = frozenset({'invalid_path', 'invalid_snapshot', 'version_conflict',
                     'effective_order', 'invalid_previous', 'stale_snapshot',
-                    'draft_incomplete', 'engine_failed', 'run_exists', 'write_failed'})
+                    'draft_incomplete', 'engine_failed', 'run_exists', 'write_failed',
+                    'policy_changed', 'policy_unverified'})
 
 
 class Tracer(Protocol):

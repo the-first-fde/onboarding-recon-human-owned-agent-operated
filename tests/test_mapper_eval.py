@@ -827,3 +827,50 @@ def test_r23_2_run_eval_preserves_injected_narrow_policy(inputs, monkeypatch):
     assert mapper.policy is policy
     assert rows[0].status == 'no_rule_candidate'
     assert not client.calls
+
+
+def _r25_protected_rows(mapper, event, case, rules, monkeypatch):
+    candidates = [ev.CandidateItem(item_id='ON-24', name='합성 항목', owner='인사')]
+    mapped = ev._map_row(mapper, event, case, candidates, [], 'datapack')
+    original = ev.MeteredClient.map_with_budget_status
+    def budget_outcome(self, *args, **kwargs):
+        outcome, _ = original(self, *args, **kwargs)
+        return outcome, True  # Exercise the budget-result branch with a protected outcome.
+    with monkeypatch.context() as patch:
+        patch.setattr(ev.MeteredClient, 'map_with_budget_status', budget_outcome)
+        budget = ev._map_row(mapper, event, case, candidates, [], 'datapack')
+    no_candidate = ev.evaluate_event(mapper, event, case=case, rules=rules, events=[event])
+    dm = ev.evaluate_dm(mapper, event.model_copy(update={'kind': 'dm'}), case=case, rules=rules)
+    assert budget.reason_code == 'call_budget_exceeded'
+    assert no_candidate.status == 'no_rule_candidate'
+    assert dm.dataset == 'blocked_dm'
+    return [mapped, budget, no_candidate, dm]
+
+
+@pytest.mark.parametrize('ref', ['fake@example.com', 'password:abc'])
+def test_r25_all_eval_branches_and_cli_outputs_protect_ref(inputs, cli_root, monkeypatch, caplog, ref):
+    case, event, rules, kb = inputs
+    event = event.model_copy(update={'ref': ref})
+    client = Client()
+    mapper = Mapper(client, kb, ())
+    with caplog.at_level(logging.INFO):
+        rows = _r25_protected_rows(mapper, event, case, rules, monkeypatch)
+    expected_ref = mapper.map(event, cases=[case], candidates=[], history=[],
+                              query=ev.RetrievalQuery(item_ids=('ON-24',)), as_of=event.ts.date()).event_ref
+    assert all(row.event_ref == expected_ref for row in rows)
+    assert expected_ref.startswith('ref-unsafe:')
+    assert ref not in ''.join(row.model_dump_json() for row in rows) + caplog.text
+    assert not client.calls
+    monkeypatch.setattr(ev, 'load_inputs', lambda **kwargs: (Collector(case, event), rules, kb, []))
+    monkeypatch.setattr(ev, 'make_client', lambda *args, **kwargs: client)
+    def run(mapper, *args, **kwargs):
+        return _r25_protected_rows(mapper, event, case, rules, monkeypatch)
+    monkeypatch.setattr(ev, 'run_eval', run)
+    assert ev.main(['--out', str(cli_root / 'out')]) == 0
+    folder = next((cli_root / 'out/fake').iterdir())
+    saved = [json.loads(line) for line in (folder / 'rows.jsonl').read_text(encoding='utf-8').splitlines()]
+    assert len(saved) == 4 and all(row['event_ref'] == expected_ref for row in saved)
+    for path in folder.rglob('*'):
+        if path.is_file():
+            assert ref not in path.read_text(encoding='utf-8')
+    assert ref not in caplog.text and not client.calls

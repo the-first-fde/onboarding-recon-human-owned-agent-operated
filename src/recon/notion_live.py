@@ -1,6 +1,7 @@
 """E8-21: Notion 관측을 접어 기존 최신화 엔진에 전달한다."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -24,6 +25,7 @@ from recon.reflection import load_decisions
 
 _LOG = logging.getLogger(__name__)
 NOTION_PREFIX = 'notion · '
+_POLICY_STATE = '_policy.json'
 
 
 class LiveRunError(ValueError):
@@ -124,7 +126,34 @@ def fold(observations: tuple[Observation, ...]) -> KnowledgeBase:
     return KnowledgeBase(docs)
 
 
-def latest_run(runs_root: Path) -> FreshnessFile | None:
+def _policy_fingerprint(policy: AccessPolicy) -> str:
+    normalized = json.dumps(sorted(policy.allowed), ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def write_policy_state(folder: Path, policy: AccessPolicy) -> None:
+    """Write the normalized policy fingerprint inside a checked run folder."""
+    state_path = _path(folder / _POLICY_STATE)
+    state_path.write_text(json.dumps({"policy_sha256": _policy_fingerprint(policy)}) + "\n",
+                          encoding="utf-8", newline="\n")
+
+
+def _verify_policy(folder: Path, policy: AccessPolicy) -> None:
+    try:
+        path = _path(folder / _POLICY_STATE)
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if (not isinstance(state, dict) or set(state) != {"policy_sha256"}
+                or not isinstance(state["policy_sha256"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", state["policy_sha256"])):
+            raise ValueError
+    except Exception as error:
+        _LOG.debug('%s', type(error).__name__)
+        raise LiveRunError("policy_unverified") from None
+    if state["policy_sha256"] != _policy_fingerprint(policy):
+        raise LiveRunError("policy_changed")
+
+
+def latest_run(runs_root: Path, *, policy: AccessPolicy) -> FreshnessFile | None:
     runs_root = _path(runs_root)
     try:
         if not runs_root.exists():
@@ -139,6 +168,7 @@ def latest_run(runs_root: Path) -> FreshnessFile | None:
         if not folders:
             return None
         folder = folders[-1]
+        _verify_policy(folder, policy)
         _tree(folder)
         paths = list(folder.glob('*/freshness.json'))
         if len(paths) != 1:
@@ -204,7 +234,7 @@ def run_live(snapshots_root: Path, runs_root: Path, collector: Collector, rules:
     observations = load_observations(snapshots_root)
     kb = fold(observations)
     as_of = observations[-1].observed_at
-    prev = latest_run(runs_root)
+    prev = latest_run(runs_root, policy=policy)
     if prev is not None and as_of < prev.as_of:
         raise LiveRunError('stale_snapshot')
     try:
@@ -244,6 +274,7 @@ def run_live(snapshots_root: Path, runs_root: Path, collector: Collector, rules:
     temp = None
     try:
         if destination.exists():
+            _verify_policy(destination, policy)
             _tree(destination)
             if read_freshness(target) == result:
                 return target
@@ -251,6 +282,7 @@ def run_live(snapshots_root: Path, runs_root: Path, collector: Collector, rules:
         runs_root.mkdir(parents=True, exist_ok=True)
         temp = Path(tempfile.mkdtemp(prefix='.notion-run-', dir=runs_root))
         write_json(result, freshness_path(as_of.date(), temp))
+        write_policy_state(temp, policy)
         temp.rename(destination)
         return target
     except LiveRunError:
