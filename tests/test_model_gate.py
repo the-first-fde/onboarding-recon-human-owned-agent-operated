@@ -494,3 +494,352 @@ def test_r10_long_email_input_finishes_within_one_second(suffix):
 def test_r11_unitless_compensation(text, expected):
     """연봉 5000 · 기본급이 월 3,000,000입니다 · 월급 5000000 차단, 2026년 급여 지급 일정 · 급여일 25일 통과."""
     assert check_model_input("", text) == expected
+
+
+@pytest.mark.parametrize('text,code', [
+    ('password=abcdefgh', 'credential'), ('비밀번호=가나다라1234', 'credential'),
+    ('token: "abc"', 'credential'), ('비밀번호: 가나다abc', 'credential'),
+    ('token: abc;', 'credential'), ('password=가짜 값', 'credential'),
+    ('2026년 연봉은 5,000만원', 'compensation_value'),
+    ('연봉 2026년 기준 6000만 원', 'compensation_value'),
+    ('연봉 2026-12 기준 6000만 원', 'compensation_value'),
+    ('salary: 120k USD', 'compensation_value'), ('salary $120K', 'compensation_value'),
+    ('salary USD 120', 'compensation_value'), ('연봉 5천 원', 'compensation_value'),
+])
+def test_r12_explicit_values_never_call(text, code):
+    inner = Mock(model='fake')
+    with pytest.raises(ModelInputBlocked, match=code):
+        GuardedClient(inner).complete('', text)
+    inner.complete.assert_not_called()
+
+
+@pytest.mark.parametrize('text', ['password: 변경 방법', 'token: 발급 절차',
+                                  '비밀번호: 8자 이상으로 설정', '2026년 급여 지급 일정', '급여일 25일'])
+def test_r12_explanations_pass(text):
+    assert check_model_input('', text) is None
+
+
+@pytest.mark.parametrize('text', ['password=abcdefgh', '비밀번호=가나다라1234',
+                                  'token: "abc"', '비밀번호: 가나다abc',
+                                  '연봉 2026년 기준 6000만 원', 'salary: 120k USD'])
+def test_r12_mapper_serialized_values_never_call(text):
+    event, kwargs = mapping_inputs()
+    inner = Mock(model='fake')
+    outcome = Mapper(inner, KnowledgeBase(()), ()).map(event.model_copy(update={'text': text}), **kwargs)
+    assert outcome.status == 'rejected'
+    assert outcome.reason_code.startswith('model_input_blocked:')
+    inner.complete.assert_not_called()
+
+
+def test_r12_mapper_only_authorized_event_fields():
+    import json
+
+    event, kwargs = mapping_inputs()
+    event = event.model_copy(update={'actor': 'fake-actor-value', 'target': 'fake-target-value',
+                                     'source': 'fake-source-value', 'case_hint': kwargs['cases'][0].name,
+                                     'title': '합성 제목', 'text': '가상인 합성 본문'})
+    inner = Mock(model='fake', complete=Mock(return_value='{}'))
+    Mapper(inner, KnowledgeBase(()), ()).map(event, **kwargs)
+    assert inner.complete.called
+    system, user = inner.complete.call_args.args
+    current = json.loads(user.split('[S5: 현재 문장]\n', 1)[1])
+    assert set(current) == {'ts', 'channel', 'kind', 'ref', 'actor', 'title', 'text'}
+    assert current['actor'] == event.actor
+    assert current['title'] == event.title
+    assert current['text'] == event.text
+    assert current['ref'] == event.ref
+    assert current['channel'] == event.channel
+    assert current['kind'] == event.kind
+    for value in (event.target, event.source):
+        assert value not in system + user
+
+
+def test_r13_direct_mapper_and_history_share_policy():
+    from recon.access import AccessPolicy
+    policy = AccessPolicy(frozenset({('chat', 'space_post')}))
+    event, kwargs = mapping_inputs()
+    inner = Mock(model='fake', complete=Mock(return_value='{}'))
+    mapper = Mapper(inner, KnowledgeBase(()), (), policy=policy)
+    denied = event.model_copy(update={'kind': 'space_reply', 'text': '가상인 금지이력', 'ref': 'denied'})
+    outcome = mapper.map(denied, **kwargs)
+    assert (outcome.status, outcome.reason_code, outcome.attempts) == ('filtered', 'source_not_allowed', 0)
+    inner.complete.assert_not_called()
+    event = event.model_copy(update={'text': '합성 본문'})
+    mapper.map(event, **(kwargs | {'history': [denied]}))
+    assert inner.complete.called
+    assert '금지이력' not in ''.join(inner.complete.call_args.args)
+
+
+def test_r13_untrusted_collector_excluded_before_rules_and_mapper():
+    from recon import pipeline
+    from recon.access import AccessPolicy
+    from test_pipeline import SyntheticCollector, make_case, make_event, make_rules, stamp
+    mapper = Mock(general_affairs=())
+    collector = SyntheticCollector(cases=[make_case(template_version="v1", template_history=[])], events=[make_event()])
+    result = pipeline.run(collector, make_rules(), stamp(), mapper=mapper,
+                          knowledge=KnowledgeBase((documents()[1],)), policy=AccessPolicy(frozenset({('chat', 'space_post')})))
+    assert result.cases[0].items[0].evidence == []
+    mapper.map.assert_not_called()
+    result = pipeline.run(collector, make_rules(), stamp(), policy=AccessPolicy(frozenset({('chat', 'space_post')})))
+    assert result.cases[0].items[0].evidence == []
+
+
+@pytest.mark.parametrize('change', ['delete', 'corrupt', 'shrink'])
+@pytest.mark.parametrize('kind', ['status', 'freshness'])
+def test_r14_api_revalidates_before_cached_response(inputs, monkeypatch, change, kind):
+    from recon.api_engine import ApiEngine, ApiError
+    from test_api_engine import populate_case
+    from test_api_review import make_snapshot
+    root, data = inputs
+    populate_case(root, data)
+    make_snapshot(root / 'out', data)
+    builds = []
+    if kind == 'freshness':
+        from recon.output import FreshnessFile
+        def build(collector, rules, kb, as_of, **kwargs):
+            builds.append(collector)
+            return FreshnessFile(schema_version='1.0', as_of=as_of, runner='pipeline',
+                                 rules_version='synthetic', knowledge_version='synthetic',
+                                 signals=[], proposals=[], summary=FreshnessFile.summarize([], []))
+        monkeypatch.setattr('recon.api_engine.build_freshness', build)
+    path = root / 'rules' / 'sources.yaml'
+    path.write_text('sources: {gmail: [received], chat: [space_post]}', encoding='utf-8', newline='\n')
+    engine = ApiEngine(root=root, data_root=data)
+    method = getattr(engine, kind)
+    first = method('pipeline', date(2026, 9, 3))
+    old_mapper, _ = engine.clients('pipeline', 'mock_notion')
+    if change == 'delete':
+        path.unlink()
+    else:
+        path.write_text('[' if change == 'corrupt' else 'sources: {chat: [space_post]}',
+                        encoding='utf-8', newline='\n')
+    if change != 'shrink':
+        with pytest.raises(ApiError) as error:
+            method('pipeline', date(2026, 9, 3))
+        assert error.value.status_code == 500
+    else:
+        second = method('pipeline', date(2026, 9, 3))
+        if kind == 'status':
+            assert first.cases[0].items[0].evidence
+            assert second.cases[0].items[0].evidence == []
+        else:
+            assert len(builds) == 2
+            collector = builds[-1]
+            as_of = second.as_of
+            for case in collector.cases(as_of):
+                assert collector.events(case, datetime.min.replace(tzinfo=as_of.tzinfo), as_of) == []
+        new_mapper, _ = engine.clients('pipeline', 'mock_notion')
+        assert new_mapper is not old_mapper
+        assert new_mapper.policy.allowed == frozenset({('chat', 'space_post')})
+
+
+def test_r14_default_policy_reloads_after_each_execution(tmp_path, monkeypatch):
+    path = tmp_path / 'sources.yaml'
+    path.write_text('sources: {chat: [space_post]}', encoding='utf-8', newline='\n')
+    original = access.load_access_policy
+    monkeypatch.setattr(access, 'load_access_policy', lambda: original(path))
+    access.default_access_policy()
+    path.unlink()
+    with pytest.raises(access.AccessPolicyError):
+        access.default_access_policy()
+
+
+def test_r14_replay_loads_policy_once_for_all_days(tmp_path, monkeypatch):
+    from eval import replay as replay_module
+    from recon import pipeline
+    from test_pipeline import SyntheticCollector, make_rules
+    original = access.load_access_policy
+    reads = Mock(side_effect=original)
+    monkeypatch.setattr(access, 'load_access_policy', reads)
+    replay_module.replay(SyntheticCollector(cases=[]), make_rules(), date(2026, 9, 1), date(2026, 9, 3),
+                         runner=pipeline.run, runner_name='pipeline', run_dir=tmp_path / 'replay')
+    assert reads.call_count == 1
+
+
+@pytest.mark.parametrize('ref', ['fake@example.com', 'password:abc', 'sk-ant-' + 'fake' * 8,
+                                  'unsafe ref', '', 'a' * 129, PHONE])
+def test_r15_unsafe_ref_has_only_hash_no_model_call(ref, caplog):
+    import hashlib
+    from recon.collectors import is_collectable
+    event, kwargs = mapping_inputs()
+    event = event.model_copy(update={'ref': ref, 'text': '합성 본문'})
+    assert not is_collectable(event)
+    inner = Mock(model='fake')
+    with caplog.at_level('INFO', logger='recon.mapper'):
+        outcome = Mapper(inner, KnowledgeBase(()), ()).map(event, **kwargs)
+    assert (outcome.status, outcome.reason_code, outcome.attempts) == ('filtered', 'unsafe_ref', 0)
+    assert outcome.event_ref.startswith('ref-unsafe:')
+    assert len(outcome.event_ref) == len('ref-unsafe:') + 12
+    assert hashlib.sha256(ref.encode('utf-8')).hexdigest()[:12] not in outcome.model_dump_json() + caplog.text
+    if ref:
+        assert ref not in outcome.model_dump_json() + caplog.text
+    inner.complete.assert_not_called()
+
+
+def test_r15_pipeline_never_emits_unsafe_ref():
+    from recon import pipeline
+    from test_pipeline import SyntheticCollector, make_event, make_rules, stamp
+    result = pipeline.run(SyntheticCollector(events=[make_event(ref='password:abc')]), make_rules(), stamp())
+    assert result.cases[0].items[0].evidence == []
+    assert 'password:abc' not in result.model_dump_json()
+
+
+def test_r16_long_email_fully_masked_through_context_and_gate():
+    from recon.mapper import redact
+    from recon.context import build_context
+    from recon.models import MappingResult
+    local = 'fake' * 100
+    address = local + '@example.com'
+    assert redact(address) == '[가림]'
+    event, kwargs = mapping_inputs()
+    event = event.model_copy(update={'text': address})
+    bundle = build_context(instructions='합성 지시', event=event, kb=KnowledgeBase(()),
+                           output_model=MappingResult, **kwargs)
+    system, user = bundle.render()
+    assert local not in system + user
+    assert check_model_input(system, user) is None
+    assert '[가림]' in user
+
+
+def test_r16_short_emails_keep_original_results():
+    import random
+    import re
+    from recon.mapper import redact
+    original = re.compile(r"[\w.!#$%&'*+/=?^`{|}~-]+@[\w-]+\.[\w.-]+")
+    rng = random.Random(16)
+    alphabet = 'abc_+.!-@ /'
+    for _ in range(3000):
+        text = ''.join(rng.choice(alphabet) for _ in range(rng.randrange(1, 64)))
+        assert redact(text) == original.sub('[가림]', text)
+
+
+@pytest.mark.parametrize('text', [
+    '연봉 2026년 3월 기준 6000만원', '연봉 3월 기준 6000만원',
+    '연봉 2026년 12월 1일부터 6000만원', '연봉 1일 기준 6000만원',
+    '연봉 2026.12 기준 6000만원', '연봉 2026.12.01 기준 6000만원',
+    '연봉 2026/12 기준 6000만원',
+])
+def test_r17_date_tokens_do_not_hide_compensation(text):
+    inner = Mock(model='fake')
+    with pytest.raises(ModelInputBlocked, match='compensation_value'):
+        GuardedClient(inner).complete('', text)
+    inner.complete.assert_not_called()
+
+
+def test_r21_invalidate_live_removes_all_policy_generations(inputs):
+    from recon.api_engine import ApiEngine
+    root, data = inputs
+    engine = ApiEngine(root=root, data_root=data)
+    for runner in ('pipeline', 'baseline'):
+        for allowed in (frozenset({('chat', 'space_post')}), frozenset({('gmail', 'received')})):
+            engine._live[runner, allowed] = {'synthetic': object()}
+            engine._live_sources[runner, allowed] = object()
+    engine._invalidate_live()
+    assert engine._live == engine._live_sources == {}
+
+
+def test_r21_only_current_runner_policy_caches_remain(inputs):
+    from recon.api_engine import ApiEngine
+    root, data = inputs
+    engine = ApiEngine(root=root, data_root=data)
+    engine.status('pipeline', date(2026, 9, 3))
+    engine.status('baseline', date(2026, 9, 3))
+    other = {key for key in engine._clients if key[0] == 'baseline'}
+    (root / 'rules' / 'sources.yaml').write_text('sources: {chat: [space_post]}', encoding='utf-8', newline='\n')
+    engine.status('pipeline', date(2026, 9, 3))
+    allowed = frozenset({('chat', 'space_post')})
+    for cache in (engine._status, engine._members, engine._clients, engine._live, engine._live_sources):
+        assert all(key[-1] == allowed for key in cache if key[0] == 'pipeline')
+    assert {key for key in engine._clients if key[0] == 'baseline'} == other
+
+
+@pytest.mark.parametrize('text', ['pw=abc', 'passcode: "가짜"', 'pw: abc',
+                                  'Authorization: Basic ZmFrZTpzeW50aGV0aWM='])
+def test_r22_additional_explicit_credentials_never_call(text):
+    inner = Mock(model='fake')
+    with pytest.raises(ModelInputBlocked, match='credential'):
+        GuardedClient(inner).complete('', text)
+    inner.complete.assert_not_called()
+
+
+def test_r22_many_instructions_keep_linear_tail_checks():
+    import subprocess
+    import sys
+    code = "from recon.access import check_model_input; assert check_model_input('', 'token: 발급 절차 ' * 100000) is None"
+    subprocess.run([sys.executable, '-c', code], check=True, capture_output=True, encoding='utf-8', timeout=2)
+
+
+@pytest.mark.parametrize('text', ['password="abc', '비밀번호="가나', "token:'abc", "pw='가나\n합성 안내",
+                                  'passcode: "abc\r\n합성 안내', 'password="abc\n'])
+def test_r23_1_unclosed_quoted_values_block_before_model(text):
+    inner = Mock(model='fake')
+    with pytest.raises(ModelInputBlocked, match='credential'):
+        GuardedClient(inner).complete('', text)
+    inner.complete.assert_not_called()
+    event, kwargs = mapping_inputs()
+    outcome = Mapper(inner, KnowledgeBase(()), ()).map(event.model_copy(update={'text': text}), **kwargs)
+    assert outcome.reason_code == 'model_input_blocked:credential'
+    inner.complete.assert_not_called()
+
+
+@pytest.mark.parametrize('text', ['password="', "token:'   ", 'password="\n합성 안내'])
+def test_r23_1_empty_unclosed_quotes_remain_empty(text):
+    assert check_model_input('', text) is None
+
+
+@pytest.mark.parametrize('wrapped', [False, True])
+def test_r23_3_replay_inherits_mapper_policy(tmp_path, monkeypatch, wrapped):
+    from eval import replay as replay_module
+    from recon import pipeline
+    from test_pipeline import SyntheticCollector, make_rules
+    policy = access.AccessPolicy(frozenset({('chat', 'space_post')}))
+    mapper = (replay_module._make_mapper('fake', KnowledgeBase(()), 0, rules=make_rules(), policy=policy)
+              if wrapped else Mapper(Mock(model='fake'), KnowledgeBase(()), (), policy=policy))
+    assert getattr(mapper, 'policy', None) is policy
+    monkeypatch.setattr(replay_module, 'default_access_policy', Mock(side_effect=AssertionError('must inherit policy')))
+    seen = []
+    original = pipeline.run
+    def run(*args, **kwargs):
+        seen.append(kwargs['policy'])
+        assert args[0].policy is policy
+        return original(*args, **kwargs)
+    monkeypatch.setattr(pipeline, 'run', run)
+    replay_module.replay(SyntheticCollector(cases=[]), make_rules(), date(2026, 9, 1), date(2026, 9, 1),
+                         runner=run, runner_name='pipeline', run_dir=tmp_path / 'replay', mapper=mapper,
+                         knowledge=KnowledgeBase(()))
+    assert seen == [policy] and seen[0] is policy
+
+
+@pytest.mark.parametrize('wrapped', [False, True])
+def test_r23_3_replay_rejects_policy_mismatch_before_staging(tmp_path, monkeypatch, wrapped):
+    from eval import replay as replay_module
+    from recon import pipeline
+    from test_pipeline import SyntheticCollector, make_rules
+    narrow = access.AccessPolicy(frozenset({('chat', 'space_post')}))
+    broad = access.load_access_policy()
+    mapper = (replay_module._make_mapper('fake', KnowledgeBase(()), 0, rules=make_rules(), policy=narrow)
+              if wrapped else Mapper(Mock(model='fake'), KnowledgeBase(()), (), policy=narrow))
+    staging = Mock(side_effect=AssertionError('must reject before staging'))
+    monkeypatch.setattr(replay_module, '_staging_dir', staging)
+    with pytest.raises(access.AccessPolicyError, match='^access_policy_unavailable$'):
+        replay_module.replay(SyntheticCollector(cases=[]), make_rules(), date(2026, 9, 1), date(2026, 9, 1),
+                             runner=pipeline.run, runner_name='pipeline', run_dir=tmp_path / 'replay',
+                             mapper=mapper, knowledge=KnowledgeBase(()), policy=broad)
+    staging.assert_not_called()
+    assert not (tmp_path / 'replay').exists()
+
+
+def test_r23_4_lone_surrogate_ref_filters_without_exception_or_leak(caplog):
+    import json
+    event, kwargs = mapping_inputs()
+    ref = 'synthetic:' + chr(0xD800)
+    event = event.model_copy(update={'ref': ref, 'text': '합성 본문'})
+    inner = Mock(model='fake')
+    with caplog.at_level('INFO', logger='recon.mapper'):
+        outcome = Mapper(inner, KnowledgeBase(()), ()).map(event, **kwargs)
+    assert (outcome.status, outcome.reason_code, outcome.attempts) == ('filtered', 'unsafe_ref', 0)
+    assert outcome.event_ref.startswith('ref-unsafe:')
+    safe_output = outcome.model_dump_json() + caplog.text
+    assert ref not in safe_output
+    assert json.dumps(ref)[1:-1] not in safe_output
+    inner.complete.assert_not_called()

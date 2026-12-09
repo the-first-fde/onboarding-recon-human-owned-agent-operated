@@ -53,7 +53,7 @@ def test_cli_drafter_modes_use_synthetic_paths_only(tmp_path, kb, monkeypatch, m
     rules_path.write_text(yaml.safe_dump({"version": "synthetic", "template": "v1", "items": []}), encoding="utf-8")
     monkeypatch.setattr(module, "ROOT", root)
     monkeypatch.setattr(module, "RULES_PATH", rules_path)
-    monkeypatch.setattr(module, "MockCollector", lambda path: SyntheticCollector())
+    monkeypatch.setattr(module, "MockCollector", lambda path, **kwargs: SyntheticCollector())
     monkeypatch.setattr(module, "load_knowledge", lambda path: kb)
     client = FakeClient()
     monkeypatch.setattr(module, "AnthropicClient", lambda: client)
@@ -77,7 +77,7 @@ def test_cli_without_knowledge_preserves_status(tmp_path, monkeypatch):
     rules_path.write_text(yaml.safe_dump({"version": "synthetic", "template": "v1", "items": []}), encoding="utf-8")
     monkeypatch.setattr(module, "ROOT", tmp_path)
     monkeypatch.setattr(module, "RULES_PATH", rules_path)
-    monkeypatch.setattr(module, "MockCollector", lambda path: SyntheticCollector())
+    monkeypatch.setattr(module, "MockCollector", lambda path, **kwargs: SyntheticCollector())
     assert module.main(["--runner", "baseline", "--from", "2026-02-10", "--to", "2026-02-10",
                         "--out", str(tmp_path / "out/output")]) == 0
     assert status_path(date(2026, 2, 10), tmp_path / "out/output").exists()
@@ -104,7 +104,7 @@ def test_r1_bad_knowledge_preserves_default_status(tmp_path, monkeypatch, caplog
     rules_path.write_text(yaml.safe_dump({"version": "synthetic", "template": "v1", "items": []}), encoding="utf-8")
     monkeypatch.setattr(module, "ROOT", tmp_path)
     monkeypatch.setattr(module, "RULES_PATH", rules_path)
-    monkeypatch.setattr(module, "MockCollector", lambda path: SyntheticCollector())
+    monkeypatch.setattr(module, "MockCollector", lambda path, **kwargs: SyntheticCollector())
     assert module.main(["--runner", "baseline", "--from", "2026-02-10", "--to", "2026-02-11",
                         "--knowledge", str(knowledge), "--out", str(tmp_path / "out/output")]) == 0
     for day in (date(2026, 2, 10), date(2026, 2, 11)):
@@ -243,7 +243,7 @@ def test_r2_cli_decisions_resolved_and_confined_to_data(
     monkeypatch.chdir(root)
     monkeypatch.setattr(module, 'ROOT', root)
     monkeypatch.setattr(module, 'RULES_PATH', rules_path)
-    monkeypatch.setattr(module, 'MockCollector', lambda path: SyntheticCollector())
+    monkeypatch.setattr(module, 'MockCollector', lambda path, **kwargs: SyntheticCollector())
     monkeypatch.setattr(module, '_load_freshness_knowledge', lambda path: None)
     calls = []
     def run(*args, **kwargs):

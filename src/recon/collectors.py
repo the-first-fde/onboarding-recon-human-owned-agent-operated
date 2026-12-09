@@ -10,7 +10,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Protocol
 
-from recon.access import AccessPolicy, DEFAULT, default_access_policy, load_access_policy
+from recon.access import AccessPolicy, DEFAULT, default_access_policy, is_safe_ref, load_access_policy
 from recon.clock import kst_date
 from recon.models import Case, CheckState, Event
 
@@ -24,7 +24,24 @@ class Collector(Protocol):
 def is_collectable(event: Event, policy: AccessPolicy | None = None) -> bool:
     """수집 단계 사전 필터 (docs/04 S4): 챗 개인 메시지는 조회하지 않는다. McpCollector 도 같은 함수를 쓴다."""
     policy = policy if policy is not None else default_access_policy()
-    return (event.channel, event.kind) in policy.allowed and not (event.channel == "chat" and event.kind == "dm")
+    return is_safe_ref(event.ref) and (event.channel, event.kind) in policy.allowed and not (event.channel == "chat" and event.kind == "dm")
+
+
+class PolicyCollector:
+    """Apply one execution policy even to an injected collector."""
+
+    def __init__(self, inner: Collector, policy: AccessPolicy):
+        self.inner, self.policy = inner, policy
+
+    def cases(self, as_of):
+        return self.inner.cases(as_of)
+
+    def checklist_state(self, case, as_of):
+        return self.inner.checklist_state(case, as_of)
+
+    def events(self, case, since, until):
+        return [event for event in self.inner.events(case, since, until)
+                if is_collectable(event, self.policy)]
 
 
 class MockCollector:

@@ -1,12 +1,11 @@
 """E10-01: fail-closed collection policy and final model input boundary."""
 from __future__ import annotations
 
-from dataclasses import dataclass
-from functools import lru_cache
-from pathlib import Path
 import os
 import re
 import unicodedata
+from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import yaml
@@ -68,13 +67,9 @@ def load_access_policy(path: Path = DEFAULT) -> AccessPolicy:
         raise AccessPolicyError("access_policy_unavailable") from None
 
 
-@lru_cache(maxsize=1)
 def default_access_policy() -> AccessPolicy:
     return load_access_policy()
 
-
-def clear_access_policy_cache() -> None:
-    default_access_policy.cache_clear()
 
 
 class ModelInputBlocked(RuntimeError):
@@ -93,18 +88,21 @@ _CREDENTIAL = re.compile(
     r"\b(?:sk-(?:ant-)?[\w-]{8,}|gh[pousr]_[\w]{16,}|github_pat_[\w]{16,}|xox[baprs]-[\w-]{8,})"
     r"|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"
     r"|\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}"
+    r"|\bAuthorization\s*:\s*Basic\s+[A-Za-z0-9+/=]+"
     r"|\bBearer\s+[\w.\-+/=]{8,}", re.IGNORECASE)
 _ASSIGNMENT = re.compile(
-    r"(?<![\w])(?:비밀번호|password|passwd|pwd|client[_ -]?secret|secret|api[_ -]?key|access[_ -]?token|token)"
-    r"(?![\w])[\"']?\s*[:=]\s*"
-    r"(?:\"(?P<double>[^\"\r\n]*)\"|'(?P<single>[^'\r\n]*)'|(?P<bare>[^\s\"',;}]+))",
+    r"(?<![\w])(?:비밀번호|password|passwd|pwd|pw|passcode|client[_ -]?secret|secret|api[_ -]?key|access[_ -]?token|token)"
+    r"(?![\w])[\"']?\s*(?P<separator>[:=])\s*"
+    r"(?:\"(?P<double>[^\"\r\n]*)(?:\"|(?=[\r\n]|\Z))|'(?P<single>[^'\r\n]*)(?:'|(?=[\r\n]|\Z))|(?P<bare>[^\s\"',;)}]+))",
     re.IGNORECASE)
 _PAY_WORD = r"(?:처우|연봉(?:계약)?|급여|월급|기본급|성과급|인센티브|salary)"
 _NUMBER = r"(?<![\d,.])\d[\d,]{0,23}(?:\.\d{1,2})?(?![\d,.])"
-_MONEY = (r"(?:[$₩€]\s*" + _NUMBER + "|" + _NUMBER
-          + r"\s*(?:(?:천만|백만|십만|만|억)(?:\s*원)?|원|KRW|USD|달러)"
+_MONEY = (r"(?:(?:[$₩€]|USD|KRW)\s*" + _NUMBER + "|" + _NUMBER
+          + r"\s*(?:(?:천만|백만|십만|만|억|천|[kKmM])(?:\s*원)?|원|KRW|USD|달러)"
           + r"|(?<![가-힣])[영공일이삼사오육칠팔구십백천만억]{1,12}\s*원)(?![가-힣\d])")
-_GAP = r"[^.。\n\r\d]{0,40}?"
+_DATE_TOKEN = (r"(?:\d{4}년|\d{1,2}[월일]|"
+               r"\d{4}[-./]\d{1,2}(?:[-./]\d{1,2})?)(?!\d)")
+_GAP = r"(?:[^.。\n\r\d]|" + _DATE_TOKEN + r"){0,40}?"
 _UNITLESS_NUMBER = r"(?<![\d,.])\d(?:,?\d){3,20}(?:\.\d{1,2})?(?![\d,.])(?!\s*(?:년|월|일|회|차|%))"
 _COMPENSATION = re.compile(
     _PAY_WORD + _GAP + _MONEY
@@ -112,19 +110,34 @@ _COMPENSATION = re.compile(
     + "|" + _PAY_WORD + _GAP + _UNITLESS_NUMBER, re.IGNORECASE)
 _SPACED_RRN = re.compile(r"(?<!\d)\d{6}\s*-\s*[1-4]\d{6}(?!\d)")
 
+_CREDENTIAL_END = re.compile(r'[ \t]*(?:$|[\r\n.,;)}。!?"\'])')
+
 
 def _has_credential(text: str) -> bool:
     if _CREDENTIAL.search(text):
         return True
+    # Context rows are JSON: inspect their escaped string values as well.
+    text = text.replace('\\"', '"').replace("\\'", "'")
     for match in _ASSIGNMENT.finditer(text):
-        value = next(part for part in match.groups() if part is not None)
-        if re.search(r"[가-힣ㄱ-ㅎㅏ-ㅣ]", value):
+        value = next(match.group(name) for name in ("double", "single", "bare")
+                     if match.group(name) is not None)
+        if not value.strip():
             continue
-        quoted = match.group("bare") is None
-        if (len(value) >= 16 or len(value) >= 8 and (
-                quoted or any(char.isdigit() for char in value))):
+        if match.group("separator") == "=" or match.group("bare") is None:
+            return True
+        if _CREDENTIAL_END.match(text, match.end()):
             return True
     return False
+
+
+def is_safe_ref(ref: str) -> bool:
+    """References are identifiers; never carry personal or authentication values."""
+    if not isinstance(ref, str) or not re.fullmatch(r"[A-Za-z0-9가-힣ㄱ-ㅎㅏ-ㅣ_.:#/\-]{1,128}", ref):
+        return False
+    from recon.mapper import redact
+
+    return (redact(ref) == ref and not _SPACED_RRN.search(ref)
+            and not _has_credential(ref) and not _COMPENSATION.search(ref))
 
 
 def check_model_input(system: str, user: str) -> str | None:

@@ -336,7 +336,7 @@ def test_replay_mapper_preserves_budget_outcome_and_event_count(cli_inputs):
         "rejected", None, "call_budget_exceeded")
     assert mapper.blocked_events == 1
     filtered = mapper.map(event.model_copy(update={"kind": "dm"}), **options)
-    assert filtered.status == "filtered" and filtered.reason_code == "not_mappable"
+    assert filtered.status == "filtered" and filtered.reason_code == "source_not_allowed"
     assert mapper.blocked_events == 1
     assert mapper.meter.total_calls == 1 and mapper.meter.denials == 2
 

@@ -62,11 +62,9 @@ def test_default_policy_preserves_existing_kinds():
         if (channel, kind) != ("chat", "dm"))
 
 
-def test_r1_policy_is_cached_and_resettable(monkeypatch):
-    """실행마다 한 번 로드해 주입하거나 캐시한다. 이벤트마다 디스크를 읽지 않는다 (테스트용 캐시 초기화 수단 포함)."""
+def test_r1_policy_is_loaded_once_then_injected(monkeypatch):
+    """R14: one immutable execution policy, no process-wide stale cache."""
     import recon.access as access
-    reset = getattr(access, "clear_access_policy_cache", lambda: None)
-    reset()
     original = Path.read_text
     reads = []
     def read(path, *args, **kwargs):
@@ -75,15 +73,12 @@ def test_r1_policy_is_cached_and_resettable(monkeypatch):
         return original(path, *args, **kwargs)
     monkeypatch.setattr(Path, "read_text", read)
     event = Event(ts=datetime(2026, 9, 1), channel="chat", kind="space_post", ref="fake")
-    try:
-        for _ in range(20):
-            assert is_collectable(event)
-        assert len(reads) == 1
-        reset()
-        assert is_collectable(event)
-        assert len(reads) == 2
-    finally:
-        reset()
+    policy = access.default_access_policy()
+    for _ in range(20):
+        assert is_collectable(event, policy)
+    assert len(reads) == 1
+    access.default_access_policy()
+    assert len(reads) == 2
 
 
 @pytest.mark.parametrize("content", ["sources: {}", "sources:\n  chat: []", "sources:\n  chat: [dm]\n  chat: [space_post]", "sources: {}\nsources: {chat: [space_post]}"])

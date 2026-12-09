@@ -4,10 +4,12 @@
 """
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import date, timedelta, timezone
@@ -16,10 +18,12 @@ from typing import TYPE_CHECKING, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict
 
-from recon.access import FailClosedError, GuardedClient, ModelInputBlocked, enforce_model_input
+from recon.access import (AccessPolicy, FailClosedError, GuardedClient, ModelInputBlocked,
+                          default_access_policy, enforce_model_input, is_safe_ref)
 from recon.models import Case, Event, MappingResult
 
 _KST = timezone(timedelta(hours=9))
+_UNSAFE_REF_KEY = secrets.token_bytes(32)
 _SPACE_KINDS = frozenset({"space_post", "space_reply"})
 _PATTERNS = (
     re.compile(r"(?<!\d)\d{6}-?[1-4]\d{6}(?!\d)"),     # 주민등록번호
@@ -27,15 +31,29 @@ _PATTERNS = (
         r"(?<!\d)(?:(?:01[016789]|02|0[3-6][1-5]|070)[- .]?\d{3,4}"
         r"|1[568]\d{2})[- .]?\d{4}(?!\d)"
     ),
-    re.compile(r"[\w.!#$%&'*+/=?^`{|}~-]{1,64}@[\w-]+\.[\w.-]+"),  # 이메일
 )
+
+_EMAIL_DOMAIN = re.compile(r"@[\w-]+\.[\w.-]+")
+_EMAIL_LOCAL = re.compile(r"[\w.!#$%&'*+/=?^`{|}~-]")
 
 
 def redact(text: str) -> str:
     """LLM에 보내기 전 개인정보 패턴을 가린다 (docs/04_security.md S3)."""
     for p in _PATTERNS:
         text = p.sub("[가림]", text)
-    return text
+    # Find domains once, then extend left to the previous consumed boundary.
+    # Each character participates in at most one extension, including long locals.
+    pieces, consumed = [], 0
+    for match in _EMAIL_DOMAIN.finditer(text):
+        start = match.start()
+        while start > consumed and _EMAIL_LOCAL.fullmatch(text[start - 1]):
+            start -= 1
+        if start == match.start():
+            continue
+        pieces.extend((text[consumed:start], "[가림]"))
+        consumed = match.end()
+    pieces.append(text[consumed:])
+    return "".join(pieces)
 
 
 def should_map(event: Event, case: Case, general_affairs: Collection[str]) -> bool:
@@ -181,18 +199,25 @@ class Mapper:
     general_affairs: Collection[str]
     instructions: str = field(default_factory=load_prompt)
     budget: ContextBudget = field(default_factory=_default_budget)
+    policy: AccessPolicy = field(default_factory=default_access_policy)
     gate_blocked: int = field(default=0, init=False, compare=False)
 
     def map(self, event: Event, *, cases: Sequence[Case],
             candidates: Sequence[CandidateItem], history: Sequence[Event],
-            query: RetrievalQuery, as_of: date) -> MappingOutcome:
+            query: RetrievalQuery, as_of: date, policy: AccessPolicy | None = None) -> MappingOutcome:
         from recon.context import ContextError, build_context
+        from recon.collectors import is_collectable
+
+        policy = self.policy if policy is None else policy
+
+        safe_ref = (event.ref if is_safe_ref(event.ref) else
+                    "ref-unsafe:" + hmac.new(_UNSAFE_REF_KEY, event.ref.encode("utf-8", errors="surrogatepass"), "sha256").hexdigest()[:12])
 
         def finish(status: OutcomeStatus, reason: str | None, attempts: int,
                    result: MappingResult | None = None, *,
                    no_candidate_cause: NoCandidateCause | None = None) -> MappingOutcome:
             outcome = MappingOutcome(
-                status=status, reason_code=reason, result=result, event_ref=event.ref,
+                status=status, reason_code=reason, result=result, event_ref=safe_ref,
                 model=self.client.model, attempts=attempts,
                 no_candidate_cause=no_candidate_cause,
             )
@@ -203,6 +228,11 @@ class Mapper:
                       outcome.no_candidate_cause)
             return outcome
 
+        if safe_ref != event.ref:
+            return finish("filtered", "unsafe_ref", 0)
+        if not is_collectable(event, policy):
+            return finish("filtered", "source_not_allowed", 0)
+        history = [prior for prior in history if is_collectable(prior, policy)]
         allowed = [case for case in cases if should_map(event, case, self.general_affairs)]
         if not allowed:
             return finish("filtered", "not_mappable", 0)

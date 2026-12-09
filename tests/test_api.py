@@ -19,6 +19,9 @@ def isolated_startup_settings(tmp_path, monkeypatch):
 
 
 def test_routes_and_missing_inputs(tmp_path):
+    (tmp_path / 'rules').mkdir()
+    (tmp_path / 'rules' / 'sources.yaml').write_text('sources: {chat: [space_post]}',
+                                                  encoding='utf-8', newline='\n')
     client = TestClient(create_app(ApiEngine(data_root=tmp_path / 'data', root=tmp_path)), base_url='http://127.0.0.1')
     assert client.get('/api/health').status_code == 200
     runners = client.get('/api/runners').json()

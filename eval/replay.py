@@ -35,8 +35,9 @@ import yaml
 
 from eval import baseline, mapper_eval
 from recon import pipeline
-from recon.access import FailClosedError, ModelInputBlocked, enforce_model_input
-from recon.collectors import Collector, MockCollector
+from recon.access import (AccessPolicy, AccessPolicyError, FailClosedError, ModelInputBlocked,
+                          default_access_policy, enforce_model_input)
+from recon.collectors import Collector, MockCollector, PolicyCollector
 from recon.drafter import PROMPT_VERSION, CachedClient, Drafter
 from recon.drafter import AnthropicDraftClient as AnthropicClient
 from recon.knowledge import KnowledgeBase, KnowledgeError, load_knowledge
@@ -151,6 +152,10 @@ class _ReplayMapper:
     blocked_events: int = 0
 
     @property
+    def policy(self):
+        return self.mapper.policy
+
+    @property
     def general_affairs(self):
         return self.mapper.general_affairs
 
@@ -178,7 +183,7 @@ def _rule_signals(node: dict) -> set[str]:
 
 
 def _make_mapper(mode: str, kb: KnowledgeBase, max_calls: int, *, rules: dict | None = None,
-                 cache_dir: Path | None = None) -> _ReplayMapper | None:
+                 cache_dir: Path | None = None, policy: AccessPolicy | None = None) -> _ReplayMapper | None:
     """none · fake(규칙으로 답하는 가짜, 기능 검증) · cached(저장 응답만) · anthropic(실호출 + 저장).
 
     호출 상한은 실제 API 호출에만 센다: Mapper → 캐시 → 계측기 → Anthropic. 캐시 적중은 상한을 쓰지 않는다."""
@@ -188,6 +193,7 @@ def _make_mapper(mode: str, kb: KnowledgeBase, max_calls: int, *, rules: dict | 
         raise ValueError("invalid_mapper_mode")
     if mode == "none":
         return None
+    policy = default_access_policy() if policy is None else policy
     if mode == "fake":
         signals = {rule["id"]: frozenset(
             signal for node in rule.get("evidence", ()) for signal in _rule_signals(node))
@@ -195,7 +201,7 @@ def _make_mapper(mode: str, kb: KnowledgeBase, max_calls: int, *, rules: dict | 
         client = mapper_eval.make_client(
             "fake", allow_live=False, signal_lookup=lambda ref, case, item: signals.get(item, frozenset()))
         meter = mapper_eval.MeteredClient(client)
-        return _ReplayMapper(Mapper(meter, kb, ()), meter, mode)
+        return _ReplayMapper(Mapper(meter, kb, (), policy=policy), meter, mode)
     cache_dir = cache_dir or ROOT.joinpath(*CACHE_PARTS)
     if mode == "anthropic":
         meter = mapper_eval.MeteredClient(mapper_eval.make_client("live", allow_live=True), max_calls=max_calls)
@@ -203,7 +209,7 @@ def _make_mapper(mode: str, kb: KnowledgeBase, max_calls: int, *, rules: dict | 
     else:   # 키 · SDK 없이 모델 이름만 읽는다 (AnthropicClient 는 호출할 때 SDK 를 불러온다)
         cache = CachedMapClient(None, cache_dir, mapper_eval.AnthropicClient().model)
         meter = mapper_eval.MeteredClient(cache)   # 실호출 없음. 차단 여부 집계 자리만 맞춘다
-    return _ReplayMapper(Mapper(cache, kb, ()), meter, mode, cache)
+    return _ReplayMapper(Mapper(cache, kb, (), policy=policy), meter, mode, cache)
 
 
 _RUN_FILES = ("manifest.json", "bundle.json", "run.json")
@@ -301,15 +307,23 @@ def replay(collector: Collector, rules: dict, start: date, end: date, *, at: str
            runner: Runner, runner_name: str, run_dir: Path, mapper=None, mapper_name: str | None = None,
            knowledge: KnowledgeBase | None = None, drafter: Drafter | None = None,
            kb: KnowledgeBase | None = None, decisions_path: Path | None = None,
-           drafter_mode: str | None = None) -> Bundle:
+           drafter_mode: str | None = None, policy: AccessPolicy | None = None) -> Bundle:
     """start ~ end 를 하루씩 돌려 run_dir 아래에 날짜별 status.json 과 manifest · bundle · run.json 을 쓴다.
 
     작업 폴더에 모두 쓴 뒤에만 run_dir 로 옮긴다. 중간에 실패하면(MapperCacheMiss 등) run_dir 는 그대로다."""
+    mapper_policy = getattr(mapper, "policy", None)
+    if not isinstance(mapper_policy, AccessPolicy):
+        mapper_policy = None  # Existing custom mappers may have no policy interface.
+    if policy is not None and mapper_policy is not None and policy != mapper_policy:
+        raise AccessPolicyError("access_policy_unavailable")
+    if policy is None:
+        policy = mapper_policy if mapper_policy is not None else default_access_policy()
+    collector = PolicyCollector(collector, policy)
     work = _staging_dir(run_dir)
     try:
         bundle = _replay_into(work, collector, rules, start, end, at=at, runner=runner, runner_name=runner_name,
                               mapper=mapper, mapper_name=mapper_name, knowledge=knowledge, drafter=drafter,
-                              kb=kb, decisions_path=decisions_path, drafter_mode=drafter_mode)
+                              kb=kb, decisions_path=decisions_path, drafter_mode=drafter_mode, policy=policy)
     except BaseException:
         shutil.rmtree(work, ignore_errors=True)
         raise
@@ -320,7 +334,7 @@ def replay(collector: Collector, rules: dict, start: date, end: date, *, at: str
 def _replay_into(run_dir: Path, collector: Collector, rules: dict, start: date, end: date, *, at: str,
                  runner: Runner, runner_name: str, mapper, mapper_name: str | None,
                  knowledge: KnowledgeBase | None, drafter: Drafter | None, kb: KnowledgeBase | None,
-                 decisions_path: Path | None, drafter_mode: str | None) -> Bundle:
+                 decisions_path: Path | None, drafter_mode: str | None, policy: AccessPolicy) -> Bundle:
     hh, mm = map(int, at.split(":"))
     freshness_failed: list[date] = []
     results: dict[date, StatusFile] = {}
@@ -342,6 +356,7 @@ def _replay_into(run_dir: Path, collector: Collector, rules: dict, start: date, 
             options["knowledge"] = knowledge
         if runner is pipeline.run:
             options["memo"] = memo
+            options["policy"] = policy
         status = runner(collector, rules, as_of, prev=prev, mapper=mapper, **options)
         write_json(status, status_path(day, run_dir))
         write_report(status, report_path(day, run_dir))
@@ -351,7 +366,7 @@ def _replay_into(run_dir: Path, collector: Collector, rules: dict, start: date, 
             try:
                 prev_freshness = build_freshness(
                     collector, rules, kb, as_of, prev=prev_freshness, drafter=drafter,
-                    last_run=last_run,
+                    last_run=last_run, policy=policy,
                     runner=runner_name, rules_version=baseline.rules_version(rules),
                     decisions=load_decisions(decisions_path if decisions_path is not None
                                              else ROOT / DEFAULT_DECISIONS, as_of))
@@ -466,9 +481,10 @@ def main(argv: list[str] | None = None) -> int:
             kb = load_knowledge(args.knowledge)
             if not kb.docs:
                 raise ValueError("knowledge_unavailable")
-        collector = MockCollector(mock)
+        policy = default_access_policy()
+        collector = MockCollector(mock, policy=policy)
         rules = yaml.safe_load(RULES_PATH.read_text(encoding="utf-8"))
-        mapper = _make_mapper(args.mapper, kb, args.max_calls, rules=rules)
+        mapper = _make_mapper(args.mapper, kb, args.max_calls, rules=rules, policy=policy)
     except FailClosedError as error:
         print(str(error), file=sys.stderr)
         return 1
@@ -488,7 +504,7 @@ def main(argv: list[str] | None = None) -> int:
                         runner_name=args.runner, run_dir=run_dir, mapper=mapper, knowledge=kb,
                         drafter=_make_drafter(args.drafter), drafter_mode=args.drafter,
                         kb=kb if kb is not None else _load_freshness_knowledge(args.knowledge),
-                        decisions_path=decisions_path)
+                        decisions_path=decisions_path, policy=policy)
     except NotImplementedError as e:
         if args.runner == "pipeline" and str(e) == UNIMPLEMENTED:
             print("recon.pipeline.run 이 아직 구현 전입니다 (E3-06). 기준선으로 보려면: --runner baseline",

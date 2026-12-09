@@ -16,6 +16,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 import yaml
 
+from recon.access import AccessPolicy, default_access_policy
 from recon.collectors import Collector, MockCollector, is_collectable
 from recon.context import CandidateItem
 from recon.pipeline import RuleCandidates, _answer_marker, _timestamp, candidates_for
@@ -188,14 +189,14 @@ def evaluate_event(mapper: Mapper, event: Event, *, case: Case, rules: dict,
                    events: Sequence[Event], dataset: Dataset = "datapack",
                    candidate_registry: CandidateRegistry | None = None) -> EvalRow:
     """현재 시각 이전의 허용 케이스 이력만 전달한다. 정답은 받지 않는다."""
-    selection = candidates_for(event, case, rules, events, _timestamp(event), kb=mapper.kb)
+    selection = candidates_for(event, case, rules, events, _timestamp(event), kb=mapper.kb, policy=mapper.policy)
     if candidate_registry is not None:
         candidate_registry.record(event, case, selection)
     if not selection:
         return EvalRow(dataset=dataset, event_ref=event.ref, case_id=case.case_id,
                        status="no_rule_candidate", reason_code="no_rule_candidate", attempts=0)
     history = [e for e in events if _timestamp(e) < _timestamp(event)
-               and not _answer_marker(e) and is_collectable(e)
+               and not _answer_marker(e) and is_collectable(e, mapper.policy)
                and (e.case_hint is None or e.case_hint == case.name)
                and should_map(e, case, mapper.general_affairs)]
     return _map_row(mapper, event, case, selection.items, history, dataset)
@@ -214,7 +215,10 @@ def evaluate_dm(mapper: Mapper, event: Event, *, case: Case, rules: dict) -> Eva
 
 def run_eval(mapper: Mapper, collector: Collector, rules: dict, dm_events: Sequence[Event],
              synthetic: bool, *,
-             candidate_registry: CandidateRegistry | None = None) -> list[EvalRow]:
+             candidate_registry: CandidateRegistry | None = None,
+             policy: AccessPolicy | None = None) -> list[EvalRow]:
+    policy = mapper.policy if policy is None else policy
+    mapper = replace(mapper, policy=policy)
     mapper, _ = _metered(mapper)
     rows = []
     for case in collector.cases(_END):
@@ -294,11 +298,12 @@ def make_client(mode: Mode, *, allow_live: bool,
     return AnthropicClient()
 
 
-def load_inputs() -> tuple[Collector, dict, knowledge.KnowledgeBase, list[Event]]:
+def load_inputs(*, policy: AccessPolicy | None = None) -> tuple[Collector, dict, knowledge.KnowledgeBase, list[Event]]:
     mock, knowledge_root = ROOT / "data/mock", ROOT / "data/knowledge"
     if not mock.is_dir() or not knowledge_root.is_dir():
         raise FileNotFoundError("input_unavailable")
-    collector = MockCollector(mock)
+    policy = default_access_policy() if policy is None else policy
+    collector = MockCollector(mock, policy=policy)
     rules = yaml.safe_load((ROOT / "rules/evidence_rules.yaml").read_text(encoding="utf-8"))
     kb = knowledge.load_knowledge(knowledge_root)
     dm = [Event.model_validate_json(line) for line in
@@ -376,7 +381,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("expected_unavailable", file=sys.stderr)
         return 1
     try:
-        collector, rules, kb, dm = load_inputs()
+        policy = default_access_policy()
+        collector, rules, kb, dm = load_inputs(policy=policy)
         rules_version = _rules_version(rules)
         knowledge_version = _knowledge_version(kb)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError):
@@ -389,8 +395,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("output_unavailable", file=sys.stderr)
         return 1
     meter = MeteredClient(client, max_calls=args.max_calls if args.live else None)
-    mapper = Mapper(meter, kb, ())
-    rows = run_eval(mapper, collector, rules, dm, args.synthetic, candidate_registry=registry)
+    mapper = Mapper(meter, kb, (), policy=policy)
+    rows = run_eval(mapper, collector, rules, dm, args.synthetic, candidate_registry=registry, policy=policy)
     # 채점 전에 저장해 기대값 파손·삭제 또는 채점 실패에도 호출 결과를 남긴다.
     (folder / "rows.jsonl").write_text("".join(r.model_dump_json() + "\n" for r in rows), encoding="utf-8", newline="\n")
     try:

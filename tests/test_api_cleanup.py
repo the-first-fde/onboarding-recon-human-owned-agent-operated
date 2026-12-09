@@ -93,13 +93,13 @@ def test_decision_conflict_no_partial_freshness_and_recovery(freshness_engine, m
     client = TestClient(create_app(engine), base_url='http://127.0.0.1')
     response = client.get('/api/freshness', params={'runner': runner})
     assert response.status_code == 500 and response.json() == {'detail': '사람 결정 충돌'}
-    assert not engine._live.get(runner)
+    assert not engine._live.get((runner, engine._policy().allowed))
     conflict = False
     assert engine.freshness(runner).runner == runner
     conflict = True
     with pytest.raises(ApiError, match='^사람 결정 충돌$'):
         engine.freshness(runner)
-    assert not engine._live.get(runner)
+    assert not engine._live.get((runner, engine._policy().allowed))
 
 
 def test_app_has_no_demo_or_compare():
@@ -302,7 +302,7 @@ def test_combined_freshness_rejects_bad_input_without_partial_cache(freshness_en
     with pytest.raises(ApiError) as error:
         engine.freshness()
     assert error.value.status_code == (503 if failure == 'missing' else 500)
-    assert not engine._live.get('pipeline')
+    assert not engine._live.get(('pipeline', engine._policy().allowed))
 
 
 def test_concurrent_runners_keep_separate_status_and_freshness(freshness_engine):
@@ -350,7 +350,7 @@ def test_review_conflict_cache_cleanup_does_not_depend_on_message(freshness_engi
     from recon import api_engine
     engine = freshness_engine
     engine.freshness()
-    assert engine._live['pipeline']
+    assert engine._live['pipeline', engine._policy().allowed]
     error = api_engine.DecisionConflictError()
     error.detail = '합성 변경 문구'
     def fail(*args):
@@ -358,7 +358,7 @@ def test_review_conflict_cache_cleanup_does_not_depend_on_message(freshness_engi
     monkeypatch.setattr(engine, '_live_freshness', fail)
     with pytest.raises(ApiError):
         engine.freshness()
-    assert not engine._live.get('pipeline')
+    assert not engine._live.get(('pipeline', engine._policy().allowed))
 
 
 @pytest.mark.parametrize('page', ['status_page.py', 'freshness_page.py'])

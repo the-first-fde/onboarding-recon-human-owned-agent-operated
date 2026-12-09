@@ -4,14 +4,15 @@ from __future__ import annotations
 import json
 import logging
 import re
-from collections.abc import Mapping
 import shutil
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from recon.collectors import Collector
+from recon.access import AccessPolicy, default_access_policy
+from recon.collectors import Collector, is_collectable
 from recon.drafter import Drafter
 from recon.freshness import detect_signals, unlinked_knowledge
 from recon.judge import KST
@@ -154,12 +155,15 @@ def latest_run(runs_root: Path) -> FreshnessFile | None:
 
 
 def _unlinked_attempts(collector: Collector, kb: KnowledgeBase, as_of: datetime,
-                       prev: FreshnessFile | None, last_run: date | None) -> set[tuple[str, str]]:
+                       prev: FreshnessFile | None, last_run: date | None, *,
+                       policy: AccessPolicy | None = None) -> set[tuple[str, str]]:
     """엔진과 같은 이벤트·기간·기시도 필터로 비신호 초안 시도 대상을 구한다."""
+    policy = default_access_policy() if policy is None else policy
     events = {}
     for case in collector.cases(as_of):
         for event in collector.events(case, datetime.min.replace(tzinfo=KST), as_of):
-            events.setdefault(event.ref, event)
+            if is_collectable(event, policy):
+                events.setdefault(event.ref, event)
     links = detect_signals(tuple(events.values()), kb, as_of)
     attempted = {(link.knowledge.id, link.knowledge.version)
                  for link in links if link.knowledge is not None}
@@ -195,6 +199,7 @@ def run_live(snapshots_root: Path, runs_root: Path, collector: Collector, rules:
              drafter: Drafter | None, decisions: Path | Mapping[str, Decision], *,
              rules_version: str) -> Path | None:
     """결과를 원자적으로 확정한다. 결과 파일이 없으면 빈 응답도 재시도된다."""
+    policy = default_access_policy()
     snapshots_root, runs_root = _path(snapshots_root), _path(runs_root)
     observations = load_observations(snapshots_root)
     kb = fold(observations)
@@ -209,14 +214,14 @@ def run_live(snapshots_root: Path, runs_root: Path, collector: Collector, rules:
             earliest = min((doc.effective_from for doc in kb.docs if doc.id not in TARGET_DOCS),
                            default=None)
             last_run = earliest - timedelta(days=1) if earliest is not None else None
-        expected = _unlinked_attempts(collector, kb, as_of, prev, last_run)
+        expected = _unlinked_attempts(collector, kb, as_of, prev, last_run, policy=policy)
         selected = load_decisions(decisions, as_of) if isinstance(decisions, Path) else {
             key: decision for key, decision in decisions.items() if decision.at <= as_of
         }
         attempt_mark = drafter.attempt_mark() if drafter is not None else 0
         result = build_freshness(collector, rules, kb, as_of, prev=prev, drafter=drafter,
                                  runner='pipeline', rules_version=rules_version,
-                                 decisions=selected, last_run=last_run)
+                                 decisions=selected, last_run=last_run, policy=policy)
         if result is not None:
             expected.update((signal.knowledge.doc_id, signal.knowledge.version)
                             for signal in result.signals

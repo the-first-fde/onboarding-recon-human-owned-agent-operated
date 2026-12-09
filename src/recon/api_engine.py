@@ -17,7 +17,7 @@ import yaml
 from eval import baseline
 from eval.replay import CachedMapClient, DEFAULT_FROM, DEFAULT_TO, days
 from recon import pipeline
-from recon.access import FailClosedError
+from recon.access import AccessPolicy, FailClosedError, load_access_policy
 from recon.collectors import MockCollector
 from recon.drafter import CachedClient, DRAFT_MODEL, Drafter
 from recon.judge import KST
@@ -213,29 +213,42 @@ class ApiEngine:
             raise ApiError(400, '판정 기간 밖의 날짜')
         return day
 
-    def clients(self, runner: str, folder: str | None = None):
+    def _policy(self) -> AccessPolicy:
+        return load_access_policy(self.root / "rules" / "sources.yaml")
+
+    def _retain_policy(self, runner: str, policy: AccessPolicy) -> None:
+        # Caller holds this runner's lock; other runners retain their own generation.
+        for cache in (self._status, self._members, self._clients, self._live, self._live_sources):
+            for key in tuple(cache):
+                if key[0] == runner and key[-1] != policy.allowed:
+                    cache.pop(key, None)
+
+    def clients(self, runner: str, folder: str | None = None, *, policy: AccessPolicy | None = None):
         self._runner(runner)
-        key = (runner, folder) if folder is not None else runner
+        policy = self._policy() if policy is None else policy
+        key = (runner, folder, policy.allowed)
         with self._locks[runner]:
+            self._retain_policy(runner, policy)
             if key not in self._clients:
                 path = self.data_root / 'mock' / 'llm_cache'
                 _safe_tree(path, self.data_root)
                 client = _MapperCache(None, path, os.environ.get('RECON_LLM_MODEL', 'claude-haiku-5-5'))
-                mapper = Mapper(client, KnowledgeBase(()), ())  # knowledge assigned per run below
+                mapper = Mapper(client, KnowledgeBase(()), (), policy=policy)  # knowledge assigned per run below
                 self._clients[key] = mapper, Drafter(_DraftCache(path))
             return self._clients[key]
 
-    def _inputs(self, runner: str, folder: str | None = None):
+    def _inputs(self, runner: str, folder: str | None = None, *, policy: AccessPolicy | None = None):
         self._runner(runner)
+        policy = self._policy() if policy is None else policy
         if folder is None:
-            collectors = [self._inputs(runner, name)[0] for name in RUNNERS[runner][1]]
+            collectors = [self._inputs(runner, name, policy=policy)[0] for name in RUNNERS[runner][1]]
             return _CombinedCollector(collectors), self._rules()
         mock = self.data_root / folder
         _safe_tree(mock, self.data_root)
         if not all((mock / name).is_file() for name in
                    ('cases.json', 'events.jsonl', 'distractors.jsonl', 'checklist.jsonl')):
             raise ApiError(503, '새로고침 · 입력 생성 명령 필요')
-        return MockCollector(mock), self._rules()
+        return MockCollector(mock, policy=policy), self._rules()
 
     def _rules(self):
         path = self.root / 'rules' / 'evidence_rules.yaml'
@@ -267,12 +280,12 @@ class ApiEngine:
                 combined[proposal_id] = decision
         return combined
 
-    def _compute(self, runner: str, folder: str) -> None:
-        collector, rules = self._inputs(runner, folder)
+    def _compute(self, runner: str, folder: str, policy: AccessPolicy) -> None:
+        collector, rules = self._inputs(runner, folder, policy=policy)
         kb = self._knowledge() if runner != 'baseline' or (self.data_root / 'knowledge').exists() else None
-        mapper, drafter = self.clients(runner, folder)
+        mapper, drafter = self.clients(runner, folder, policy=policy)
         mapper = replace(mapper, kb=kb, client=replace(mapper.client))
-        self._clients[runner, folder] = mapper, drafter
+        self._clients[runner, folder, policy.allowed] = mapper, drafter
         statuses = {}
         prev, memo = None, {}
         for day in days(DEFAULT_FROM, DEFAULT_TO):
@@ -281,20 +294,22 @@ class ApiEngine:
                 current = baseline.run(collector, rules, as_of, prev=prev)
             else:
                 current = pipeline.run(collector, rules, as_of, prev=prev, mapper=mapper,
-                                       knowledge=kb, memo=memo)
+                                       knowledge=kb, memo=memo, policy=policy)
             statuses[day], prev = current, current
-        self._members[runner, folder] = statuses
+        self._members[runner, folder, policy.allowed] = statuses
         self._knowledge_by_runner[runner] = kb
 
-    def _member_status(self, runner, folder, day):
+    def _member_status(self, runner, folder, day, policy=None):
+        policy = self._policy() if policy is None else policy
         # The runner lock serializes all its member caches. It is reentrant for
         # status() and clients(); folders are visited in the fixed input order.
         with self._locks[runner]:
-            if (runner, folder) not in self._members:
-                self._compute(runner, folder)
-            if day not in self._members[runner, folder]:
+            self._retain_policy(runner, policy)
+            if (runner, folder, policy.allowed) not in self._members:
+                self._compute(runner, folder, policy)
+            if day not in self._members[runner, folder, policy.allowed]:
                 raise ApiError(503, '새로고침 · 입력 생성 명령 필요')
-            return self._members[runner, folder][day]
+            return self._members[runner, folder, policy.allowed][day]
 
     def _record_version(self, runner: str, kind: str, doc, kb=None):
         version = {'rules_version': doc.rules_version, 'as_of': doc.as_of.isoformat(),
@@ -306,7 +321,9 @@ class ApiEngine:
         try:
             day = self._day(runner, day)
             with self._locks[runner]:
-                result = self._group_status(runner, day)
+                policy = self._policy()
+                self._retain_policy(runner, policy)
+                result = self._group_status(runner, day, policy)
                 self._record_version(runner, 'status', result, self._knowledge_by_runner.get(runner))
                 return result.model_copy(deep=True)
         except ApiError as error:
@@ -316,10 +333,11 @@ class ApiEngine:
             log_failure(error, runner, 'status')
             raise ApiError(500, '판정 실패') from None
 
-    def _group_status(self, runner: str, day: date) -> StatusFile:
-        cached = self._status.get(runner, {})
+    def _group_status(self, runner: str, day: date, policy: AccessPolicy) -> StatusFile:
+        key = (runner, policy.allowed)
+        cached = self._status.get(key, {})
         if day not in cached:
-            documents = [self._member_status(runner, folder, day) for folder in RUNNERS[runner][1]]
+            documents = [self._member_status(runner, folder, day, policy) for folder in RUNNERS[runner][1]]
             first = documents[0]
             if any(doc.as_of != first.as_of or doc.rules_version != first.rules_version
                    for doc in documents[1:]):
@@ -329,7 +347,7 @@ class ApiEngine:
             if len(ids) != len(set(ids)):
                 raise ApiError(500, '입사자 중복')
             cached[day] = first.model_copy(update={'cases': cases}, deep=True)
-            self._status[runner] = cached
+            self._status[key] = cached
         return cached[day]
 
     def _snapshots_path(self):
@@ -361,9 +379,10 @@ class ApiEngine:
     def _invalidate_live(self):
         # Called under the listing lock. In-flight readers own their observation
         # tuple; the source-identity check below protects their next request.
-        for name in RUNNERS:
-            self._live.pop(name, None)
-            self._live_sources.pop(name, None)
+        for cache in (self._live, self._live_sources):
+            for key in tuple(cache):
+                if key[0] in RUNNERS:
+                    cache.pop(key, None)
 
     def _observations(self):
         with self._listing_lock:
@@ -381,24 +400,25 @@ class ApiEngine:
                 self._snapshot_cache = signature, observations
             return self._snapshot_cache[1]
 
-    def _live_freshness(self, runner: str, day: date | None):
+    def _live_freshness(self, runner: str, day: date | None, policy: AccessPolicy):
+        key = (runner, policy.allowed)
         observations = self._observations()
         # A metadata refresh may invalidate a running request's local cache.
         # Remember its immutable observation tuple so the next request cannot
         # reuse results from an earlier snapshot generation.
-        if self._live_sources.get(runner) is not observations:
-            self._live[runner] = {}
-            self._live_sources[runner] = observations
+        if self._live_sources.get(key) is not observations:
+            self._live[key] = {}
+            self._live_sources[key] = observations
         selected = tuple(sorted((o for o in observations if day is None or o.observed_at.date() <= day),
                                 key=lambda o: (o.observed_at, o.folder.name)))
         if not selected:
             raise ApiError(404, '해당 날짜까지 관측된 스냅샷 없음')
         target = max(selected, key=lambda o: o.observed_at).observed_at
         decisions = {o.observed_at: self._decisions(runner, o.observed_at) for o in selected}
-        cached = self._live.setdefault(runner, {})
+        cached = self._live.setdefault(key, {})
         if target not in cached:
-            collector, rules = self._inputs(runner)
-            _, drafter = self.clients(runner)
+            collector, rules = self._inputs(runner, policy=policy)
+            _, drafter = self.clients(runner, policy=policy)
             prev, last_run, pending = None, None, {}
             for index, observation in enumerate(selected):
                 as_of = observation.observed_at
@@ -411,7 +431,7 @@ class ApiEngine:
                                     if d.id not in ('onboarding-checklist', 'onboarding-page-template')), default=None)
                     last_run = earliest - timedelta(days=1) if earliest else None
                 prev = build_freshness(
-                    collector, rules, kb, as_of, prev=prev, drafter=drafter, last_run=last_run,
+                    collector, rules, kb, as_of, prev=prev, drafter=drafter, last_run=last_run, policy=policy,
                     decisions=decisions[as_of], runner=RUNNERS[runner][0],
                     rules_version=baseline.rules_version(rules))
                 if prev is not None:
@@ -427,9 +447,11 @@ class ApiEngine:
             day = self._day(runner, day, live=True)
             with self._locks[runner]:
                 try:
-                    result = self._live_freshness(runner, day)
+                    policy = self._policy()
+                    self._retain_policy(runner, policy)
+                    result = self._live_freshness(runner, day, policy)
                 except DecisionConflictError:
-                    self._live.pop(runner, None)
+                    self._live.pop((runner, policy.allowed), None)
                     raise
                 if result is None:
                     raise ApiError(404, '최신화 결과 없음')
@@ -555,8 +577,7 @@ class ApiEngine:
         # Counter objects and published version dictionaries are snapshotted without
         # acquiring a runner/listing lock or touching disk. Computations publish new dicts.
         for name in RUNNERS:
-            clients = [self._clients[key] for key in (name, *((name, folder) for folder in INPUT_FOLDERS))
-                       if key in self._clients]
+            clients = [pair for key, pair in tuple(self._clients.items()) if key[0] == name]
             mapper_misses = sum(pair[0].client.misses for pair in clients)
             draft_misses = sum(pair[1].client.misses for pair in clients)
             versions = self._versions.get(name, {})
