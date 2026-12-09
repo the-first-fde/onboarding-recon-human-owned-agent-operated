@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, time
 import hashlib
 import json
 import os
@@ -104,7 +104,7 @@ def _cells(line: str) -> list[str]:
 
 def doc_view(doc: KnowledgeDoc) -> dict:
     """Hash free text; retain row IDs and column names to locate every difference."""
-    meta = doc.model_dump(mode='json', exclude={'path', 'source', 'title', 'body', 'effective_to'})
+    meta = doc.model_dump(mode='json', exclude={'path', 'source', 'title', 'body', 'effective_to', 'observed_at', 'observed_precision', 'observed_basis', 'observed_kind'})
     lines = doc.body.splitlines()
     rows, column_order, sections = {}, [], []
     prose = []
@@ -195,7 +195,10 @@ def compare_kms(d_kb: KnowledgeBase, n_kb: KnowledgeBase, *, doc_ids, data_root:
         ends = [d.effective_to.isoformat() if d and d.effective_to else None for d in (a, n)]
         documents.append({'doc_id': key[0], 'version': key[1], 'status': 'different' if paths else 'equal',
                           'differences': paths, 'source_traceable': trace,
-                          'observed_derived': {'effective_to': ends} if a is not None and n is not None and ends[0] != ends[1] else {}})
+                          'observed_derived': ({'effective_to': ends} if ends[0] != ends[1] else {}) |
+                              {'capture': [({k: d.model_dump(mode='json')[k] for k in
+                                  ('observed_at', 'observed_basis', 'observed_precision', 'observed_kind')}
+                                  if d else None) for d in (a, n)]}})
     return {'status': 'different' if any(d['differences'] for d in documents) else 'equal',
             'documents': documents, 'equal': sum(d['status'] == 'equal' for d in documents),
             'different': sum(d['status'] == 'different' for d in documents)}
@@ -210,11 +213,13 @@ class SearchResult:
 
 
 def run_scenario(kb: KnowledgeBase, scenario: Scenario) -> SearchResult:
-    kwargs = dict(as_of=scenario.as_of, purpose='llm', top_k=max(KS))
+    kwargs = dict(as_of=scenario.as_of, purpose='llm', top_k=max(KS),
+                  observed_as_of=datetime.combine(scenario.as_of, time.max, KST))
     docs = retrieve(kb, scenario.query, **kwargs)
     paragraphs = (retrieve_paragraphs(kb, scenario.query, **kwargs)
                   if scenario.query.item_ids or scenario.query.keywords else None)
-    filtered = retrieve(kb, scenario.query, as_of=scenario.as_of, purpose='llm', top_k=max(1, len(kb.docs)))
+    filtered = retrieve(kb, scenario.query, as_of=scenario.as_of, purpose='llm', top_k=max(1, len(kb.docs)),
+                        observed_as_of=datetime.combine(scenario.as_of, time.max, KST))
     return SearchResult(scenario, docs, paragraphs, filtered)
 
 

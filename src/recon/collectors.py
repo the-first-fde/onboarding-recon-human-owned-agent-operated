@@ -11,11 +11,16 @@ from pathlib import Path
 from typing import Protocol
 
 from recon.access import AccessPolicy, DEFAULT, default_access_policy, is_safe_ref, load_access_policy
-from recon.clock import kst_date
-from recon.models import Case, CheckState, Event
+from recon.clock import KST, kst_date, aware, template_version_on
+import logging
+
+_LOG = logging.getLogger(__name__)
+from recon.models import Case, CheckState, Event, KINDS
+from recon.snapshot import CollectionReport, SourceOutcome, CollectionFailed, require_collection
 
 
 class Collector(Protocol):
+    def report(self, as_of: datetime) -> CollectionReport: ...
     def cases(self, as_of: datetime) -> list[Case]: ...
     def events(self, case: Case, since: datetime, until: datetime) -> list[Event]: ...
     def checklist_state(self, case: Case, as_of: datetime) -> dict[str, CheckState]: ...
@@ -33,14 +38,35 @@ class PolicyCollector:
     def __init__(self, inner: Collector, policy: AccessPolicy):
         self.inner, self.policy = inner, policy
 
+    def report(self, as_of):
+        report = require_collection(self.inner, as_of, self.policy)
+        allowed = {f'{channel}:{kind}' for channel, kind in self.policy.allowed}
+        outcomes = [item for item in report.outcomes if item.source in allowed]
+        outcomes.extend(SourceOutcome(f'{channel}:{kind}', 'excluded', as_of)
+                        for channel, kinds in KINDS.items() for kind in kinds
+                        if (channel, kind) not in self.policy.allowed)
+        return CollectionReport(as_of, tuple(outcomes))
+
+    def _call(self, name, *args):
+        try:
+            return getattr(self.inner, name)(*args)
+        except CollectionFailed:
+            raise
+        except PermissionError as error:
+            _LOG.debug('%s', type(error).__name__)
+            raise CollectionFailed('access_denied') from None
+        except (OSError, ValueError) as error:
+            _LOG.debug('%s', type(error).__name__)
+            raise CollectionFailed() from None
+
     def cases(self, as_of):
-        return self.inner.cases(as_of)
+        return self._call('cases', as_of)
 
     def checklist_state(self, case, as_of):
-        return self.inner.checklist_state(case, as_of)
+        return self._call('checklist_state', case, as_of)
 
     def events(self, case, since, until):
-        return [event for event in self.inner.events(case, since, until)
+        return [event for event in self._call('events', case, since, until)
                 if is_collectable(event, self.policy)]
 
 
@@ -67,6 +93,14 @@ class MockCollector:
         self._checks = sorted(self._jsonl("checklist.jsonl"), key=lambda c: datetime.fromisoformat(c["ts"]))
         if len(self._cases) > 1:
             raise NotImplementedError("checklist.jsonl 에 케이스 구분이 없다: 케이스 2명 이상은 아직 지원하지 않음")
+
+    def report(self, as_of: datetime) -> CollectionReport:
+        # All required files were validated at construction; an empty file is success.
+        return CollectionReport(as_of, tuple(
+            SourceOutcome(f'{channel}:{kind}', 'ok' if (channel, kind) in self.policy.allowed else 'excluded',
+                          as_of, sum(e.channel == channel and e.kind == kind and e.ts <= as_of
+                                     for e in self._events) if (channel, kind) in self.policy.allowed else 0)
+            for channel, kinds in KINDS.items() for kind in kinds))
 
     def _json(self, name: str):
         return json.loads((self.mock_dir / name).read_text(encoding="utf-8"))
@@ -98,16 +132,6 @@ class MockCollector:
             state[c["item_id"]] = CheckState(item_id=c["item_id"], checked=c["checked"],
                                              checked_on=kst_date(ts) if c["checked"] else None)
         return state
-
-
-def template_version_on(case: Case, day: date) -> str:
-    """그날 적용된 양식 판 (cases.json 의 template_history). 기록 이전 날은 첫 판."""
-    history = sorted(case.template_history, key=lambda h: h["from"])
-    current = history[0]["version"] if history else case.template_version
-    for h in history:
-        if date.fromisoformat(h["from"]) <= day:
-            current = h["version"]
-    return current
 
 
 class McpCollector:

@@ -12,7 +12,8 @@ from types import MappingProxyType
 
 from recon.access import AccessPolicy, ModelInputBlocked, default_access_policy
 from recon.answer_markers import has_event_answer_marker
-from recon.collectors import Collector, is_collectable, template_version_on
+from recon.collectors import Collector, PolicyCollector, is_collectable, template_version_on
+from recon.snapshot import require_collection
 from recon.context import CandidateItem
 from recon.deadlines import item_due
 from recon.drafter import TITLE_FIELD, VERSION_SUMMARY_FIELD, row_cells
@@ -107,6 +108,9 @@ def run(collector: Collector, rules: dict, as_of: datetime, *,
     if "items" not in rules or "roles" not in rules:
         raise ValueError("rules must contain items and roles")
 
+    collector = PolicyCollector(collector, policy)
+    require_collection(collector, as_of, policy)
+    knowledge = knowledge.observable(as_of) if knowledge is not None else None
     prev_items = {(c.case_id, i.item_id): i
                   for c in (prev.cases if prev else []) for i in c.items}
     memo = {} if memo is None else memo
@@ -114,7 +118,7 @@ def run(collector: Collector, rules: dict, as_of: datetime, *,
     for case in collector.cases(as_of):
         events = _usable_events(collector.events(case, since=_EVENTS_SINCE, until=as_of), as_of, policy)
         checks = collector.checklist_state(case, as_of)
-        mapped = (_mapped_evidence(mapper, case, rules, events, knowledge, memo, policy)
+        mapped = (_mapped_evidence(mapper, case, rules, events, knowledge, memo, policy, as_of)
                   if mapper is not None else {})
         cases.append(_judge_case(case, rules, events, checks, as_of, prev_items, knowledge,
                                  mapped, holidays))
@@ -160,7 +164,7 @@ def _usable_events(events: list[Event], as_of: datetime, policy: AccessPolicy | 
 
 
 def _mapped_evidence(mapper: Mapper, case: Case, rules: dict, events: Sequence[Event],
-                     kb: KnowledgeBase, memo: dict[tuple[str, str], MappingOutcome], policy: AccessPolicy
+                     kb: KnowledgeBase, memo: dict[tuple[str, str], MappingOutcome], policy: AccessPolicy, observed_as_of: datetime
                      ) -> dict[str, list[EvidenceOut]]:
     """이벤트 시각에 격리한 매핑 결과만 실행 메모에 보존한다."""
     pool = sorted((e for e in events if is_collectable(e, policy) and not _answer_marker(e)
@@ -183,7 +187,7 @@ def _mapped_evidence(mapper: Mapper, case: Case, rules: dict, events: Sequence[E
             memo[key] = mapper.map(
                 event, cases=[case], candidates=selection.items, history=history,
                 query=RetrievalQuery(item_ids=tuple(c.item_id for c in selection)),
-                as_of=timestamp.date(), policy=policy)
+                as_of=observed_as_of.astimezone(KST).date(), policy=policy, observed_as_of=observed_as_of)
         outcome = memo[key]
         if (outcome.reason_code or "").startswith("model_input_blocked:"):
             raise ModelInputBlocked(outcome.reason_code.split(":", 1)[1])

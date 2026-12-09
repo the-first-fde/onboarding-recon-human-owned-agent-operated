@@ -273,7 +273,7 @@ def test_knowledge_ref_is_built_from_knowledge_doc(tmp_path):
     from recon.output import KnowledgeRef
     path = tmp_path / "guide.md"
     path.write_text("---\nid: ai-security-guide\nkind: policy\ntitle: t\nsource: s\nversion: '2026-11-18'\n"
-                    "effective_from: '2026-11-18'\neffective_to: null\nitem_ids: []\naccess_scope: llm_allowed\n"
+                    "observed_at: '2026-11-18T00:00:00+09:00'\nobserved_basis: synthetic capture\nobserved_precision: second\nobserved_kind: observed\neffective_from: '2026-11-18'\neffective_to: null\nitem_ids: []\naccess_scope: llm_allowed\n"
                     "---\n본문\n", encoding="utf-8")
     doc = parse_knowledge_file(path)
     ref = KnowledgeRef.of(doc)

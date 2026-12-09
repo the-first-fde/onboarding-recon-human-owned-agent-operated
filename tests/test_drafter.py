@@ -1,4 +1,5 @@
 """E8-05: 합성 지식과 가짜 클라이언트만 사용하는 초안 검증."""
+from collection_helpers import synthetic_cutoff
 import json
 import socket
 from datetime import date
@@ -34,9 +35,9 @@ def kb(tmp_path):
          [], "code_only", "PRIVATE RULE"),
     ]
     for i, (doc_id, kind, version, start, end, items, scope, body) in enumerate(entries):
-        meta = dict(id=doc_id, kind=kind, title="Synthetic", source=f"synthetic/{i}",
+        meta = dict(observed_at="2000-01-01T00:00:00+09:00", id=doc_id, kind=kind, title="Synthetic", source=f"synthetic/{i}",
                     version=version, effective_from=start, effective_to=end,
-                    item_ids=items, access_scope=scope)
+                    item_ids=items, access_scope=scope, observed_basis='manifest', observed_precision='second', observed_kind='observed')
         (tmp_path / f"{i}.md").write_text("---\n" + yaml.safe_dump(meta) + "---\n" + body, encoding="utf-8")
     return load_knowledge(tmp_path)
 
@@ -75,11 +76,11 @@ def test_context_slots_redaction_and_permissions(kb):
     assert "safer setup" in user and "| ON-01 | Old | HR |" in user
     assert email not in user and "[가림]" in user and "Future" not in user
     with pytest.raises(ContextError):
-        build_draft_context(kb.get("private-rule")[0], template)
+        build_draft_context(kb.get("private-rule")[0], template, as_of=synthetic_cutoff(date(2026,2,10)))
     with pytest.raises(ContextError):
         build_draft_context(source, kb.get("onboarding-checklist")[1], as_of=date(2026, 2, 10))
     with pytest.raises(ContextError):
-        build_draft_context(source.model_copy(update={"body": "labels.jsonl"}), template)
+        build_draft_context(source.model_copy(update={"body": "labels.jsonl"}), template, as_of=synthetic_cutoff(date(2026,2,10)))
 
 
 @pytest.mark.parametrize("fields,code", [
@@ -119,7 +120,7 @@ def test_valid_operations_and_frozen_schema(kb):
 def test_drafter_failure_is_bounded_and_logs_no_payload(kb, caplog, response):
     client = FakeClient(response)
     outcome = Drafter(client, max_attempts=2).draft(
-        kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0])
+        kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert not outcome.drafts and 1 <= outcome.attempts <= 2
     assert len(client.calls) <= 2 and "PRIVATE ERROR" not in caplog.text
 
@@ -127,7 +128,7 @@ def test_drafter_failure_is_bounded_and_logs_no_payload(kb, caplog, response):
 def test_drafter_success_metadata(kb):
     client = FakeClient()
     outcome = Drafter(client, max_attempts=2).draft(
-        kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0])
+        kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert len(outcome.drafts) == 1 and outcome.attempts == 1
     assert outcome.model == client.model and outcome.prompt_version == "draft_change.v5"
 
@@ -152,11 +153,11 @@ def test_cache_roundtrip_miss_and_model_isolation(tmp_path):
 def test_context_default_date_and_private_columns_are_blocked(kb):
     source = kb.get("sample-policy")[0]
     with pytest.raises(ContextError):
-        build_draft_context(source, kb.get("onboarding-checklist")[1])
+        build_draft_context(source, kb.get("onboarding-checklist")[1], as_of=synthetic_cutoff(date(2026,2,10)))
     template = kb.get("onboarding-checklist")[0].model_copy(update={
         "body": "| ID | 연락처 |\n| ON-01 | private |"})
     with pytest.raises(ContextError):
-        build_draft_context(source, template)
+        build_draft_context(source, template, as_of=synthetic_cutoff(date(2026,2,10)))
     with pytest.raises(ContextError):
         build_draft_context(source, kb.get("onboarding-checklist")[0], as_of=date(2026, 2, 9))
 
@@ -172,7 +173,7 @@ def test_mixed_candidates_keep_valid_and_check_add_leakage(kb):
 def test_invalid_reflection_schema_rejects_item_without_exception(kb):
     client = FakeClient(json.dumps({"drafts": [draft(check=check(method="new_item"))]}))
     outcome = Drafter(client, max_attempts=2).draft(
-        kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0])
+        kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert outcome.drafts == () and outcome.attempts == 1 and len(client.calls) == 1
     assert outcome.rejected == ((1, "item_schema"),)
 
@@ -219,7 +220,7 @@ def test_r1_legacy_invalid_cached_response_is_not_reused(tmp_path):
 def test_r1_cache_miss_does_not_retry_and_reports_code(kb, caplog):
     client = FakeClient(LookupError("PRIVATE CACHE ERROR"))
     outcome = Drafter(client, max_attempts=3).draft(
-        kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0])
+        kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert not outcome.drafts and outcome.attempts == 1 and len(client.calls) == 1
     assert "draft_cache_miss" in caplog.text and "LookupError" in caplog.text
     assert "PRIVATE CACHE ERROR" not in caplog.text
@@ -229,8 +230,8 @@ def test_cache_misses_are_counted_for_run_summary(kb):
     # E5-07: 리플레이가 run.json limits 에 draft_cache_miss 를 남기도록 건너뛴 횟수를 센다
     miss, hit = Drafter(FakeClient(LookupError("x"))), Drafter(FakeClient())
     for _ in range(2):
-        miss.draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0])
-    hit.draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0])
+        miss.draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
+    hit.draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert (miss.cache_misses, hit.cache_misses) == (2, 0)
 
 
@@ -251,7 +252,7 @@ def test_e508_client_failures_are_counted(kb, responses, failures):
             return json.dumps({"drafts": [draft()]}) if response is None else response
 
     drafter = Drafter(Scripted(), max_attempts=2)
-    drafter.draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0])
+    drafter.draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert (drafter.failures, drafter.cache_misses) == (failures, 0)
 
 
@@ -260,7 +261,7 @@ def test_e508_prompt_read_failure_is_counted(kb, monkeypatch):
     monkeypatch.setattr(module, "PROMPT_VERSION", "draft_change.missing")
     client = FakeClient()
     drafter = Drafter(client)
-    outcome = drafter.draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0])
+    outcome = drafter.draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert not outcome.drafts and not client.calls and drafter.failures == 1
 
 
@@ -268,7 +269,7 @@ def test_e508_context_guard_is_not_a_failure(kb):
     # 정답 표지 같은 의도된 차단은 실행 실패가 아니다
     source = kb.get("sample-policy")[0].model_copy(update={"body": "labels.jsonl"})
     drafter = Drafter(FakeClient())
-    drafter.draft(source, kb.get("onboarding-checklist")[0])
+    drafter.draft(source, kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert (drafter.failures, drafter.cache_misses) == (0, 0)
 
 
@@ -279,7 +280,7 @@ def test_e508_context_guard_is_not_a_failure(kb):
 def test_r1_failure_logs_distinguish_client_and_schema(kb, caplog, response, code, exception):
     client = FakeClient(response)
     outcome = Drafter(client, max_attempts=2).draft(
-        kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0])
+        kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert not outcome.drafts and outcome.attempts == 2 and len(client.calls) == 2
     assert code in caplog.text and exception in caplog.text
     assert "PRIVATE CLIENT ERROR" not in caplog.text and '{"drafts": [' not in caplog.text
@@ -288,7 +289,7 @@ def test_r1_failure_logs_distinguish_client_and_schema(kb, caplog, response, cod
 @pytest.mark.parametrize("body", ["Synthetic labels describe equipment.", "A ground_truth concept is discussed."])
 def test_r1_ordinary_words_do_not_trigger_answer_marker_guard(kb, body):
     source = kb.get("sample-policy")[0].model_copy(update={"body": body})
-    _, user = build_draft_context(source, kb.get("onboarding-checklist")[0])
+    _, user = build_draft_context(source, kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert body in user
 
 
@@ -296,7 +297,7 @@ def test_r1_ordinary_words_do_not_trigger_answer_marker_guard(kb, body):
 def test_r1_answer_paths_are_blocked_with_context_reason(kb, caplog, body):
     source = kb.get("sample-policy")[0].model_copy(update={"body": body})
     client = FakeClient()
-    outcome = Drafter(client).draft(source, kb.get("onboarding-checklist")[0])
+    outcome = Drafter(client).draft(source, kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert not outcome.drafts and not client.calls
     assert "draft_context_rejected" in caplog.text and "answer_markers" in caplog.text
     assert body not in caplog.text
@@ -304,7 +305,7 @@ def test_r1_answer_paths_are_blocked_with_context_reason(kb, caplog, body):
 
 def test_r1_permission_rejection_logs_code_without_body(kb, caplog):
     client = FakeClient()
-    outcome = Drafter(client).draft(kb.get("private-rule")[0], kb.get("onboarding-checklist")[0])
+    outcome = Drafter(client).draft(kb.get("private-rule")[0], kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert not outcome.drafts and not client.calls
     assert "knowledge_access_denied" in caplog.text and "PRIVATE RULE" not in caplog.text
 
@@ -345,7 +346,7 @@ def test_r1_draft_adapter_budget_and_safe_stop_reason(monkeypatch, caplog):
 def test_r1_cache_schema_failure_is_reported_as_schema(kb, tmp_path, caplog):
     inner = FakeClient('{"drafts": [')
     cached = CachedClient(inner, tmp_path / "data/mock/llm_cache")
-    outcome = Drafter(cached).draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0])
+    outcome = Drafter(cached).draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert not outcome.drafts and len(inner.calls) == 2
     assert "draft_schema_failed" in caplog.text and "draft_client_failed" not in caplog.text
     assert not list(cached.cache_dir.glob("*.json"))
@@ -357,10 +358,10 @@ def test_r2_outer_fence_passes_direct_and_cached_paths(kb, tmp_path, fence):
     inner = FakeClient(response)
     directory = tmp_path / "data/mock/llm_cache"
     for client in (inner, CachedClient(inner, directory)):
-        outcome = Drafter(client).draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0])
+        outcome = Drafter(client).draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
         assert len(outcome.drafts) == 1 and outcome.attempts == 1
     offline = CachedClient(None, directory, model=inner.model)
-    outcome = Drafter(offline).draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0])
+    outcome = Drafter(offline).draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert len(outcome.drafts) == 1 and len(inner.calls) == 2
 
 
@@ -371,7 +372,7 @@ def test_r2_outer_fence_passes_direct_and_cached_paths(kb, tmp_path, fence):
 def test_r2_external_prose_and_nested_fences_fail_schema(kb, tmp_path, wrapper, caplog):
     response = wrapper.format(json.dumps({"drafts": [draft()]}))
     client = CachedClient(FakeClient(response), tmp_path / "data/mock/llm_cache")
-    outcome = Drafter(client).draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0])
+    outcome = Drafter(client).draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert not outcome.drafts and outcome.attempts == 2
     assert "draft_schema_failed" in caplog.text and not list(client.cache_dir.glob("*.json"))
 
@@ -380,7 +381,7 @@ def test_r2_item_schema_and_semantic_rejections_keep_original_indices(kb, caplog
     items = [draft(check=check(method="text", keywords=["PRIVATE INVALID ITEM"])),
              draft(), draft(quote="not a source quote"), None, "PRIVATE INVALID VALUE"]
     client = FakeClient(json.dumps({"drafts": items}))
-    outcome = Drafter(client).draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0])
+    outcome = Drafter(client).draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert len(outcome.drafts) == 1 and outcome.drafts[0] == DraftItem(**draft())
     assert outcome.rejected == ((1, "item_schema"), (3, "quote_not_in_source"),
                                 (4, "item_schema"), (5, "item_schema"))
@@ -392,9 +393,9 @@ def test_r2_partial_item_failures_are_cached_and_replayed_identically(kb, tmp_pa
     response = json.dumps({"drafts": [{"op": "invalid"}, draft()]})
     inner = FakeClient(response)
     cached = CachedClient(inner, tmp_path / "data/mock/llm_cache")
-    first = Drafter(cached).draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0])
+    first = Drafter(cached).draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
     offline = CachedClient(None, cached.cache_dir, model=inner.model)
-    second = Drafter(offline).draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0])
+    second = Drafter(offline).draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert len(first.drafts) == 1 and first.rejected == ((1, "item_schema"),)
     assert first == second and len(inner.calls) == 1
     assert len(list(cached.cache_dir.glob("*.json"))) == 1
@@ -413,7 +414,7 @@ def test_r3_prompt_v4_few_shots_are_in_s2_and_validate(kb):
     import recon.drafter as module
     from pathlib import Path
     source, template = kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0]
-    system, user = build_draft_context(source, template)
+    system, user = build_draft_context(source, template, as_of=synthetic_cutoff(date(2026,2,10)))
     assert module.PROMPT_VERSION == "draft_change.v5"
     assert "코드 펜스 없이 JSON 객체 하나만" in system
     examples = json.loads(user.split("[S2: Few-shot Examples]\n", 1)[1].split("\n\n[S4:", 1)[0])
@@ -453,7 +454,7 @@ def test_r2_draft_model_defaults_and_environment_are_separate(tmp_path, monkeypa
 def test_r2_all_invalid_items_are_recorded_without_retries(kb, tmp_path):
     client = FakeClient(json.dumps({"drafts": [None, {"op": "invalid"}]}))
     cached = CachedClient(client, tmp_path / "data/mock/llm_cache")
-    outcome = Drafter(cached).draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0])
+    outcome = Drafter(cached).draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert not outcome.drafts and outcome.rejected == ((1, "item_schema"), (2, "item_schema"))
     assert outcome.attempts == 1 and len(client.calls) == 1
     assert len(list(cached.cache_dir.glob("*.json"))) == 1
@@ -488,7 +489,7 @@ def test_r3_sections_follow_body_order_and_restrict_item_ids(kb, section_templat
     from recon.drafter import template_sections
     expected = (("Later Z", ("ON-02", "ON-01")), ("Earlier A", ()), ("Empty", ()))
     assert template_sections(section_template) == expected
-    _, user = build_draft_context(kb.get("sample-policy")[0], section_template)
+    _, user = build_draft_context(kb.get("sample-policy")[0], section_template, as_of=synthetic_cutoff(date(2026,2,10)))
     selected = json.loads(user.split("[S6: Redacted Input]\n", 1)[1])
     assert selected["sections"] == [dict(section=name, item_ids=list(items)) for name, items in expected]
     assert template_sections(section_template.model_copy(update={"body": "# Only title\n"})) == ()
@@ -540,13 +541,13 @@ def test_r3_keyword_boundaries_pass(kb, words):
 
 def test_r3_empty_keywords_remain_schema_rejection(kb):
     client = FakeClient(json.dumps({"drafts": [r3_add([])]}))
-    outcome = Drafter(client).draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0])
+    outcome = Drafter(client).draft(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert outcome.rejected == ((1, "item_schema"),)
 
 
 def test_r3_prompt_rules_examples_and_v2_cache_isolation(kb, tmp_path, monkeypatch):
     import recon.drafter as module
-    system, user = build_draft_context(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0])
+    system, user = build_draft_context(kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert "S6 sections" in system and "글자 그대로 복사" in system
     assert "1 ~ 3개" in system and "각 12자 이하" in system
     assert "S6 headers 값 그대로" in system and "proposed에 그대로" in system
@@ -649,7 +650,7 @@ def test_v4_prompt_changes_only_approved_sentences():
 
 def test_v4_context_uses_approved_instructions(kb):
     system, user = build_draft_context(
-        kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0])
+        kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
     for old, new in _V4_REPLACEMENTS:
         assert new in system and old not in system
     for instruction in _V4_C1_INSTRUCTIONS:
@@ -710,7 +711,7 @@ def test_c1_summary_rejection_uses_existing_drafter_log_flow(kb, caplog):
     value = draft(check=check(fields={"이 판 내용(변경기록 요약)": "safer setup"}))
     client = FakeClient(json.dumps({"drafts": [value, draft()]}))
     outcome = Drafter(client).draft(
-        kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0])
+        kb.get("sample-policy")[0], kb.get("onboarding-checklist")[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert outcome.drafts == (DraftItem(**draft()),)
     assert outcome.rejected == ((1, "version_summary_field"),)
     assert outcome.attempts == 1 and len(client.calls) == 1
@@ -755,7 +756,7 @@ def test_attempt_status_and_marks(kb, response, status):
     template = kb.get('onboarding-checklist')[0]
     drafter = Drafter(FakeClient(response))
     mark = drafter.attempt_mark()
-    drafter.draft(source, template)
+    drafter.draft(source, template, as_of=synthetic_cutoff(date(2026,2,10)))
     assert drafter.attempt_status(source.id, source.version, mark) == status
     assert drafter.attempt_status(source.id, source.version, drafter.attempt_mark()) is None
     assert drafter.attempt_status('missing', source.version, mark) is None
@@ -772,7 +773,7 @@ def test_attempt_status_context_failures(kb, monkeypatch, failure, status):
         source = source.model_copy(update={'access_scope': 'restricted'})
     drafter = Drafter(FakeClient())
     mark = drafter.attempt_mark()
-    drafter.draft(source, kb.get('onboarding-checklist')[0])
+    drafter.draft(source, kb.get('onboarding-checklist')[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert drafter.attempt_status(source.id, source.version, mark) == status
 
 
@@ -784,6 +785,6 @@ def test_schema_failure_then_empty_records_empty(kb):
     drafter = Drafter(Scripted())
     source = kb.get('sample-policy')[0]
     mark = drafter.attempt_mark()
-    drafter.draft(source, kb.get('onboarding-checklist')[0])
+    drafter.draft(source, kb.get('onboarding-checklist')[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert drafter.attempt_status(source.id, source.version, mark) == 'empty'
     assert drafter.rejected_only == 0

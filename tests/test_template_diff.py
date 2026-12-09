@@ -1,4 +1,7 @@
 """E8-30-01: synthetic version differences, proposals and reflection."""
+from collection_helpers import synthetic_cutoff
+
+from collection_helpers import SuccessfulCollection
 from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,11 +24,11 @@ def instant(day=11):
 
 
 def doc(id_, version, start, body, items=(), end=None, **extra):
-    return KnowledgeDoc(**(dict(
+    return KnowledgeDoc(**(dict(observed_at="2000-01-01T00:00:00+09:00",
         id=id_, kind='template' if id_ == CHECKLIST_DOC_ID else 'policy', title='Synthetic',
         source='synthetic:source', version=version, effective_from=date(2026, 2, start),
         effective_to=date(2026, 2, end) if end else None, item_ids=items,
-        access_scope='llm_allowed', body=body, path=Path('synthetic.md')) | extra))
+        access_scope='llm_allowed', body=body, path=Path('synthetic.md'), observed_basis='manifest', observed_precision='second', observed_kind='observed') | extra))
 
 
 HEADER = '## Alpha\n| ID | 항목 | 비고 |\n| --- | --- | --- |\n'
@@ -48,7 +51,7 @@ def check(method, item_id=None, **values):
                                   expect_present=None, version=None, text=None) | values))
 
 
-class EmptyCollector:
+class EmptyCollector(SuccessfulCollection):
     def cases(self, as_of):
         return []
 
@@ -186,21 +189,21 @@ def test_reflected_draft_claims_add_and_modify_before_diff_merge():
 def test_new_item_partial_unique_max_and_tie():
     p = next(p for p in build(knowledge(), StubDrafter()).proposals if p.op == 'add')
     p = ChangeProposal.model_validate(p.model_dump() | {'check': check('new_item', keywords=['security', 'missing']).model_dump()})
-    assert check_reflection(p, knowledge(), instant().date()).new_item_id == 'ON-03'
+    assert check_reflection(p, knowledge(), synthetic_cutoff(instant().date())).new_item_id == 'ON-03'
     kb = knowledge()
     new = kb.docs[1].model_copy(update={'body': NEW + '| ON-04 | security other | other |\n', 'item_ids': ('ON-01', 'ON-03', 'ON-04')})
-    result = check_reflection(p, KnowledgeBase((kb.docs[0], new, kb.docs[2])), instant().date())
+    result = check_reflection(p, KnowledgeBase((kb.docs[0], new, kb.docs[2])), synthetic_cutoff(instant().date()))
     assert result.status == '확인 필요' and result.reason == '새 항목 후보가 둘 이상'
 
 
 def test_modify_wrong_field_confirms_unique_source_window_change():
     p = next(p for p in build(knowledge(), StubDrafter()).proposals if p.op == 'modify')
     p = ChangeProposal.model_validate(p.model_dump() | {'check': check('field_contains', 'ON-01', fields={'항목': 'expected title'}).model_dump()})
-    result = check_reflection(p, knowledge(), instant().date())
+    result = check_reflection(p, knowledge(), synthetic_cutoff(instant().date()))
     assert result.status == '반영됨'
     kb = knowledge()
     unrelated = kb.docs[2].model_copy(update={'body': 'unrelated'})
-    result = check_reflection(p, KnowledgeBase((*kb.docs[:2], unrelated)), instant().date())
+    result = check_reflection(p, KnowledgeBase((*kb.docs[:2], unrelated)), synthetic_cutoff(instant().date()))
     assert result.status == '남음'
     assert row_cells(kb.docs[0], 'ON-01')['항목'] == row_cells(kb.docs[1], 'ON-01')['항목']
 
@@ -270,9 +273,9 @@ def test_deleted_only_modify_and_unchanged_bump():
         'check': check('field_contains', 'ON-01', fields={'항목': 'expected title', '비고': 'expected note'}).model_dump()})
     deleted = kb.docs[1].model_copy(update={
         'body': OLD.replace('deprecated legacy restriction', '').replace('| ON-02 | obsolete security requirement | remove |\n', '')})
-    assert check_reflection(p, KnowledgeBase((kb.docs[0], deleted, kb.docs[2])), instant().date()).status == '반영됨'
+    assert check_reflection(p, KnowledgeBase((kb.docs[0], deleted, kb.docs[2])), synthetic_cutoff(instant().date())).status == '반영됨'
     unchanged = kb.docs[1].model_copy(update={'body': OLD})
-    assert check_reflection(p, KnowledgeBase((kb.docs[0], unchanged, kb.docs[2])), instant().date()).status == '남음'
+    assert check_reflection(p, KnowledgeBase((kb.docs[0], unchanged, kb.docs[2])), synthetic_cutoff(instant().date())).status == '남음'
 
 
 def test_review_common_grams_removed_at_ratio_boundary():
@@ -375,7 +378,7 @@ def test_redecision_whole_row_contributes_with_unique_source():
     p = ChangeProposal.model_validate(p.model_dump() | {
         'check': check('field_contains', 'ON-01', fields={'항목': 'expected', 'ID': 'other'}).model_dump()})
     new = kb.docs[1].model_copy(update={'body': NEW.replace('| Setup |', '| zzqq |')})
-    result = check_reflection(p, KnowledgeBase((kb.docs[0], new, kb.docs[2])), instant().date())
+    result = check_reflection(p, KnowledgeBase((kb.docs[0], new, kb.docs[2])), synthetic_cutoff(instant().date()))
     assert result.status == '반영됨'
 
 
@@ -392,14 +395,14 @@ def test_redecision_later_change_outside_source_window_keeps_pending():
     middle = kb.docs[1].model_copy(update={'body': OLD, 'effective_to': date(2026, 2, 15)})
     later = doc(CHECKLIST_DOC_ID, 'v3', 15, NEW, ('ON-01', 'ON-03') + PADDING_ITEMS)
     observed = KnowledgeBase((kb.docs[0], middle, later, kb.docs[2]))
-    assert check_reflection(p, observed, instant(15).date()).status == '남음'
+    assert check_reflection(p, observed, synthetic_cutoff(instant(15).date())).status == '남음'
 
 
 def test_redecision_two_related_sources_do_not_confirm():
     kb = knowledge()
     p = wrong_field_proposal(kb)
     other = doc('another-policy', 'p1', 6, SOURCE)
-    result = check_reflection(p, KnowledgeBase((*kb.docs, other)), instant().date())
+    result = check_reflection(p, KnowledgeBase((*kb.docs, other)), synthetic_cutoff(instant().date()))
     assert result.status == '남음'
 
 
@@ -409,7 +412,7 @@ def test_redecision_matched_source_identity_required():
     # The only related source is another document, not the proposal's source.
     unrelated = kb.docs[2].model_copy(update={'body': 'unrelated'})
     other = doc('another-policy', 'p1', 6, SOURCE)
-    result = check_reflection(p, KnowledgeBase((*kb.docs[:2], unrelated, other)), instant().date())
+    result = check_reflection(p, KnowledgeBase((*kb.docs[:2], unrelated, other)), synthetic_cutoff(instant().date()))
     assert result.status == '남음'
 
 
@@ -417,7 +420,7 @@ def test_review2_baseline_already_new_version_stays_pending():
     kb = knowledge()
     p = wrong_field_proposal(kb)
     p = ChangeProposal.model_validate(p.model_dump() | {'target': p.target.model_dump() | {'version': 'v2'}})
-    assert check_reflection(p, kb, instant().date()).status == '남음'
+    assert check_reflection(p, kb, synthetic_cutoff(instant().date())).status == '남음'
 
 
 @pytest.mark.parametrize('body', [OLD, NEW.replace('revised security requirement', 'unrelated later edit')])
@@ -426,7 +429,7 @@ def test_review2_reverted_or_reedited_row_not_confirmed(body):
     p = wrong_field_proposal(kb)
     middle = kb.docs[1].model_copy(update={'effective_to': date(2026, 2, 15)})
     later = doc(CHECKLIST_DOC_ID, 'v3', 15, body, ('ON-01', 'ON-03') + PADDING_ITEMS)
-    assert check_reflection(p, KnowledgeBase((kb.docs[0], middle, later, kb.docs[2])), instant(15).date()).status == '남음'
+    assert check_reflection(p, KnowledgeBase((kb.docs[0], middle, later, kb.docs[2])), synthetic_cutoff(instant(15).date())).status == '남음'
 
 
 def test_review2_later_version_with_same_row_is_confirmed():
@@ -434,7 +437,7 @@ def test_review2_later_version_with_same_row_is_confirmed():
     p = wrong_field_proposal(kb)
     middle = kb.docs[1].model_copy(update={'effective_to': date(2026, 2, 15)})
     later = doc(CHECKLIST_DOC_ID, 'v3', 15, NEW + '\nOther prose', ('ON-01', 'ON-03') + PADDING_ITEMS)
-    assert check_reflection(p, KnowledgeBase((kb.docs[0], middle, later, kb.docs[2])), instant(15).date()).status == '반영됨'
+    assert check_reflection(p, KnowledgeBase((kb.docs[0], middle, later, kb.docs[2])), synthetic_cutoff(instant(15).date())).status == '반영됨'
 
 
 def test_review2_expiration_after_pair_does_not_change_impacts():
@@ -443,7 +446,7 @@ def test_review2_expiration_after_pair_does_not_change_impacts():
     after = freshness.template_diff_impacts(kb, instant(15))
     assert len(before) == 3 and after == before
     p = wrong_field_proposal(kb)
-    assert check_reflection(p, kb, instant(15).date()).status == '반영됨'
+    assert check_reflection(p, kb, synthetic_cutoff(instant(15).date())).status == '반영됨'
 
 
 def test_review2_common_grams_computed_once_per_immutable_version(monkeypatch):
@@ -479,7 +482,7 @@ def test_new_item_unique_larger_score_wins():
     p = next(p for p in build(kb, StubDrafter()).proposals if p.op == 'add')
     new = kb.docs[1].model_copy(update={
         'body': NEW + '| ON-04 | security unrelated | other |\n', 'item_ids': ('ON-01', 'ON-03', 'ON-04')})
-    assert check_reflection(p, KnowledgeBase((kb.docs[0], new, kb.docs[2])), instant().date()).new_item_id == 'ON-03'
+    assert check_reflection(p, KnowledgeBase((kb.docs[0], new, kb.docs[2])), synthetic_cutoff(instant().date())).new_item_id == 'ON-03'
 
 
 def test_version_summary_excluded_and_diff_display_redacted():

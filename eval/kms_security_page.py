@@ -29,7 +29,7 @@ from recon.notion_live import Observation, fold
 from recon.notion_normalize import (IGNORED_PROPERTIES, PERSON_PROPERTIES,
                                     USED_PROPERTIES, NotionReadError,
                                     _is_junction, validate_properties)
-from recon.retriever import RetrievalQuery
+from recon.retriever import RetrievalQuery, rank_documents
 
 DOC_ID = 'security-training-page'
 ROOT = Path(__file__).resolve().parents[1]
@@ -168,7 +168,7 @@ def _write_snapshot(texts: dict[str, str], folder: Path, at: datetime) -> None:
     try:
         for doc_id, text in texts.items():
             _atomic_text(temporary / (doc_id + '.md'), text)
-        kb = load_knowledge(_select_input(temporary))
+        kb = load_knowledge(_select_input(temporary), observation_times={doc_id: at for doc_id in texts})
         if {doc.id for doc in kb.docs} != set(texts):
             raise ValueError('invalid_snapshot')
         manifest = {'documents': {doc_id: {'observed_at': at.astimezone(KST).isoformat()} for doc_id in texts}}
@@ -191,7 +191,7 @@ def _load_observations(root: Path) -> tuple[Observation, ...]:
         times = [datetime.fromisoformat(meta['observed_at']) for meta in data.values()]
         if not times or any(at.tzinfo is None or at.utcoffset() is None for at in times):
             raise ValueError('invalid_snapshot')
-        kb = load_knowledge(folder)
+        kb = load_knowledge(folder, observation_times={doc_id: datetime.fromisoformat(meta['observed_at']) for doc_id, meta in data.items()})
         if {doc.id for doc in kb.docs} != set(data):
             raise ValueError('invalid_snapshot')
         observations.append(Observation(folder, max(times).astimezone(KST), kb.docs))
@@ -236,7 +236,9 @@ def fixture_hash() -> str:
 
 def _synthetic_text(version) -> str:
     doc_id = version.get('id', DOC_ID)
-    meta = dict(id=doc_id, kind='policy', title='Synthetic security training',
+    meta = dict(observed_at=version['observed_at'], observed_precision='second',
+                observed_basis='manifest', observed_kind='observed',
+                id=doc_id, kind='policy', title='Synthetic security training',
                 source=f'notion:{doc_id}', version=version['version'],
                 effective_from=version['effective_from'], item_ids=[],
                 access_scope=version.get('access_scope', 'llm_allowed'))
@@ -305,8 +307,13 @@ def boundary_cases(snapshots: Path, allow) -> list[CaseResult]:
         refs = tuple(f'{c.doc_id}@{c.version}' for c in result.documents)
         unguarded = ()
         if sid == 'B5':
-            raw = _search(fold(observations), scenario)
-            unguarded = tuple(f'{c.doc_id}@{c.version}' for c in raw.documents)
+            # Counterfactual diagnostic only: show what an effective-date-only
+            # filter would have admitted. Never construct runtime knowledge with
+            # fabricated capture times or disable the real retrieval guard.
+            raw = rank_documents(fold(observations).docs, query, as_of=day,
+                                 purpose='llm', top_k=QUERY_TOP_K)
+            unguarded = tuple(f'{doc.doc_id}@{doc.version}' for doc in raw)
+
         cases.append(CaseResult(sid, day.isoformat(), refs, audit, refs == expected and audit['total'] == 0,
                                 excluded, len(observations) - len(eligible), unguarded,
                                 ('발견' if unguarded else '미발견') if sid == 'B5' else 'N/A', prefilter_audit))

@@ -176,6 +176,7 @@ def _signal_events(events: Sequence[Event], as_of: datetime) -> tuple[Event, ...
 def detect_signals(events: Sequence[Event], kb: KnowledgeBase,
                    as_of: datetime) -> tuple[SignalLink, ...]:
     """공지 채널과 지식 적용일을 연결하며 다대일·일대다 연결은 보류한다."""
+    kb = kb.observable(as_of)
     day = _day(as_of)
     versions = [doc for doc in kb.docs if doc.kind in SIGNAL_KNOWLEDGE_KINDS
                 and doc.effective_from <= day]
@@ -224,6 +225,7 @@ def precommit_confirmed(op: str, item_id: str | None, quote: str | None,
 def unlinked_knowledge(kb: KnowledgeBase, links: Sequence[SignalLink],
                        as_of: datetime, since: date | None = None) -> tuple[KnowledgeDoc, ...]:
     """지정한 적용일 창의 공개 지식 중 확정·모호 이벤트 후보에 없는 판을 고른다."""
+    kb = kb.observable(as_of)
     day = _day(as_of)
     start = since if since is not None else day
     linked_refs = {ref for link in links for ref in link.evidence_refs}
@@ -231,7 +233,7 @@ def unlinked_knowledge(kb: KnowledgeBase, links: Sequence[SignalLink],
     selected = []
     for doc in kb.docs:
         if (doc.kind not in SIGNAL_KNOWLEDGE_KINDS or doc.access_scope != "llm_allowed"
-                or not start <= doc.effective_from <= day or not _effective(doc, day)
+                or not start <= max(doc.effective_from, doc.observed_at.astimezone(KST).date()) <= day or not _effective(doc, day)
                 or _ref(doc) in linked_refs):
             continue
         values = (doc.id, doc.source, str(doc.path), doc.body)
@@ -243,6 +245,7 @@ def unlinked_knowledge(kb: KnowledgeBase, links: Sequence[SignalLink],
 
 def template_changes(kb: KnowledgeBase, as_of: datetime) -> tuple[TemplateChange, ...]:
     """현재 유효 양식과 직전 양식의 항목 집합 및 표 행 바이트를 비교한다."""
+    kb = kb.observable(as_of)
     day = _day(as_of)
     try:
         current = kb.effective(CHECKLIST_DOC_ID, day)
@@ -290,6 +293,7 @@ def _diff_keywords(old: KnowledgeDoc, new: KnowledgeDoc, item: str,
 
 def template_diff_impacts(kb: KnowledgeBase, as_of: datetime) -> tuple[DiffImpact, ...]:
     """관측한 연속 양식 판 차이를 적용일 창의 공개 원본과 대조한다."""
+    kb = kb.observable(as_of)
     day = _day(as_of)
     try:
         versions = [doc for doc in kb.get(CHECKLIST_DOC_ID) if doc.effective_from <= day]
@@ -375,6 +379,7 @@ def _judge_group(group: list[tuple[ImpactCandidate, KnowledgeDoc]],
 def judge_impacts(candidates: Sequence[ImpactCandidate], kb: KnowledgeBase,
                   as_of: datetime) -> tuple[Impact, ...]:
     """유효 KMS 근거를 대상별로 모아 kind 우선순위와 메타데이터로 판정한다."""
+    kb = kb.observable(as_of)
     day = _day(as_of)
     changes = template_changes(kb, as_of)
     groups = defaultdict(list)
@@ -427,8 +432,11 @@ def _retro_state(item: str | None, rule: dict | None, case: Case,
 def retro_targets(impact: Impact, cases: Sequence[Case], rules: dict,
                   kb: KnowledgeBase, as_of: datetime) -> tuple[RetroJudgement, ...]:
     """Collector가 전달한 진행 중 케이스 중 변경 전 시작한 적용 대상만 판정한다."""
+    kb = kb.observable(as_of)
     day = _day(as_of)
-    if impact.candidate.op != "add" or not _effective(impact.knowledge, day):
+    from recon.knowledge import is_observable
+    if (impact.candidate.op != "add" or not _effective(impact.knowledge, day)
+            or not is_observable(impact.knowledge, as_of, allow_replay=kb.allow_replay)):
         return ()
     item = impact.candidate.item_id
     rule = next((r for r in rules.get("items", ()) if r["id"] == item), None)

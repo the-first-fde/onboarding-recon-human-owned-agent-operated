@@ -1,4 +1,5 @@
 """E4-05: tmp_path 합성 지식만 사용하는 후보 검색 검증."""
+from collection_helpers import synthetic_cutoff
 import ast
 from datetime import date, datetime
 from pathlib import Path
@@ -19,12 +20,12 @@ DAY = date(2026, 11, 19)
 def knowledge_factory(tmp_path):
     def build(rows):
         for index, changes in enumerate(rows):
-            meta = {
+            meta = {"observed_at": "2000-01-01T00:00:00+09:00",
                 "id": f"doc-{index}", "kind": "policy", "title": "Synthetic policy",
                 "source": "synthetic/policy.md", "version": "v1",
                 "effective_from": "2026-01-01", "effective_to": None,
                 "item_ids": ["ON-01"], "access_scope": "llm_allowed",
-            } | changes
+            'observed_basis': 'manifest', 'observed_precision': 'second', 'observed_kind': 'observed'} | changes
             body = meta.pop("body", "Synthetic knowledge\n")
             (tmp_path / f"{index}.md").write_text(
                 "---\n" + yaml.safe_dump(meta) + "---\n" + body, encoding="utf-8",
@@ -36,8 +37,8 @@ def knowledge_factory(tmp_path):
 @pytest.fixture
 def versions(knowledge_factory):
     return knowledge_factory([
-        {"id": "checklist", "kind": "template", "version": version,
-         "effective_from": start, "effective_to": end}
+        {"observed_at": "2000-01-01T00:00:00+09:00", "id": "checklist", "kind": "template", "version": version,
+         "effective_from": start, "effective_to": end, 'observed_basis': 'manifest', 'observed_precision': 'second', 'observed_kind': 'observed'}
         for version, start, end in [
             ("v3", "2026-07-01", "2026-09-03"),
             ("v3.1", "2026-09-03", "2026-11-19"),
@@ -55,7 +56,7 @@ def versions(knowledge_factory):
     ("2026-11-19", "v3.2"), ("2027-01-01", "v3.2"),
 ])
 def test_effective_versions(versions, day, expected):
-    result = retrieve(versions, RetrievalQuery(doc_ids=("checklist",)), as_of=date.fromisoformat(day))
+    result = retrieve(versions, RetrievalQuery(doc_ids=("checklist",)), as_of=date.fromisoformat(day), observed_as_of=synthetic_cutoff(date.fromisoformat(day)))
     assert isinstance(result, tuple)
     assert [c.version for c in result] == ([] if expected is None else [expected])
 
@@ -66,7 +67,7 @@ def test_effective_versions(versions, day, expected):
     (DAY, "v3.2", None),
 ])
 def test_candidate_preserves_effective_to_and_kms_ref(versions, day, version, effective_to):
-    candidate, = retrieve(versions, RetrievalQuery(doc_ids=("checklist",)), as_of=day)
+    candidate, = retrieve(versions, RetrievalQuery(doc_ids=("checklist",)), as_of=day, observed_as_of=synthetic_cutoff(day))
     assert candidate.version == version
     assert candidate.effective_to == effective_to
     assert candidate.model_dump()["effective_to"] == effective_to
@@ -80,7 +81,7 @@ def test_scores_metadata_and_provenance(knowledge_factory):
     }, {"id": "irrelevant", "item_ids": [], "kind": "history"}])
     query = RetrievalQuery(item_ids=("ON-01", "ON-02"), doc_ids=("sample",),
                            kinds=("policy",), keywords=("alpha", "beta"))
-    result = retrieve(kb, query, as_of=DAY)
+    result = retrieve(kb, query, as_of=DAY, observed_as_of=synthetic_cutoff(DAY))
     assert len(result) == 1
     assert result[0].model_dump() == {
         "doc_id": "sample", "kind": "policy", "title": "ALPHA beta",
@@ -88,7 +89,7 @@ def test_scores_metadata_and_provenance(knowledge_factory):
         "effective_to": None, "matched_item_ids": ("ON-01", "ON-02"), "score": 16,
         "ref": "kms:sample@v1", "quote": "alpha alpha",
     }
-    assert retrieve(kb, RetrievalQuery(keywords=("missing",)), as_of=DAY) == ()
+    assert retrieve(kb, RetrievalQuery(keywords=("missing",)), as_of=DAY, observed_as_of=synthetic_cutoff(DAY)) == ()
 
 
 @pytest.mark.parametrize("field,value,expected", [
@@ -97,7 +98,7 @@ def test_scores_metadata_and_provenance(knowledge_factory):
     ("kinds", ("template",), ["checklist"]),
 ])
 def test_metadata_only(versions, field, value, expected):
-    result = retrieve(versions, RetrievalQuery(**{field: value}), as_of=DAY)
+    result = retrieve(versions, RetrievalQuery(**{field: value}), as_of=DAY, observed_as_of=synthetic_cutoff(DAY))
     assert [c.doc_id for c in result] == expected
 
 
@@ -108,14 +109,14 @@ def test_order_and_top_k_are_independent_of_input_order(knowledge_factory):
         for kind in reversed(kinds) for id_ in (f"z-{kind}", f"a-{kind}")
     ] + [{"id": "winner", "title": "Alpha Beta", "body": "Beta match\nAlpha match"}])
     query = RetrievalQuery(keywords=("alpha", "beta"))
-    result = retrieve(kb, query, as_of=DAY, top_k=20)
+    result = retrieve(kb, query, as_of=DAY, top_k=20, observed_as_of=synthetic_cutoff(DAY))
     assert [c.doc_id for c in result] == ["winner"] + [
         f"{prefix}-{kind}" for kind in kinds for prefix in ("a", "z")
     ]
     reverse = retrieve(KnowledgeBase(tuple(reversed(kb.docs))),
-                       RetrievalQuery(keywords=("beta", "alpha")), as_of=DAY, top_k=20)
+                       RetrievalQuery(keywords=("beta", "alpha")), as_of=DAY, top_k=20, observed_as_of=synthetic_cutoff(DAY))
     assert reverse == result
-    assert retrieve(kb, query, as_of=DAY, top_k=2) == result[:2]
+    assert retrieve(kb, query, as_of=DAY, top_k=2, observed_as_of=synthetic_cutoff(DAY)) == result[:2]
 
 
 @pytest.mark.parametrize("body,keywords,expected", [
@@ -131,16 +132,16 @@ def test_order_and_top_k_are_independent_of_input_order(knowledge_factory):
 ])
 def test_quote_selection_redaction_and_limit(knowledge_factory, body, keywords, expected):
     kb = knowledge_factory([{"body": body}])
-    candidate, = retrieve(kb, RetrievalQuery(item_ids=("ON-01",), keywords=keywords), as_of=DAY)
+    candidate, = retrieve(kb, RetrievalQuery(item_ids=("ON-01",), keywords=keywords), as_of=DAY, observed_as_of=synthetic_cutoff(DAY))
     assert candidate.quote == expected
     assert len(candidate.quote) <= 60
 
 
 def test_access_scope(versions):
     query = RetrievalQuery(doc_ids=("internal",))
-    assert retrieve(versions, query, as_of=DAY) == ()
-    assert retrieve(versions, query, as_of=DAY, purpose="llm") == ()
-    assert [c.doc_id for c in retrieve(versions, query, as_of=DAY, purpose="code")] == ["internal"]
+    assert retrieve(versions, query, as_of=DAY, observed_as_of=synthetic_cutoff(DAY)) == ()
+    assert retrieve(versions, query, as_of=DAY, purpose="llm", observed_as_of=synthetic_cutoff(DAY)) == ()
+    assert [c.doc_id for c in retrieve(versions, query, as_of=DAY, purpose="code", observed_as_of=synthetic_cutoff(DAY))] == ["internal"]
 
 
 @pytest.mark.parametrize("kind,ts,blocked", [
@@ -156,7 +157,7 @@ def test_access_scope(versions):
 def test_signal_guard(versions, kind, ts, blocked):
     signal = Event(ts=ts, channel="chat", kind=kind, ref="synthetic-event",
                    actor="가상 총무", target="가상 인사", text="가상 입사자 변경 안내")
-    result = retrieve(versions, RetrievalQuery(doc_ids=("checklist",)), as_of=DAY, signal=signal)
+    result = retrieve(versions, RetrievalQuery(doc_ids=("checklist",)), as_of=DAY, signal=signal, observed_as_of=synthetic_cutoff(DAY))
     assert bool(result) is not blocked
 
 
@@ -165,7 +166,7 @@ def test_empty_query_and_invalid_top_k(versions):
         RetrievalQuery()
     for top_k in (0, -1):
         with pytest.raises(ValueError):
-            retrieve(versions, RetrievalQuery(item_ids=("ON-01",)), as_of=DAY, top_k=top_k)
+            retrieve(versions, RetrievalQuery(item_ids=("ON-01",)), as_of=DAY, top_k=top_k, observed_as_of=synthetic_cutoff(DAY))
 
 
 @pytest.mark.parametrize("field", ["keywords", "item_ids", "doc_ids"])
@@ -184,9 +185,9 @@ def test_query_strips_each_value_before_matching(knowledge_factory, field, value
     padded = {"leading": " " + value, "trailing": value + " ", "both": "\t " + value + " \n"}[padding]
     query = RetrievalQuery(**{field: (padded,)})
     assert getattr(query, field) == (value,)
-    expected = retrieve(kb, RetrievalQuery(**{field: (value,)}), as_of=DAY)
+    expected = retrieve(kb, RetrievalQuery(**{field: (value,)}), as_of=DAY, observed_as_of=synthetic_cutoff(DAY))
     assert expected
-    assert retrieve(kb, query, as_of=DAY) == expected
+    assert retrieve(kb, query, as_of=DAY, observed_as_of=synthetic_cutoff(DAY)) == expected
 
 
 @pytest.mark.parametrize("timestamp", [
@@ -196,24 +197,24 @@ def test_query_strips_each_value_before_matching(knowledge_factory, field, value
 def test_retrieve_rejects_datetime_as_of(versions, timestamp, empty_kb):
     kb = KnowledgeBase(()) if empty_kb else versions
     with pytest.raises(ValueError):
-        retrieve(kb, RetrievalQuery(item_ids=("ON-01",)), as_of=datetime.fromisoformat(timestamp))
+        retrieve(kb, RetrievalQuery(item_ids=("ON-01",)), as_of=datetime.fromisoformat(timestamp), observed_as_of=synthetic_cutoff(datetime.fromisoformat(timestamp)))
 
 
 def test_invalid_purpose_is_rejected(versions):
     with pytest.raises(ValueError):
-        retrieve(versions, RetrievalQuery(item_ids=("ON-01",)), as_of=DAY, purpose="invalid")
+        retrieve(versions, RetrievalQuery(item_ids=("ON-01",)), as_of=DAY, purpose="invalid", observed_as_of=synthetic_cutoff(DAY))
 
 
 def test_duplicate_query_item_ids_do_not_duplicate_matches_or_score(versions):
-    result = retrieve(versions, RetrievalQuery(item_ids=("ON-01", "ON-01")), as_of=DAY)
-    assert result == retrieve(versions, RetrievalQuery(item_ids=("ON-01",)), as_of=DAY)
+    result = retrieve(versions, RetrievalQuery(item_ids=("ON-01", "ON-01")), as_of=DAY, observed_as_of=synthetic_cutoff(DAY))
+    assert result == retrieve(versions, RetrievalQuery(item_ids=("ON-01",)), as_of=DAY, observed_as_of=synthetic_cutoff(DAY))
     assert result
     assert all(candidate.matched_item_ids == ("ON-01",) for candidate in result)
 
 
 def test_models_are_frozen_and_candidates_have_no_judgment_fields(versions):
     query = RetrievalQuery(item_ids=("ON-01",))
-    candidate = retrieve(versions, query, as_of=DAY)[0]
+    candidate = retrieve(versions, query, as_of=DAY, observed_as_of=synthetic_cutoff(DAY))[0]
     assert set(Candidate.model_fields) == {
         "doc_id", "kind", "title", "source", "version", "effective_from", "effective_to",
         "matched_item_ids", "score", "ref", "quote",
@@ -231,8 +232,8 @@ def test_retrieval_uses_only_supplied_kb_without_io(versions, monkeypatch, capsy
         pytest.fail("Retrieval must not perform file I/O")
     monkeypatch.setattr("builtins.open", forbidden)
     monkeypatch.setattr(Path, "open", forbidden)
-    assert retrieve(KnowledgeBase(()), RetrievalQuery(item_ids=("ON-01",)), as_of=DAY) == ()
-    assert retrieve(versions, RetrievalQuery(doc_ids=("checklist",)), as_of=DAY)
+    assert retrieve(KnowledgeBase(()), RetrievalQuery(item_ids=("ON-01",)), as_of=DAY, observed_as_of=synthetic_cutoff(DAY)) == ()
+    assert retrieve(versions, RetrievalQuery(doc_ids=("checklist",)), as_of=DAY, observed_as_of=synthetic_cutoff(DAY))
     assert capsys.readouterr() == ("", "") and caplog.text == ""
 
 
@@ -290,7 +291,7 @@ def test_paragraph_scores_filters_provenance_and_quotes(knowledge_factory):
     ])
     query = RetrievalQuery(item_ids=("ON-01", "ON-01"), keywords=("alpha", "ALPHA", "beta"),
                            doc_ids=("target",), kinds=("template",))
-    result = retriever.retrieve_paragraphs(kb, query, as_of=DAY)
+    result = retriever.retrieve_paragraphs(kb, query, as_of=DAY, observed_as_of=synthetic_cutoff(DAY))
     assert [c.score for c in result] == [5, 1]
     assert [c.paragraph for c in result] == ["ON-01", "p2"]
     assert result[0].model_dump() == {
@@ -303,17 +304,17 @@ def test_paragraph_scores_filters_provenance_and_quotes(knowledge_factory):
     }
     assert result[1].quote == ("alpha [가림] " + "가" * 80)[:60]
     assert result[1].matched_item_ids == ()
-    assert retriever.retrieve_paragraphs(kb, query, as_of=DAY, top_k=1) == result[:1]
+    assert retriever.retrieve_paragraphs(kb, query, as_of=DAY, top_k=1, observed_as_of=synthetic_cutoff(DAY)) == result[:1]
     assert retriever.retrieve_paragraphs(
         kb, query, as_of=DAY, exclude_doc_ids=("target",),
-    ) == ()
+    observed_as_of=synthetic_cutoff(DAY)) == ()
     assert retriever.retrieve_paragraphs(
         kb, RetrievalQuery(keywords=("alpha",), doc_ids=("title-only",)), as_of=DAY,
-    ) == ()
+    observed_as_of=synthetic_cutoff(DAY)) == ()
     assert retriever.retrieve_paragraphs(
         kb, RetrievalQuery(keywords=("alpha",), doc_ids=("target",), kinds=("policy",)),
         as_of=DAY,
-    ) == ()
+    observed_as_of=synthetic_cutoff(DAY)) == ()
 
 
 def test_paragraph_sort_is_stable_and_uses_body_order(knowledge_factory):
@@ -322,14 +323,14 @@ def test_paragraph_sort_is_stable_and_uses_body_order(knowledge_factory):
         for kind in reversed(retriever.KIND_PRIORITY) for prefix in ("z-", "a-")
     ] + [{"id": "winner", "body": "alpha beta"}])
     query = RetrievalQuery(keywords=("alpha", "beta"))
-    result = retriever.retrieve_paragraphs(kb, query, as_of=DAY, top_k=50)
+    result = retriever.retrieve_paragraphs(kb, query, as_of=DAY, top_k=50, observed_as_of=synthetic_cutoff(DAY))
     assert [(c.doc_id, c.paragraph) for c in result] == [("winner", "p1")] + [
         (prefix + kind, paragraph) for kind in retriever.KIND_PRIORITY
         for prefix in ("a-", "z-") for paragraph in ("p1", "p2")
     ]
     assert retriever.retrieve_paragraphs(
         KnowledgeBase(tuple(reversed(kb.docs))), query, as_of=DAY, top_k=50,
-    ) == result
+    observed_as_of=synthetic_cutoff(DAY)) == result
 
 
 @pytest.mark.parametrize("day,version", [
@@ -340,14 +341,14 @@ def test_paragraph_sort_is_stable_and_uses_body_order(knowledge_factory):
 def test_paragraph_effective_versions(versions, day, version):
     result = retriever.retrieve_paragraphs(
         versions, RetrievalQuery(keywords=("Synthetic",), doc_ids=("checklist",)), as_of=day,
-    )
+    observed_as_of=synthetic_cutoff(day))
     assert [c.version for c in result] == ([] if version is None else [version])
 
 
 def test_paragraph_access_scope(versions):
     query = RetrievalQuery(keywords=("Synthetic",), doc_ids=("internal",))
-    assert retriever.retrieve_paragraphs(versions, query, as_of=DAY) == ()
-    assert len(retriever.retrieve_paragraphs(versions, query, as_of=DAY, purpose="code")) == 1
+    assert retriever.retrieve_paragraphs(versions, query, as_of=DAY, observed_as_of=synthetic_cutoff(DAY)) == ()
+    assert len(retriever.retrieve_paragraphs(versions, query, as_of=DAY, purpose="code", observed_as_of=synthetic_cutoff(DAY))) == 1
 
 
 def test_extract_keywords_fixed_rules():
@@ -383,7 +384,7 @@ def test_related_source_order_exclusion_and_empty_keywords(knowledge_factory):
         {"id": "target", "body": "alpha\n\nbeta"},
     ])
     source = kb.effective("source", DAY)
-    result = retriever.related_paragraphs(kb, source, as_of=DAY)
+    result = retriever.related_paragraphs(kb, source, as_of=DAY, observed_as_of=synthetic_cutoff(DAY))
     assert [r.source_ref for r in result] == [f"kms:source@new#p{i}" for i in (1, 2, 3)]
     assert result[0].source_quote == "alpha [가림]"
     assert result[1].keywords == () and result[1].candidates == ()
@@ -393,7 +394,7 @@ def test_related_source_order_exclusion_and_empty_keywords(knowledge_factory):
     # Exclusion applies to all versions, even when an older source is supplied.
     assert all(c.doc_id != "source" for r in retriever.related_paragraphs(
         kb, kb.get("source")[0], as_of=DAY,
-    ) for c in r.candidates)
+    observed_as_of=synthetic_cutoff(DAY)) for c in r.candidates)
     with pytest.raises(ValidationError):
         result[0].source_quote = "changed"
     with pytest.raises(ValidationError):
@@ -419,7 +420,7 @@ def test_related_rejects_unsafe_sources(knowledge_factory, changes, reason, purp
     kb = knowledge_factory([{"body": "alpha"}])
     source = kb.docs[0].model_copy(update=changes)
     with pytest.raises(ValueError) as error:
-        retriever.related_paragraphs(kb, source, as_of=DAY, purpose=purpose)
+        retriever.related_paragraphs(kb, source, as_of=DAY, purpose=purpose, observed_as_of=synthetic_cutoff(DAY))
     assert str(error.value) == reason
 
 
@@ -429,7 +430,7 @@ def test_paragraph_search_skips_answer_documents(knowledge_factory, field):
     unsafe = kb.docs[0].model_copy(update={field: "ground_truth/alpha"})
     result = retriever.retrieve_paragraphs(
         KnowledgeBase((unsafe, kb.docs[1])), RetrievalQuery(keywords=("alpha",)), as_of=DAY,
-    )
+    observed_as_of=synthetic_cutoff(DAY))
     assert [c.doc_id for c in result] == [kb.docs[1].id]
 
 
@@ -445,8 +446,8 @@ def test_paragraph_signal_guards(knowledge_factory, kind, ts, blocked):
     signal = Event(ts=ts, channel="chat", kind=kind, ref="synthetic-event")
     assert bool(retriever.retrieve_paragraphs(
         kb, RetrievalQuery(keywords=("alpha",)), as_of=DAY, signal=signal,
-    )) is not blocked
-    assert bool(retriever.related_paragraphs(kb, kb.docs[-1], as_of=DAY, signal=signal)) is not blocked
+    observed_as_of=synthetic_cutoff(DAY))) is not blocked
+    assert bool(retriever.related_paragraphs(kb, kb.docs[-1], as_of=DAY, signal=signal, observed_as_of=synthetic_cutoff(DAY))) is not blocked
 
 
 @pytest.mark.parametrize("overrides", [
@@ -464,7 +465,7 @@ def test_paragraph_apis_reject_invalid_arguments(knowledge_factory, overrides):
 @pytest.mark.parametrize("query", [RetrievalQuery(doc_ids=("sample",)), RetrievalQuery(kinds=("policy",))])
 def test_paragraph_search_requires_item_or_keyword(query):
     with pytest.raises(ValueError):
-        retriever.retrieve_paragraphs(KnowledgeBase(()), query, as_of=DAY)
+        retriever.retrieve_paragraphs(KnowledgeBase(()), query, as_of=DAY, observed_as_of=synthetic_cutoff(DAY))
 
 
 def test_paragraph_apis_do_no_io_or_logging(knowledge_factory, monkeypatch, capsys, caplog):
@@ -473,8 +474,8 @@ def test_paragraph_apis_do_no_io_or_logging(knowledge_factory, monkeypatch, caps
         pytest.fail("Paragraph retrieval must not perform file I/O")
     monkeypatch.setattr("builtins.open", forbidden)
     monkeypatch.setattr(Path, "open", forbidden)
-    assert retriever.related_paragraphs(kb, kb.docs[0], as_of=DAY)
-    assert retriever.retrieve_paragraphs(kb, RetrievalQuery(keywords=("alpha",)), as_of=DAY)
+    assert retriever.related_paragraphs(kb, kb.docs[0], as_of=DAY, observed_as_of=synthetic_cutoff(DAY))
+    assert retriever.retrieve_paragraphs(kb, RetrievalQuery(keywords=("alpha",)), as_of=DAY, observed_as_of=synthetic_cutoff(DAY))
     assert capsys.readouterr() == ("", "") and caplog.text == ""
 
 
@@ -486,10 +487,10 @@ def test_empty_first_table_cell_does_not_use_second_cell_as_anchor(knowledge_fac
 def test_paragraph_item_only_quote_fallback_and_source_quote_limit(knowledge_factory):
     body = "| Item | Text |\n| --- | --- |\n| ON-01 | fake@example.com " + "가" * 80 + " |"
     kb = knowledge_factory([{"id": "source", "body": body}])
-    candidate, = retriever.retrieve_paragraphs(kb, RetrievalQuery(item_ids=("ON-01",)), as_of=DAY)
+    candidate, = retriever.retrieve_paragraphs(kb, RetrievalQuery(item_ids=("ON-01",)), as_of=DAY, observed_as_of=synthetic_cutoff(DAY))
     assert candidate.score == 3
     assert candidate.quote == ("| ON-01 | [가림] " + "가" * 80 + " |")[:60]
-    related, = retriever.related_paragraphs(kb, kb.docs[0], as_of=DAY)
+    related, = retriever.related_paragraphs(kb, kb.docs[0], as_of=DAY, observed_as_of=synthetic_cutoff(DAY))
     assert related.source_quote == candidate.quote
     assert related.candidates == ()
 
@@ -502,7 +503,7 @@ def test_r1_related_keywords_redact_personal_fragments(knowledge_factory):
         {"id": "source", "body": f"alpha {email} {phone}"},
         {"id": "target", "body": "alpha"},
     ])
-    related, = retriever.related_paragraphs(kb, kb.get("source")[0], as_of=DAY)
+    related, = retriever.related_paragraphs(kb, kb.get("source")[0], as_of=DAY, observed_as_of=synthetic_cutoff(DAY))
     assert related.keywords == ("alpha",)
     assert related.candidates
     serialized = related.model_dump_json()
@@ -525,10 +526,10 @@ def test_r1_repeated_item_rows_have_unique_refs(knowledge_factory):
         "| ON-01 | alpha first |\n| ON-01 | alpha second |\n| ON-01 | alpha third |"
     )}])
     assert [p.anchor for p in retriever.split_paragraphs(kb.docs[0])] == ["p1", "ON-01", "p3", "p4"]
-    candidates = retriever.retrieve_paragraphs(kb, RetrievalQuery(keywords=("alpha",)), as_of=DAY)
+    candidates = retriever.retrieve_paragraphs(kb, RetrievalQuery(keywords=("alpha",)), as_of=DAY, observed_as_of=synthetic_cutoff(DAY))
     assert [c.paragraph for c in candidates] == ["ON-01", "p3", "p4"]
     assert len({c.ref for c in candidates}) == 3
-    item_only = retriever.retrieve_paragraphs(kb, RetrievalQuery(item_ids=("ON-01",)), as_of=DAY)
+    item_only = retriever.retrieve_paragraphs(kb, RetrievalQuery(item_ids=("ON-01",)), as_of=DAY, observed_as_of=synthetic_cutoff(DAY))
     assert [c.paragraph for c in item_only] == ["ON-01"]
 
 
@@ -552,6 +553,6 @@ def test_r1_query_keywords_are_casefolded_once(knowledge_factory):
     query = RetrievalQuery(keywords=("alpha",)).model_copy(update={
         "keywords": (CountedKeyword("ALPHA"), CountedKeyword("BETA")),
     })
-    candidates = retriever.retrieve_paragraphs(kb, query, as_of=DAY)
+    candidates = retriever.retrieve_paragraphs(kb, query, as_of=DAY, observed_as_of=synthetic_cutoff(DAY))
     assert [c.score for c in candidates] == [2, 1, 1, 1]
     assert calls == ["ALPHA", "BETA"]

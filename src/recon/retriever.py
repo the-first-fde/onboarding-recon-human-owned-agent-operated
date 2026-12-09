@@ -7,7 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from recon.answer_markers import has_doc_answer_marker
-from recon.knowledge import KnowledgeBase, KnowledgeDoc, KnowledgeKind
+from recon.knowledge import KnowledgeBase, KnowledgeDoc, KnowledgeKind, is_observable
 from recon.mapper import redact
 from recon.models import Event
 
@@ -116,13 +116,23 @@ def _blocked_signal(signal: Event | None, as_of: date) -> bool:
     return timestamp.astimezone(_KST).date() > as_of
 
 
+def _observation_cutoff(day: date, observed_as_of: datetime | None) -> datetime:
+    if observed_as_of is None:
+        raise ValueError('observed_as_of is required for date-based retrieval')
+    if observed_as_of.utcoffset() is None:
+        raise ValueError('observed_as_of must be timezone-aware')
+    if observed_as_of.astimezone(_KST).date() != day:
+        raise ValueError('observed_as_of must match as_of KST date')
+    return observed_as_of
+
+
 def _is_accessible(doc: KnowledgeDoc, as_of: date, purpose: Purpose) -> bool:
-    return _is_effective(doc, as_of) and (
+    return is_effective(doc, as_of) and (
         purpose == "code" or doc.access_scope != "code_only"
     )
 
 
-def _is_effective(doc: KnowledgeDoc, as_of: date) -> bool:
+def is_effective(doc: KnowledgeDoc, as_of: date) -> bool:
     return doc.effective_from <= as_of and (
         doc.effective_to is None or as_of < doc.effective_to
     )
@@ -160,14 +170,21 @@ def retrieve(
     purpose: Purpose = "llm",
     top_k: int = 5,
     signal: Event | None = None,
+    observed_as_of: datetime | None = None,
 ) -> tuple[Candidate, ...]:
     """주어진 지식 집합에서 유효하고 권한이 있는 양수 점수 후보만 반환한다."""
     _validate_inputs(as_of, purpose, top_k)
+    kb = kb.observable(_observation_cutoff(as_of, observed_as_of))
     if _blocked_signal(signal, as_of):
         return ()
 
+    return rank_documents(kb.docs, query, as_of=as_of, purpose=purpose, top_k=top_k)
+
+
+def rank_documents(docs, query: RetrievalQuery, *, as_of: date, purpose: Purpose, top_k: int):
+    """Rank content with applicability/access filters; observation is audited by the caller."""
     candidates = []
-    for doc in kb.docs:
+    for doc in docs:
         if not _is_accessible(doc, as_of, purpose):
             continue
         score = _score(doc, query)
@@ -294,16 +311,25 @@ def retrieve_paragraphs(
     kb: KnowledgeBase, query: RetrievalQuery, *, as_of: date,
     purpose: Purpose = "llm", top_k: int = 5, signal: Event | None = None,
     exclude_doc_ids: tuple[str, ...] = (),
+    observed_as_of: datetime | None = None,
 ) -> tuple[ParagraphCandidate, ...]:
     """유효한 문단을 검색하며 문서 ID와 종류는 필터로만 사용한다."""
     _validate_inputs(as_of, purpose, top_k)
+    kb = kb.observable(_observation_cutoff(as_of, observed_as_of))
     if not query.item_ids and not query.keywords:
         raise ValueError("paragraph query requires item_ids or keywords")
     if _blocked_signal(signal, as_of):
         return ()
+    return rank_paragraphs(kb.docs, query, as_of=as_of, purpose=purpose, top_k=top_k,
+                           exclude_doc_ids=exclude_doc_ids)
+
+
+def rank_paragraphs(docs, query: RetrievalQuery, *, as_of: date, purpose: Purpose,
+                    top_k: int, exclude_doc_ids: tuple[str, ...] = ()):
+    """Shared content ranking for guarded retrieval and explicitly audited diagnostics."""
     words = tuple(dict.fromkeys(word.casefold() for word in query.keywords))
     candidates = []
-    for doc in kb.docs:
+    for doc in docs:
         if not _is_accessible(doc, as_of, purpose) or has_answer_markers(doc):
             continue
         if doc.id in exclude_doc_ids or (query.doc_ids and doc.id not in query.doc_ids):
@@ -332,10 +358,15 @@ def _validate_source(source: KnowledgeDoc, as_of: date) -> None:
 def related_paragraphs(
     kb: KnowledgeBase, source: KnowledgeDoc, *, as_of: date,
     purpose: Purpose = "llm", top_k: int = 5, signal: Event | None = None,
+    observed_as_of: datetime | None = None,
 ) -> tuple[RelatedParagraphs, ...]:
     """변경 원본 문단별로 자신을 제외한 관련 후보를 모은다."""
     _validate_inputs(as_of, purpose, top_k)
+    kb = kb.observable(_observation_cutoff(as_of, observed_as_of))
     _validate_source(source, as_of)
+    if not is_observable(source, _observation_cutoff(as_of, observed_as_of),
+                         allow_replay=kb.allow_replay):
+        raise ValueError('future_knowledge')
     if _blocked_signal(signal, as_of):
         return ()
     results = []
@@ -343,10 +374,14 @@ def related_paragraphs(
         keywords = extract_keywords(redact(paragraph.text))
         candidates = retrieve_paragraphs(
             kb, RetrievalQuery(keywords=keywords), as_of=as_of, purpose=purpose,
-            top_k=top_k, signal=signal, exclude_doc_ids=(source.id,),
+            top_k=top_k, signal=signal, exclude_doc_ids=(source.id,), observed_as_of=observed_as_of,
         ) if keywords else ()
         results.append(RelatedParagraphs(
             source_ref=f"kms:{source.id}@{source.version}#{paragraph.anchor}",
             source_quote=_quote(paragraph.text, keywords), keywords=keywords, candidates=candidates,
         ))
     return tuple(results)
+
+
+# Compatibility for existing callers; diagnostic clients use the public name.
+_is_effective = is_effective

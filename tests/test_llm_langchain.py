@@ -1,4 +1,5 @@
 """Synthetic responses only; network and tracing must stay disabled."""
+from collection_helpers import synthetic_cutoff
 import logging
 import os
 from pathlib import Path
@@ -256,10 +257,10 @@ def test_real_transport_exception_types_and_drafter_semantics(status, error_type
         return module.ChatAnthropic(**options, http_client=http_client())
 
     monkeypatch.setattr(anthropic, "Anthropic", sdk_factory)
-    template = KnowledgeDoc(id="onboarding-checklist", kind="template", title="Synthetic",
+    template = KnowledgeDoc(observed_at="2000-01-01T00:00:00+09:00", id="onboarding-checklist", kind="template", title="Synthetic",
         source="synthetic", version="v1", effective_from=date(2026, 1, 1), item_ids=("ON-01",),
         access_scope="llm_allowed", path=Path("synthetic.md"),
-        body="## Synthetic\n| ID | 항목 |\n| --- | --- |\n| ON-01 | Setup |\n")
+        body="## Synthetic\n| ID | 항목 |\n| --- | --- |\n| ON-01 | Setup |\n", observed_basis='manifest', observed_precision='second', observed_kind='observed')
     source = template.model_copy(update={"id": "sample-policy", "kind": "policy",
                                         "body": "Synthetic policy.", "item_ids": ()})
     pair = [AnthropicDraftClient(model="synthetic"),
@@ -276,7 +277,7 @@ def test_real_transport_exception_types_and_drafter_semantics(status, error_type
         outcomes, failures = [], []
         for client in pair:
             drafter = Drafter(client)
-            outcomes.append(drafter.draft(source, template))
+            outcomes.append(drafter.draft(source, template, as_of=synthetic_cutoff(date(2026,11,23))))
             failures.append(drafter.failures)
         assert outcomes[0] == outcomes[1]
         assert outcomes[0].drafts == () and outcomes[0].attempts == 2

@@ -1,10 +1,13 @@
 """E8-21: 합성 관측만으로 최신화 실행 경계와 기존 엔진 연결을 검증한다."""
+
+from collection_helpers import SuccessfulCollection
 import importlib.util
 import json
 import socket
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+from collection_helpers import write_snapshot_fixture_manifest
 import pytest
 import yaml
 
@@ -43,20 +46,22 @@ def roots(tmp_path, monkeypatch):
     return out / 'snapshots', out / 'runs'
 
 
-def snapshot(root, name, day=10, version='v3.1', start='2026-01-01', title='Old'):
+def snapshot(root, name, day=10, version='v3.1', start='2026-01-01', title='Old', observation_times=None):
     folder = root / name
     folder.mkdir(parents=True)
+    captures = observation_times if observation_times is not None else {
+        doc_id: instant(day) for doc_id in ('onboarding-checklist','sample-policy')}
     for doc_id, kind, v, effective, body, items in [
         ('onboarding-checklist', 'template', version, start,
          f'## Synthetic section\n| ID | 제목 | 담당 |\n| --- | --- | --- |\n| ON-01 | {title} | HR |\n', ['ON-01']),
         ('sample-policy', 'policy', 'v1', '2026-02-10',
          'Synthetic policy requires safer setup and training.\n', ['ON-01']),
     ]:
-        meta = dict(id=doc_id, kind=kind, title='Synthetic', source=f'synthetic/{doc_id}',
+        meta = dict(observed_at=captures[doc_id].isoformat(), id=doc_id, kind=kind, title='Synthetic', source=f'synthetic/{doc_id}',
                     version=v, effective_from=effective, effective_to=None,
-                    item_ids=items, access_scope='llm_allowed')
+                    item_ids=items, access_scope='llm_allowed', observed_basis='manifest', observed_precision='second', observed_kind='observed')
         (folder / f'{doc_id}.md').write_text('---\n' + yaml.safe_dump(meta) + '---\n' + body, encoding='utf-8')
-    manifest = {'documents': {doc_id: {'observed_at': instant(day).isoformat()}
+    manifest = {'documents': {doc_id: {'observed_at': captures[doc_id].isoformat()}
                               for doc_id in ('onboarding-checklist', 'sample-policy')}}
     (folder / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
     return folder
@@ -177,7 +182,8 @@ def test_invalid_snapshots_fail_closed(roots, problem):
 
 
 def test_manifest_max_time_is_kst_and_hidden_folders_are_ignored(roots):
-    folder = snapshot(roots[0], 'first')
+    folder = snapshot(roots[0], 'first', observation_times={
+        'onboarding-checklist':instant(), 'sample-policy':instant(hour=19)})
     (roots[0] / '.partial').mkdir()
     path = folder / 'manifest.json'
     manifest = json.loads(path.read_text(encoding='utf-8'))
@@ -193,7 +199,8 @@ def test_stale_snapshot_preserves_previous_run(roots):
     previous = run(roots, FakeClient())
     content = previous.read_bytes()
     path = folder / 'manifest.json'
-    path.write_text(path.read_text(encoding='utf-8').replace('2026-02-11', '2026-02-10'), encoding='utf-8')
+    documents=json.loads(path.read_text(encoding='utf-8').replace('2026-02-11','2026-02-10'))['documents']
+    write_snapshot_fixture_manifest(folder,documents)
     with pytest.raises(live.LiveRunError, match='stale_snapshot'):
         run(roots)
     assert previous.read_bytes() == content
@@ -223,7 +230,7 @@ def test_no_result_writes_nothing(roots):
     payload = json.loads(manifest.read_text(encoding='utf-8'))
     del payload['documents']['sample-policy']
     manifest.write_text(json.dumps(payload), encoding='utf-8')
-    class EmptyCollector:
+    class EmptyCollector(SuccessfulCollection):
         def cases(self, as_of):
             return []
     assert live.run_live(*roots, EmptyCollector(), {'version': 'synthetic', 'template': 'v3.1'}, None, {}, rules_version='synthetic') is None

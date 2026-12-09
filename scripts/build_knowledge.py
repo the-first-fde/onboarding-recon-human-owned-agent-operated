@@ -28,6 +28,13 @@ DOCUMENT_NAMES = frozenset({
     'ga-procedure_2026-08-27.md',
 })
 REFERENCE_EVIDENCE_VERSIONS = {'ai-security-guide': 'v3.2', 'ga-procedure': 'v3.1'}
+OBSERVATIONS = {
+    ('onboarding-checklist', 'v3'): ('2026-07-01T00:00:00+09:00', 'month', '변경기록 1절 v3 시기'),
+    ('onboarding-checklist', 'v3.1'): ('2026-09-03T00:00:00+09:00', 'day', '노션 수정기록 예시 · 변경기록 2절'),
+    ('onboarding-checklist', 'v3.2'): ('2026-11-19T00:00:00+09:00', 'day', '노션 수정기록 예시 · 흐름표 11-19'),
+    ('ai-security-guide', '2026-11-18'): ('2026-11-18T00:00:00+09:00', 'day', '흐름표 11-18 메일 · 가이드 1부'),
+    ('ga-procedure', '2026-08-27'): ('2026-09-03T00:00:00+09:00', 'day', '흐름표 09-03 대면 전달 · 변경기록 3절'),
+}
 TITLES = {
     'onboarding-checklist': '02 온보딩 체크리스트 양식',
     'ai-security-guide': '00/05 AI 사용과 보안 가이드 · 전사 보안 수칙 공지',
@@ -37,7 +44,8 @@ FIELDS = ('항목ID', '기준일', '항목', '담당', '함께', '조건', '완�
 SUMMARY = '이 판 내용(변경기록 요약)'
 CHANGE_FIELDS = ('날짜', '판', '근거', '항목 ID', '추가/수정', '변경 전', '변경 후')
 META_FIELDS = ('id', 'kind', 'title', 'source', 'version', 'effective_from',
-               'effective_to', 'item_ids', 'access_scope')
+               'effective_to', 'item_ids', 'access_scope', 'observed_at',
+               'observed_basis', 'observed_precision', 'observed_kind')
 
 
 class BuildError(ValueError):
@@ -289,6 +297,12 @@ def render_table(version: ChecklistVersion) -> str:
 
 
 def render_doc(meta: dict, body: str) -> str:
+    try:
+        observed, precision, basis = OBSERVATIONS[(meta['id'], meta['version'])]
+    except KeyError:
+        raise BuildError('observation_metadata_unavailable') from None
+    meta = meta | dict(observed_at=observed, observed_precision=precision, observed_basis=basis,
+                       observed_kind='replay_assumption')
     ordered = {key: meta[key] for key in META_FIELDS}
     return ('---\n' + yaml.safe_dump(ordered, allow_unicode=True, sort_keys=False)
             + '---\n' + body.rstrip() + '\n')
@@ -415,7 +429,7 @@ def build_all(raw: Path) -> dict[str, str]:
         for name, content in docs.items():
             (root / name).write_text(content, encoding='utf-8', newline='\n')
         try:
-            load_knowledge(root)
+            load_knowledge(root, allow_replay=True)
         except KnowledgeError:
             fail(raw, 'validation', 'front_matter')
     return docs
@@ -425,7 +439,11 @@ def checked_output(out: Path) -> Path:
     """출력 경로를 정규화하고 허용 기준 밖의 경로를 쓰기 전에 거부한다."""
     try:
         resolved = out.resolve()
-        if resolved.is_symlink() or not resolved.is_relative_to(OUT_BASE.resolve()):
+        if (any(part.is_symlink() or getattr(part, 'is_junction', lambda: False)()
+                for part in (out.absolute(), *out.absolute().parents)
+                if part == out.absolute() or part.is_relative_to(ROOT.absolute()))
+                or not any(resolved.is_relative_to(base.resolve())
+                           for base in (OUT_BASE, ROOT / 'out'))):
             fail(out, 'output', 'path')
     except (OSError, RuntimeError):
         fail(out, 'output', 'path')

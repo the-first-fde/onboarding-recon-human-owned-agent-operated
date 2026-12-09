@@ -4,6 +4,7 @@ import socket
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 
+from collection_helpers import write_snapshot_fixture_manifest
 import pytest
 import yaml
 
@@ -42,9 +43,9 @@ def inputs(tmp_path, monkeypatch):
             (path / filename).write_text('', encoding='utf-8', newline='\n')
     kb = data / 'knowledge'
     kb.mkdir()
-    meta = dict(id='onboarding-checklist', kind='template', title='Synthetic',
+    meta = dict(observed_at="2000-01-01T00:00:00+09:00", id='onboarding-checklist', kind='template', title='Synthetic',
                 source='synthetic/checklist', version='v3', effective_from='2026-01-01',
-                effective_to=None, item_ids=['ON-01'], access_scope='llm_allowed')
+                effective_to=None, item_ids=['ON-01'], access_scope='llm_allowed', observed_basis='manifest', observed_precision='second', observed_kind='observed')
     (kb / 'template.md').write_text('---\n' + yaml.safe_dump(meta) + '---\n| ON-01 | Synthetic |\n',
                                   encoding='utf-8', newline='\n')
     rules = tmp_path / 'rules'
@@ -116,8 +117,8 @@ def test_snapshots_use_observation_time_and_no_future(inputs, monkeypatch):
         folder.mkdir(parents=True)
         content = (data / 'knowledge' / 'template.md').read_text(encoding='utf-8')
         (folder / 'template.md').write_text(content, encoding='utf-8', newline='\n')
-        (folder / 'manifest.json').write_text(json.dumps({'documents': {'onboarding-checklist': {
-            'observed_at': f'2026-11-{day}T12:30:00+09:00'}}}), encoding='utf-8', newline='\n')
+        write_snapshot_fixture_manifest((folder / 'manifest.json').parent, {'onboarding-checklist': {
+            'observed_at': f'2026-11-{day}T12:30:00+09:00'}})
     observed = []
     def build(*a, **kw):
         observed.append(a[3])
@@ -193,9 +194,9 @@ def test_cache_files_reused_after_new_engine(inputs):
 def test_real_freshness_baseline_and_cache_miss_health(inputs):
     root, data = inputs
     populate_case(root, data)
-    meta = dict(id='sample-policy', kind='policy', title='Synthetic policy', source='synthetic/policy',
+    meta = dict(observed_at="2000-01-01T00:00:00+09:00", id='sample-policy', kind='policy', title='Synthetic policy', source='synthetic/policy',
                 version='v1', effective_from='2026-09-03', effective_to=None, item_ids=['ON-01'],
-                access_scope='llm_allowed')
+                access_scope='llm_allowed', observed_basis='manifest', observed_precision='second', observed_kind='observed')
     (data / 'knowledge' / 'policy.md').write_text('---\n' + yaml.safe_dump(meta) + '---\nSynthetic policy update.\n',
                                                encoding='utf-8', newline='\n')
     engine = ApiEngine(root=root, data_root=data)
@@ -203,9 +204,8 @@ def test_real_freshness_baseline_and_cache_miss_health(inputs):
     folder = make_snapshot(root / 'out', data)
     import shutil
     shutil.copy2(data / 'knowledge' / 'policy.md', folder / 'policy.md')
-    (folder / 'manifest.json').write_text(json.dumps({'documents': {name: {
-        'observed_at': '2026-09-03T18:30:00+09:00'} for name in ('onboarding-checklist', 'sample-policy')}}),
-        encoding='utf-8', newline='\n')
+    write_snapshot_fixture_manifest((folder / 'manifest.json').parent, {name: {
+        'observed_at': '2026-09-03T18:30:00+09:00'} for name in ('onboarding-checklist', 'sample-policy')})
     for runner in ('pipeline', 'baseline'):
         doc = engine.freshness(runner, date(2026, 9, 3))
         FreshnessFile.model_validate(doc.model_dump())
@@ -231,14 +231,13 @@ def test_notion_missing_draft_continues_without_output_or_network(inputs):
     folder.mkdir(parents=True)
     (folder / 'template.md').write_text((data / 'knowledge' / 'template.md').read_text(encoding='utf-8'),
                                        encoding='utf-8', newline='\n')
-    meta = dict(id='sample-policy', kind='policy', title='Synthetic policy', source='synthetic/policy',
+    meta = dict(observed_at="2000-01-01T00:00:00+09:00", id='sample-policy', kind='policy', title='Synthetic policy', source='synthetic/policy',
                 version='v1', effective_from='2026-09-03', effective_to=None, item_ids=['ON-01'],
-                access_scope='llm_allowed')
+                access_scope='llm_allowed', observed_basis='manifest', observed_precision='second', observed_kind='observed')
     (folder / 'policy.md').write_text('---\n' + yaml.safe_dump(meta) + '---\nSynthetic policy update.\n',
                                     encoding='utf-8', newline='\n')
-    (folder / 'manifest.json').write_text(json.dumps({'documents': {name: {
-        'observed_at': '2026-09-03T18:30:00+09:00'} for name in ('onboarding-checklist', 'sample-policy')}}),
-        encoding='utf-8', newline='\n')
+    write_snapshot_fixture_manifest((folder / 'manifest.json').parent, {name: {
+        'observed_at': '2026-09-03T18:30:00+09:00'} for name in ('onboarding-checklist', 'sample-policy')})
     originals = {p: p.read_bytes() for p in root.rglob('*') if p.is_file()}
     for _ in range(2):
         engine = ApiEngine(root=root, data_root=data)

@@ -1,4 +1,7 @@
 """E4-03/04: 합성 fixture와 가짜 클라이언트로만 평가한다."""
+from collection_helpers import synthetic_cutoff
+
+from collection_helpers import SuccessfulCollection
 import inspect
 import json
 import logging
@@ -31,10 +34,10 @@ class Client:
 
 def template_kb():
     """기존 검증용 합성 양식: 모든 테스트 항목이 활성인 첫 판."""
-    return KnowledgeBase((KnowledgeDoc(
+    return KnowledgeBase((KnowledgeDoc(observed_at="2000-01-01T00:00:00+09:00",
         id=CHECKLIST_DOC_ID, kind="template", title="합성 양식", source="synthetic:template",
         version="v3", effective_from="2026-08-01", item_ids=ITEM_ID_RANGE,
-        access_scope="code_only", body="합성 양식 항목 목록", path=Path("synthetic-template.md")),))
+        access_scope="code_only", body="합성 양식 항목 목록", path=Path("synthetic-template.md"), observed_basis='manifest', observed_precision='second', observed_kind='observed'),))
 
 
 @pytest.fixture
@@ -150,7 +153,7 @@ def test_live_gate(monkeypatch):
     assert ev.make_client("live", allow_live=True).model
 
 
-class Collector:
+class Collector(SuccessfulCollection):
     def __init__(self, case, event):
         self.case, self.event = case, event
 
@@ -237,9 +240,9 @@ def test_code_only_and_future_knowledge_stay_out_of_context(inputs, monkeypatch,
     from recon.knowledge import KnowledgeDoc
 
     case, event, rules, _ = inputs
-    base = dict(id="synthetic-policy", kind="policy", title="합성 지식", source="synthetic:policy",
+    base = dict(observed_at="2000-01-01T00:00:00+09:00", id="synthetic-policy", kind="policy", title="합성 지식", source="synthetic:policy",
                 version="v1", effective_from="2026-08-01", item_ids=("ON-24",),
-                access_scope="code_only", body="CODE_ONLY_SENTINEL", path=tmp_path / "policy.md")
+                access_scope="code_only", body="CODE_ONLY_SENTINEL", path=tmp_path / "policy.md", observed_basis='manifest', observed_precision='second', observed_kind='observed')
     code = KnowledgeDoc(**base)
     future = KnowledgeDoc(**(base | {"id": "synthetic-future", "access_scope": "llm_allowed",
                                     "effective_from": "2026-09-03", "body": "FUTURE_SENTINEL"}))
@@ -468,8 +471,8 @@ def test_fake_signal_lookup_uses_single_filtered_evaluation(inputs, monkeypatch)
 def versioned_template_kb():
     from recon.knowledge import CHECKLIST_DOC_ID, KnowledgeDoc
 
-    base = dict(id=CHECKLIST_DOC_ID, kind="template", title="합성 양식", source="synthetic:template",
-                access_scope="code_only", body="합성 양식 항목 목록", path=Path("synthetic-template.md"))
+    base = dict(observed_at="2000-01-01T00:00:00+09:00", id=CHECKLIST_DOC_ID, kind="template", title="합성 양식", source="synthetic:template",
+                access_scope="code_only", body="합성 양식 항목 목록", path=Path("synthetic-template.md"), observed_basis='manifest', observed_precision='second', observed_kind='observed')
     return KnowledgeBase((
         KnowledgeDoc(**base, version="v3", effective_from="2026-08-01", effective_to="2026-09-03",
                      item_ids=("ON-24",)),
@@ -678,7 +681,7 @@ def test_meter_reports_blocking_per_map_without_stale_state(inputs):
     mapper = Mapper(meter, kb, ())
     options = dict(cases=[case], candidates=ev.candidates_for(
         event, case, rules, [event], event.ts, kb=kb).items,
-        history=[], query=RetrievalQuery(item_ids=("ON-24",)), as_of=event.ts.date())
+        history=[], query=RetrievalQuery(item_ids=("ON-24",)), as_of=event.ts.date(), observed_as_of=synthetic_cutoff(event.ts.date()))
     first, blocked = meter.map_with_budget_status(mapper, event, **options)
     assert first.status == "accepted" and blocked is False
     second, blocked = meter.map_with_budget_status(mapper, event, **options)
@@ -701,7 +704,7 @@ def test_meter_distinguishes_retry_denial_from_client_failure(inputs, limit, blo
     outcome, was_blocked = meter.map_with_budget_status(
         mapper, event, cases=[case], candidates=ev.candidates_for(
             event, case, rules, [event], event.ts, kb=kb).items,
-        history=[], query=RetrievalQuery(item_ids=("ON-24",)), as_of=event.ts.date())
+        history=[], query=RetrievalQuery(item_ids=("ON-24",)), as_of=event.ts.date(), observed_as_of=synthetic_cutoff(event.ts.date()))
     assert outcome.status == "rejected"
     assert was_blocked is blocked
     assert meter.total_calls == limit
@@ -799,7 +802,7 @@ def test_r20_evaluation_loads_one_policy_and_passes_same_object(inputs, monkeypa
         return collect_fn(event, policy)
     monkeypatch.setattr(ev, 'candidates_for', candidates)
     monkeypatch.setattr(ev, 'is_collectable', collect)
-    class Collector:
+    class Collector(SuccessfulCollection):
         def cases(self, at): return [case]
         def events(self, *args): return [event, event.model_copy(update={'ref': 'synthetic:prior', 'ts': event.ts - timedelta(hours=1)})]
     ev.run_eval(mapper, Collector(), rules, [], False)
@@ -856,7 +859,7 @@ def test_r25_all_eval_branches_and_cli_outputs_protect_ref(inputs, cli_root, mon
     with caplog.at_level(logging.INFO):
         rows = _r25_protected_rows(mapper, event, case, rules, monkeypatch)
     expected_ref = mapper.map(event, cases=[case], candidates=[], history=[],
-                              query=ev.RetrievalQuery(item_ids=('ON-24',)), as_of=event.ts.date()).event_ref
+                              query=ev.RetrievalQuery(item_ids=('ON-24',)), as_of=event.ts.date(), observed_as_of=synthetic_cutoff(event.ts.date())).event_ref
     assert all(row.event_ref == expected_ref for row in rows)
     assert expected_ref.startswith('ref-unsafe:')
     assert ref not in ''.join(row.model_dump_json() for row in rows) + caplog.text

@@ -140,12 +140,12 @@ def _select_history(
 
 def _knowledge_rows(
     kb: KnowledgeBase, query: RetrievalQuery, event: Event, as_of: date,
-    top_k: int,
+    top_k: int, observed_as_of: datetime,
 ) -> list[dict]:
     # 제외되는 문서도 정답 표지가 있는 입력이면 거부한다.
     for doc in kb.docs:
         _guard_answer_markers(f"{doc.id}@{doc.version}", doc.source)
-    candidates = retrieve(kb, query, as_of=as_of, purpose="llm", top_k=top_k, signal=event)
+    candidates = retrieve(kb, query, as_of=as_of, purpose="llm", top_k=top_k, signal=event, observed_as_of=observed_as_of)
     rows = []
     for candidate in candidates:
         _guard_answer_markers(candidate.ref, candidate.source)
@@ -165,7 +165,7 @@ def build_context(
     *, instructions: str, event: Event, cases: Sequence[Case],
     candidates: Sequence[CandidateItem], kb: KnowledgeBase, query: RetrievalQuery,
     history: Sequence[Event], output_model: type[BaseModel], as_of: date,
-    budget: ContextBudget = ContextBudget(), top_k: int = 5,
+    budget: ContextBudget = ContextBudget(), top_k: int = 5, observed_as_of: datetime | None = None,
 ) -> ContextBundle:
     """권한·시점 제한 → 가림 → 행 단위 압축 → 불변 슬롯을 반환한다.
 
@@ -173,6 +173,8 @@ def build_context(
     S1과 S6은 변경하지 않으며 개인정보 패턴이 있으면 입력을 거부한다.
     history는 호출자가 케이스 범위로 선별한다. case_hint 없는 이벤트는 포함된다.
     """
+    if observed_as_of is None:
+        raise ValueError('observed_as_of is required')
     if type(as_of) is not date:
         raise ContextError("as_of must be a date")
     if not isinstance(top_k, int) or isinstance(top_k, bool) or top_k < 1:
@@ -191,7 +193,7 @@ def build_context(
     if not isinstance(output_model, type) or not issubclass(output_model, BaseModel):
         raise ContextError("output_model must be a Pydantic model")
 
-    knowledge_rows = _knowledge_rows(kb, query, event, as_of, top_k)
+    knowledge_rows = _knowledge_rows(kb, query, event, as_of, top_k, observed_as_of)
     history_rows, history_filtered = _select_history(history, event, cases)
     knowledge, knowledge_dropped = _compress(
         "S3", knowledge_rows, budget.knowledge, oldest=False, empty="후보 없음")

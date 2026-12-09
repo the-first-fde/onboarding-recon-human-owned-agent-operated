@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, time
 from pathlib import Path
 from typing import Literal, get_args
 
@@ -11,7 +11,8 @@ import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError, ValidationInfo, field_validator
 
 from recon.answer_markers import has_doc_answer_marker
-from recon.collectors import template_version_on
+from recon.clock import template_version_on, KST, kst_date, aware
+from recon.snapshot import ObservationAmbiguous
 from recon.models import Case
 
 
@@ -37,6 +38,29 @@ class KnowledgeError(ValueError):
     """경로와 필드만 보고하며 지식 본문을 노출하지 않는 로딩 오류."""
 
 
+def validate_observation(doc: KnowledgeDoc, *, allow_replay: bool) -> None:
+    if doc.observed_kind == 'observed':
+        if doc.observed_precision != 'second':
+            raise KnowledgeError('observation_precision_invalid')
+    elif not allow_replay:
+        raise KnowledgeError('replay_assumption_not_allowed')
+
+
+def is_observable(doc: KnowledgeDoc, as_of: datetime | date, *, allow_replay: bool = False) -> bool:
+    validate_observation(doc, allow_replay=allow_replay)
+    timestamp = aware(as_of) if isinstance(as_of, datetime) else datetime.combine(as_of, time.min, KST)
+    if doc.observed_kind == 'observed' or doc.observed_precision == 'second':
+        return doc.observed_at <= timestamp
+    day = kst_date(timestamp)
+    observed = kst_date(doc.observed_at)
+    if doc.observed_precision == 'day':
+        return observed <= day
+    month, target = (observed.year, observed.month), (day.year, day.month)
+    if target == month:
+        raise ObservationAmbiguous()
+    return target > month
+
+
 def _is_answer_source(source: str) -> bool:
     return has_doc_answer_marker(f"{source}/")
 
@@ -48,7 +72,7 @@ def _check_path(path: Path) -> None:
             raise KnowledgeError(f"{path}: path: data/ground_truth is forbidden")
 
 
-class KnowledgeDoc(BaseModel):
+class KnowledgeContent(BaseModel):
     """지식 한 판. 기간은 [effective_from, effective_to)이며 끝은 열릴 수 있다."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -104,6 +128,41 @@ class KnowledgeDoc(BaseModel):
         return value
 
 
+class KnowledgeDoc(KnowledgeContent):
+    """A version with an explicit, immutable observation timestamp."""
+
+    observed_at: datetime
+    observed_basis: str
+    observed_precision: Literal["second", "day", "month"]
+    observed_kind: Literal["observed", "replay_assumption"]
+
+    @field_validator("observed_at", mode="before")
+    @classmethod
+    def _observation(cls, value):
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        return aware(value)
+
+    @field_validator("observed_basis")
+    @classmethod
+    def _basis(cls, value):
+        if not value.strip():
+            raise ValueError("observation basis required")
+        return value
+
+
+
+def capture_metadata(at: datetime, basis: str) -> dict:
+    """Explicit provenance supplied by an actual capture boundary, never a loader default."""
+    return dict(observed_at=aware(at), observed_basis=basis,
+                observed_precision='second', observed_kind='observed')
+
+
+def with_capture(doc: KnowledgeDoc, at: datetime, basis: str) -> KnowledgeDoc:
+    """Copy a captured edition without mutating its content or applicability."""
+    return doc.model_copy(update=capture_metadata(at, basis))
+
+
 FRONT_MATTER_FIELDS = frozenset(KnowledgeDoc.model_fields) - {"body", "path"}
 
 
@@ -126,7 +185,8 @@ def _split_document(path: Path) -> tuple[dict, str]:
     return metadata, "".join(lines[end + 1:])
 
 
-def parse_knowledge_file(path: Path) -> KnowledgeDoc:
+def parse_knowledge_file(path: Path, *, allow_replay: bool = False,
+                         observation_times: dict[str, datetime] | None = None) -> KnowledgeDoc:
     """front matter를 검증하고 본문을 보존한다. 오류에 본문을 포함하지 않는다."""
     _check_path(path)
     metadata, body = _split_document(path)
@@ -134,8 +194,29 @@ def parse_knowledge_file(path: Path) -> KnowledgeDoc:
     if unknown:
         fields = ", ".join(sorted(str(key) for key in unknown))
         raise KnowledgeError(f"{path}: {fields}: unknown front matter fields")
+    if observation_times is not None:
+        # Existing Notion snapshots carry the real capture time in their manifest.
+        # This is explicit provenance, never an effective-date or clock fallback.
+        try:
+            identifier = metadata.get('id')
+            if not isinstance(identifier, str):
+                raise ValueError
+            injected = capture_metadata(observation_times[identifier], 'manifest')
+            for field, captured in injected.items():
+                if field not in metadata:
+                    continue
+                declared = metadata[field]
+                if field == 'observed_at':
+                    declared = aware(datetime.fromisoformat(declared) if isinstance(declared, str) else declared)
+                if declared != captured:
+                    raise KnowledgeError(f'{path}: {field}: conflicting observation metadata')
+            metadata = metadata | injected
+        except (KeyError, TypeError, ValueError):
+            raise KnowledgeError(f'{path}: observed_at: invalid manifest observation') from None
     try:
-        return KnowledgeDoc(**metadata, body=body, path=path)
+        doc = KnowledgeDoc(**metadata, body=body, path=path)
+        validate_observation(doc, allow_replay=allow_replay)
+        return doc
     except ValidationError as error:
         fields = sorted({str(item["loc"][0]) for item in error.errors(include_input=False)})
         raise KnowledgeError(f"{path}: {', '.join(fields)}: invalid metadata") from None
@@ -146,6 +227,23 @@ class KnowledgeBase:
     """불변 문서 집합. 조회 결과는 항상 명시적인 순서의 tuple이다."""
 
     docs: tuple[KnowledgeDoc, ...]
+    allow_replay: bool = False
+
+    def observable(self, as_of: datetime) -> KnowledgeBase:
+        as_of = aware(as_of)
+        visible = tuple(doc for doc in self.docs if is_observable(doc, as_of, allow_replay=self.allow_replay))
+        visible_keys = {(doc.id, doc.version) for doc in visible}
+        restored = []
+        for doc in visible:
+            hidden_boundary = any(next_doc.id == doc.id and next_doc.effective_from == doc.effective_to
+                                  and (next_doc.id, next_doc.version) not in visible_keys
+                                  for next_doc in self.docs)
+            if hidden_boundary:
+                next_start = min((other.effective_from for other in visible
+                                  if other.id == doc.id and other.effective_from > doc.effective_from), default=None)
+                doc = doc.model_copy(update={'effective_to': next_start})
+            restored.append(doc)
+        return KnowledgeBase(tuple(restored), allow_replay=self.allow_replay)
 
     def get(self, knowledge_id: str) -> tuple[KnowledgeDoc, ...]:
         docs = tuple(sorted(
@@ -196,18 +294,22 @@ def _check_versions(docs: tuple[KnowledgeDoc, ...]) -> None:
         previous[doc.id] = doc
 
 
-def load_knowledge(root: Path) -> KnowledgeBase:
+def load_knowledge(root: Path, *, allow_replay: bool = False,
+                   observation_times: dict[str, datetime] | None = None) -> KnowledgeBase:
     """하위 *.md만 정렬 로드하며 첫 오류에서 전체 로딩을 실패시킨다."""
     _check_path(root)
     paths = sorted(path for path in root.rglob("*.md") if path.is_file())
     for path in paths:
         _check_path(path)
+        if not path.resolve().is_relative_to(root.resolve()):
+            raise KnowledgeError(f'{path}: path: outside knowledge root')
     docs = tuple(sorted(
-        (parse_knowledge_file(path) for path in paths),
+        (parse_knowledge_file(path, allow_replay=allow_replay, observation_times=observation_times)
+         for path in paths),
         key=lambda doc: (doc.id, doc.effective_from, str(doc.path)),
     ))
     _check_versions(docs)
-    return KnowledgeBase(docs)
+    return KnowledgeBase(docs, allow_replay=allow_replay)
 
 
 def active_items(kb: KnowledgeBase, case: Case, day: date) -> frozenset[str]:

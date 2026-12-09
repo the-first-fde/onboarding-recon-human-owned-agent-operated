@@ -1,11 +1,12 @@
 """E4-03/04: 매퍼 출력 평가. fake는 기능 검증이며 실제 LLM 성과가 아니다."""
 from __future__ import annotations
+from recon.clock import KST
 
 import argparse
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 import hashlib
 import json
 import os
@@ -169,7 +170,7 @@ def _map_row(mapper: Mapper, event: Event, case: Case, candidates: Sequence[Cand
         outcome, blocked = meter.map_with_budget_status(
             mapper, event, cases=[case], candidates=candidates, history=history,
             query=RetrievalQuery(item_ids=tuple(c.item_id for c in candidates)),
-            as_of=_timestamp(event).date())
+            as_of=_timestamp(event).date(), observed_as_of=datetime.combine(_timestamp(event).date(), time(18), KST))
     finally:
         meter.dataset = previous_dataset
     result = None if blocked else outcome.result

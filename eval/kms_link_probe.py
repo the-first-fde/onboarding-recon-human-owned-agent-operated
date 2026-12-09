@@ -20,7 +20,8 @@ import yaml
 
 from eval.equivalence import WINDOWS_DEVICES, _no_links
 from recon.judge import KST
-from recon.knowledge import KnowledgeBase, KnowledgeDoc
+from recon.knowledge import KnowledgeBase, KnowledgeDoc, KnowledgeContent, validate_observation, capture_metadata
+from eval.location_retrieval_eval import DiagnosticCorpus
 from recon.notion_live import Observation
 from recon.notion import Allowlist, fetch_pages
 from recon.notion_normalize import NotionFetch, NotionReadError, _is_junction, to_knowledge_text
@@ -128,14 +129,18 @@ def probe(raw: str, *, doc_id: str, allow: Allowlist, kb: KnowledgeBase,
             for i, link in enumerate(extract_link_targets(raw), 1)]
 
 
-def knowledge_from_texts(texts: dict[str, str]) -> KnowledgeBase:
+def knowledge_from_texts(texts: dict[str, str], *, observed_at: datetime | None = None) -> KnowledgeBase:
     """Validate normalized knowledge without writing surviving links to disk."""
     docs = []
     for doc_id, text in texts.items():
         opening, metadata, body = text.split('---\n', 2)
         if opening:
             raise ValueError('invalid_normalized_knowledge')
-        doc = KnowledgeDoc(**yaml.safe_load(metadata), body=body, path=Path(f'{doc_id}.md'))
+        values = yaml.safe_load(metadata)
+        if observed_at is not None:
+            values = capture_metadata(observed_at, 'link probe fetch capture') | values
+        doc = KnowledgeDoc(**values, body=body, path=Path(f'{doc_id}.md'))
+        validate_observation(doc, allow_replay=False)
         if doc.id != doc_id:
             raise ValueError('invalid_normalized_knowledge')
         docs.append(doc)
@@ -191,6 +196,7 @@ def main(argv=None) -> int:
         destination.mkdir(parents=True, exist_ok=True)
         labels, digest, allow = read_link_inputs(args.labels, args.allowlist)
         raw = asyncio.run(fetch_pages(allow))
+        captured_at = datetime.now(KST)
         refs = {e.doc_id: extract_link_targets(raw[e.doc_id]) for e in allow.entries}
         texts, normalization, fetches, metadata_docs = {}, {}, {}, []
         for entry in allow.entries:
@@ -202,13 +208,13 @@ def main(argv=None) -> int:
                 props = fetch.properties
                 # Only identity, permission and validity are needed for link classification.
                 # This metadata view is never used for retrieval or normalization success.
-                metadata_docs.append(KnowledgeDoc(id=entry.doc_id, kind=entry.kind, title=props.title,
+                metadata_docs.append(KnowledgeContent(id=entry.doc_id, kind=entry.kind, title=props.title,
                     source=f'notion:{entry.doc_id}', version=props.version, effective_from=props.effective_from,
                     item_ids=(), access_scope='llm_allowed' if props.access == '읽어도 됨' else 'code_only',
                     body='', path=Path(f'{entry.doc_id}.md')))
             except NotionReadError as error:
                 normalization[entry.doc_id] = {'status': 'invalid_knowledge', 'code': error.code}
-        metadata_kb = KnowledgeBase(tuple(metadata_docs))
+        metadata_kb = DiagnosticCorpus(tuple(metadata_docs))
         classifications = {entry.doc_id: [classify(link, allow, metadata_kb, args.as_of)
                            for link in refs[entry.doc_id]] for entry in allow.entries}
         for entry in allow.entries:
@@ -216,13 +222,13 @@ def main(argv=None) -> int:
                 continue
             try:
                 text = to_knowledge_text(fetches[entry.doc_id], entry)
-                knowledge_from_texts({entry.doc_id: text})
+                knowledge_from_texts({entry.doc_id: text}, observed_at=captured_at)
             except NotionReadError as error:
                 normalization[entry.doc_id] = {'status': 'invalid_knowledge', 'code': error.code}
             else:
                 texts[entry.doc_id] = text
                 normalization[entry.doc_id] = {'status': 'valid', 'code': None}
-        kb = knowledge_from_texts(texts)
+        kb = knowledge_from_texts(texts, observed_at=captured_at)
         rows = [public_row(link, doc_id=entry.doc_id, ordinal=i,
                 classification=classifications[entry.doc_id][i - 1], normalized_text=texts.get(entry.doc_id))
                 for entry in allow.entries for i, link in enumerate(refs[entry.doc_id], 1)]
@@ -237,7 +243,7 @@ def main(argv=None) -> int:
                    'normalization': normalization, 'labels_sha256': digest,
                    'verification': verification_statuses(links=rows, result=result, labels=labels,
                        invalid=invalid, missing=missing, security_finding=security,
-                       after_observation=Observation(Path('in-memory'), datetime.now(KST), kb.docs)),
+                       after_observation=Observation(Path('in-memory'), captured_at, kb.docs)),
                    'status': 'different' if invalid or missing or security else 'equal',
                    'security_finding': security}
         _write_report(destination, payload)

@@ -1,4 +1,7 @@
 """E3-06: 합성 입력 기반 일일 파이프라인 및 조건부 로컬 통합 검증."""
+from collection_helpers import synthetic_cutoff
+
+from collection_helpers import SuccessfulCollection
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -42,7 +45,7 @@ def make_event(ref="mail:done", **fields):
                         ref=ref, title="합성 완료") | fields))
 
 
-class SyntheticCollector:
+class SyntheticCollector(SuccessfulCollection):
     """시간/DM 필터를 일부러 적용하지 않아 파이프라인의 이중 차단을 검증한다."""
 
     def __init__(self, cases=None, events=(), checks=None):
@@ -212,11 +215,11 @@ def version_knowledge(tmp_path):
         ("v3.1", "2026-09-03", "2026-11-19", {"ON-30", "ON-32"}),
         ("v3.2", "2026-11-19", None, set()),
     ]:
-        meta = {"id": "onboarding-checklist", "kind": "template", "title": "Synthetic checklist",
+        meta = {"observed_at": "2000-01-01T00:00:00+09:00", "id": "onboarding-checklist", "kind": "template", "title": "Synthetic checklist",
                 "source": "synthetic/checklist", "version": version, "effective_from": start,
                 "effective_to": end, "item_ids": [f"ON-{n:02d}" for n in range(1, 57)
                                                 if f"ON-{n:02d}" not in omitted],
-                "access_scope": "code_only"}
+                "access_scope": "code_only", 'observed_basis': 'manifest', 'observed_precision': 'second', 'observed_kind': 'observed'}
         (tmp_path / f"{version}.md").write_text(
             "---\n" + yaml.safe_dump(meta) + "---\nSYNTHETIC_PRIVATE_BODY", encoding="utf-8")
     return load_knowledge(tmp_path)
@@ -566,12 +569,12 @@ def candidate_name_knowledge():
         "| ON-01 | 합성 새 요약 | 가상 담당 | 합성 미래 종이배 접기 |\n"
         "| ON-31 | | 가상 담당 | 합성 미래 색연필 정리 |\n",
     )
-    return KnowledgeBase(tuple(KnowledgeDoc(
+    return KnowledgeBase(tuple(KnowledgeDoc(observed_at="2000-01-01T00:00:00+09:00",
         id=CHECKLIST_DOC_ID, kind="template", title="합성 연습 양식",
         source="synthetic:craft", version=version, effective_from=start,
         effective_to=end, item_ids=("ON-01", "ON-02", "ON-03", "ON-04", "ON-31"),
         access_scope="llm_allowed", body=body, path=Path(f"synthetic-{version}.md"),
-    ) for version, start, end, body in (
+    observed_basis='manifest', observed_precision='second', observed_kind='observed') for version, start, end, body in (
         ("v3", "2026-08-01", "2026-09-03", bodies[0]),
         ("v3.1", "2026-09-03", None, bodies[1]),
     )))
@@ -636,7 +639,7 @@ def test_candidate_names_preserve_selection_signals_and_context(candidate_name_k
     bundle = build_context(instructions="합성 매핑 연습", event=event, cases=[case],
                            candidates=selection.items, kb=candidate_name_knowledge,
                            query=RetrievalQuery(item_ids=("ON-31",)), history=[],
-                           output_model=MappingResult, as_of=event.ts.date())
+                           output_model=MappingResult, as_of=event.ts.date(), observed_as_of=synthetic_cutoff(event.ts.date()))
     rendered = "\n".join(bundle.render())
     assert "PC 보안 프로그램 초대 메일" in rendered
     assert "합성 미래" not in rendered

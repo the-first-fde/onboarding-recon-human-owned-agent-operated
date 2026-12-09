@@ -58,7 +58,8 @@ def synthetic_inputs(root: Path) -> tuple[Path, Path]:
     for name, value in {'cases.json': '[]', 'events.jsonl': '', 'distractors.jsonl': '',
                         'checklist.jsonl': ''}.items():
         _text(mock / name, value)
-    template = KnowledgeDoc(id='onboarding-checklist', kind='template', version='v1',
+    template = KnowledgeDoc(observed_at='2000-01-01T00:00:00+09:00',
+        observed_precision='second', observed_basis='declared synthetic capture', observed_kind='observed', id='onboarding-checklist', kind='template', version='v1',
         effective_from=date(2026, 11, 18), title='Synthetic template', source='synthetic',
         item_ids=('ON-01',), access_scope='llm_allowed',
         body='## Synthetic section\n| ID | 항목 | 담당 |\n| --- | --- | --- |\n| ON-01 | Setup | HR |\n',

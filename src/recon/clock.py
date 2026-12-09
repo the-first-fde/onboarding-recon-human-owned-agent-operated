@@ -15,3 +15,20 @@ def kst_date(ts: datetime) -> date:
     if ts.tzinfo is None or ts.utcoffset() is None:
         raise ValueError("시간대가 없는 시각은 날짜로 바꾸지 않는다 (+09:00 을 붙여 주세요)")
     return ts.astimezone(KST).date()
+
+
+def aware(value: datetime) -> datetime:
+    """Validate an actual timestamp and normalize it to KST."""
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError('timezone-aware timestamp required')
+    return value.astimezone(KST)
+
+
+def template_version_on(case, day: date) -> str:
+    """Select the case's applicable template, including the first-history boundary."""
+    history = sorted(case.template_history, key=lambda entry: entry['from'])
+    current = history[0]['version'] if history else case.template_version
+    for entry in history:
+        if date.fromisoformat(entry['from']) <= day:
+            current = entry['version']
+    return current

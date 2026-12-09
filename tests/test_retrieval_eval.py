@@ -1,4 +1,7 @@
 """E4-07: 합성 데이터로 검색 평가·누출 탐지·보고서 경계를 검증한다."""
+from collection_helpers import synthetic_cutoff
+
+from collection_helpers import SuccessfulCollection
 import ast
 import builtins
 import inspect
@@ -400,7 +403,7 @@ def paragraph_fixture(root):
 
 def test_p1_paragraph_refs_resolve_document_and_ground_quotes(tmp_path):
     kb, source, _ = paragraph_fixture(tmp_path)
-    results = evaluation.related_paragraphs(kb, source, as_of=DAY)
+    results = evaluation.related_paragraphs(kb, source, as_of=DAY, observed_as_of=synthetic_cutoff(DAY))
     candidates = tuple(c for row in results for c in row.candidates)
     assert candidates
     assert evaluation.doc_key(candidates[0].ref) == candidates[0].ref.split('#')[0]
@@ -416,7 +419,7 @@ def test_p1_paragraph_refs_resolve_document_and_ground_quotes(tmp_path):
                                   'self', 'quote', 'long_quote', 'source_quote', 'anchor'])
 def test_p1_injected_paragraph_failures_are_detected(tmp_path, kind):
     kb, source, _ = paragraph_fixture(tmp_path)
-    rows = evaluation.related_paragraphs(kb, source, as_of=DAY)
+    rows = evaluation.related_paragraphs(kb, source, as_of=DAY, observed_as_of=synthetic_cutoff(DAY))
     row = rows[0]
     candidate = row.candidates[0]
     if kind in ('code_only', 'invalid_version', 'answer_marker'):
@@ -533,7 +536,7 @@ def test_p1_resume_fixture_has_real_marker(tmp_path):
     kb, source, _ = paragraph_fixture(tmp_path)
     marked = next(d for d in kb.docs if evaluation.answer_marker(d.id, d.source))
     assert 'labels.jsonl' in marked.source
-    results = evaluation.related_paragraphs(kb, source, as_of=DAY)
+    results = evaluation.related_paragraphs(kb, source, as_of=DAY, observed_as_of=synthetic_cutoff(DAY))
     assert all(evaluation.doc_key(c.ref) != f'kms:{marked.id}@{marked.version}'
                for row in results for c in row.candidates)
     assert evaluation.audit_paragraphs(results, kb, source, DAY).leaks.total == 0
@@ -547,7 +550,7 @@ def test_p1_resume_local_source_blocks(tmp_path, monkeypatch, category, unblocke
     source = next(d for d in kb.docs if (d.access_scope == 'code_only'
                   if category == 'code_only' else evaluation.answer_marker(d.id, d.source)))
     # 문서 검색·컨텍스트 대신 문단 일별 루프만 실행하는 합성 collector.
-    class EmptyCollector:
+    class EmptyCollector(SuccessfulCollection):
         def __init__(self, root):
             pass
 
@@ -674,7 +677,7 @@ def test_pr1_local_paragraph_cache_is_reused_and_scoped_to_run(tmp_path, monkeyp
     split, redact = evaluation.split_paragraphs, evaluation.redact
     splits, redactions = [], []
 
-    class EmptyCollector:
+    class EmptyCollector(SuccessfulCollection):
         def __init__(self, root):
             pass
 
@@ -756,7 +759,7 @@ def test_r88_labels_guide_source_is_not_an_answer_marker(tmp_path):
 ])
 def test_r88_candidate_document_markers_and_denominators(tmp_path, field, value, expected):
     kb, source, _ = paragraph_fixture(tmp_path)
-    candidate = evaluation.related_paragraphs(kb, source, as_of=DAY)[0].candidates[0]
+    candidate = evaluation.related_paragraphs(kb, source, as_of=DAY, observed_as_of=synthetic_cutoff(DAY))[0].candidates[0]
     doc = next(doc for doc in kb.docs if doc.id == candidate.doc_id)
     marked = doc.model_copy(update={field: value})
     kb = KnowledgeBase((marked,))
@@ -770,6 +773,6 @@ def test_r88_candidate_document_markers_and_denominators(tmp_path, field, value,
 @pytest.mark.parametrize('field', ['ref', 'source'])
 def test_r88_candidate_string_markers_without_document(tmp_path, field):
     kb, source, _ = paragraph_fixture(tmp_path)
-    candidate = evaluation.related_paragraphs(kb, source, as_of=DAY)[0].candidates[0]
+    candidate = evaluation.related_paragraphs(kb, source, as_of=DAY, observed_as_of=synthetic_cutoff(DAY))[0].candidates[0]
     candidate = candidate.model_copy(update={field: r'synthetic\ground_truth\answers.md'})
     assert evaluation.audit_candidates((candidate,), KnowledgeBase(()), DAY).answer_marker == 1

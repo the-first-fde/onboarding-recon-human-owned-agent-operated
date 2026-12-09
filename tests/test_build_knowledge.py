@@ -90,7 +90,7 @@ def run(raw, out):
 def test_five_documents_metadata_and_active_items(raw, tmp_path):
     out = tmp_path / 'knowledge'
     assert run(raw, out) == 0
-    base = load_knowledge(out)
+    base = load_knowledge(out, allow_replay=True)
     assert len(base.docs) == 5
     versions = base.get('onboarding-checklist')
     assert [doc.version for doc in versions] == ['v3', 'v3.1', 'v3.2']
@@ -118,7 +118,7 @@ def test_five_documents_metadata_and_active_items(raw, tmp_path):
 def test_reverse_history_and_section_boundaries(raw, tmp_path):
     out = tmp_path / 'knowledge'
     assert run(raw, out) == 0
-    base = load_knowledge(out)
+    base = load_knowledge(out, allow_replay=True)
     oldest, middle, latest = base.get('onboarding-checklist')
     assert 'SYNTHETIC_OLDEST' in oldest.body
     assert 'SYNTHETIC_MIDDLE' in middle.body
@@ -202,7 +202,7 @@ def test_plain_procedure_marker_stops_after_table(raw, tmp_path):
                          .replace('### 이후 설명', '합성 뒷부분 설명'), encoding='utf-8')
     out = tmp_path / 'knowledge'
     assert run(raw, out) == 0
-    doc, = load_knowledge(out).get('ga-procedure')
+    doc, = load_knowledge(out, allow_replay=True).get('ga-procedure')
     assert '합성 절차 내용' in doc.body
     assert '합성 뒷부분 설명' not in doc.body
     assert 'SYNTHETIC_PROCEDURE_EXCLUDED' not in doc.body
@@ -213,7 +213,7 @@ def test_loader_validation_failure_preserves_existing_output(raw, tmp_path, monk
     assert run(raw, out) == 0
     before = {path.name: path.read_bytes() for path in out.iterdir()}
 
-    def reject(_root):
+    def reject(_root, *, allow_replay=False):
         raise build.KnowledgeError('SYNTHETIC_SECRET')
 
     monkeypatch.setattr(build, 'load_knowledge', reject)
@@ -250,7 +250,7 @@ def test_cli_entrypoint(raw, tmp_path):
     result = subprocess.run([sys.executable, '-c', bootstrap, str(tmp_path), '--raw', str(raw),
                              '--out', str(tmp_path / 'cli')], capture_output=True, text=True, encoding='utf-8')
     assert result.returncode == 0, result.stderr
-    assert len(load_knowledge(tmp_path / 'cli').docs) == 5
+    assert len(load_knowledge(tmp_path / 'cli', allow_replay=True).docs) == 5
 
 
 SUMMARY_WITH_HISTORY = '''## 1. 판별 요약
@@ -320,7 +320,7 @@ def test_revision1_bold_procedure_paragraph_preserves_inline_body_only(raw, tmp_
     changelog.write_text(text, encoding='utf-8')
     out = tmp_path / 'knowledge'
     assert run(raw, out) == 0
-    doc, = load_knowledge(out).get('ga-procedure')
+    doc, = load_knowledge(out, allow_replay=True).get('ga-procedure')
     assert 'SYNTHETIC_INLINE_PROCEDURE' in doc.body
     assert 'SYNTHETIC_PROCEDURE' in doc.body
     assert '합성 절차 내용' in doc.body
@@ -334,7 +334,7 @@ def test_revision1_dated_guide_heading_preserves_both_parts(raw, tmp_path):
                                   '## 1부. 전사 보안 수칙 (2026-11-18 공지 요지)'), encoding='utf-8')
     out = tmp_path / 'knowledge'
     assert run(raw, out) == 0
-    doc, = load_knowledge(out).get('ai-security-guide')
+    doc, = load_knowledge(out, allow_replay=True).get('ai-security-guide')
     assert 'SYNTHETIC_POLICY' in doc.body
     assert '합성 가이드 세부 내용' in doc.body
     assert 'SYNTHETIC_MEMO' in doc.body
@@ -356,7 +356,7 @@ def test_revision1_combined_described_formats_build_five_documents(raw, tmp_path
                                   '## 1부. 전사 보안 수칙 (2026-11-18 공지 요지)'), encoding='utf-8')
     out = tmp_path / 'knowledge'
     assert run(raw, out) == 0
-    base = load_knowledge(out)
+    base = load_knowledge(out, allow_replay=True)
     assert len(base.docs) == 5
     assert [len(doc.item_ids) for doc in base.get('onboarding-checklist')] == [53, 54, 56]
     assert base.get('ga-procedure')[0].effective_from == date(2026, 8, 27)
@@ -375,7 +375,7 @@ def test_revision2_change_column_and_existing_aliases(raw, tmp_path, column):
         ('ON-04', '추가'), ('ON-05', '추가')]
     out = tmp_path / 'knowledge'
     assert run(raw, out) == 0
-    base = load_knowledge(out)
+    base = load_knowledge(out, allow_replay=True)
     assert len(base.docs) == 5
     assert [len(doc.item_ids) for doc in base.get('onboarding-checklist')] == [53, 54, 56]
 
@@ -388,7 +388,7 @@ def test_revision3_only_changelog_items_have_different_row_bytes(
         raw, tmp_path, older, newer, expected_changed):
     out = tmp_path / 'knowledge'
     assert run(raw, out) == 0
-    docs = {doc.version: doc for doc in load_knowledge(out).get('onboarding-checklist')}
+    docs = {doc.version: doc for doc in load_knowledge(out, allow_replay=True).get('onboarding-checklist')}
 
     def rows_by_id(doc):
         return {line.split(b'|')[1].strip().decode('ascii'): line
@@ -408,7 +408,7 @@ def test_revision3_only_changelog_items_have_different_row_bytes(
 def test_revision3_all_versions_have_summary_column_and_empty_unrestored_cells(raw, tmp_path):
     out = tmp_path / 'knowledge'
     assert run(raw, out) == 0
-    docs = load_knowledge(out).get('onboarding-checklist')
+    docs = load_knowledge(out, allow_replay=True).get('onboarding-checklist')
     expected_header = '| ' + ' | '.join(build.FIELDS + (build.SUMMARY,)) + ' |'
     for doc in docs:
         lines = doc.body.splitlines()

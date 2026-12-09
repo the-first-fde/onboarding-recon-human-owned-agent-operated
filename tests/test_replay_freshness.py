@@ -54,7 +54,7 @@ def test_cli_drafter_modes_use_synthetic_paths_only(tmp_path, kb, monkeypatch, m
     monkeypatch.setattr(module, "ROOT", root)
     monkeypatch.setattr(module, "RULES_PATH", rules_path)
     monkeypatch.setattr(module, "MockCollector", lambda path, **kwargs: SyntheticCollector())
-    monkeypatch.setattr(module, "load_knowledge", lambda path: kb)
+    monkeypatch.setattr(module, "load_knowledge", lambda path, **kwargs: kb)
     client = FakeClient()
     monkeypatch.setattr(module, "AnthropicClient", lambda: client)
     arguments = ["--runner", "baseline", "--from", "2026-02-10", "--to", "2026-02-11",
@@ -140,7 +140,7 @@ def test_r1_freshness_failure_preserves_status_and_previous_result(tmp_path, kb,
 @pytest.mark.parametrize("exception", [ValueError, KnowledgeError])
 def test_r1_load_boundary_warns_without_exception_payload(tmp_path, monkeypatch, caplog, exception):
     from eval import replay as module
-    def broken(path):
+    def broken(path, **kwargs):
         raise exception("PRIVATE LOADER ERROR")
     monkeypatch.setattr(module, "load_knowledge", broken)
     assert module._load_freshness_knowledge(tmp_path) is None
@@ -244,7 +244,7 @@ def test_r2_cli_decisions_resolved_and_confined_to_data(
     monkeypatch.setattr(module, 'ROOT', root)
     monkeypatch.setattr(module, 'RULES_PATH', rules_path)
     monkeypatch.setattr(module, 'MockCollector', lambda path, **kwargs: SyntheticCollector())
-    monkeypatch.setattr(module, '_load_freshness_knowledge', lambda path: None)
+    monkeypatch.setattr(module, '_load_freshness_knowledge', lambda path, **kwargs: None)
     calls = []
     def run(*args, **kwargs):
         calls.append(kwargs['decisions_path'])

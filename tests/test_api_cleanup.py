@@ -3,6 +3,7 @@ import json
 from datetime import datetime
 from pathlib import Path
 
+from collection_helpers import write_snapshot_fixture_manifest
 import pytest
 
 from ui_helpers import APP_TEST_TIMEOUT
@@ -124,18 +125,17 @@ def freshness_engine(engine):
     (folder / 'template.md').write_text('---' + front + '---\n## Synthetic section\n'
         '| ID | 제목 | 담당 |\n| --- | --- | --- |\n| ON-01 | Old | HR |\n',
         encoding='utf-8', newline='\n')
-    meta = dict(id='sample-policy', kind='policy', title='Synthetic', source='synthetic/policy',
+    meta = dict(observed_at="2000-01-01T00:00:00+09:00", id='sample-policy', kind='policy', title='Synthetic', source='synthetic/policy',
                 version='v1', effective_from='2026-09-03', effective_to=None,
-                item_ids=[], access_scope='llm_allowed')
+                item_ids=[], access_scope='llm_allowed', observed_basis='manifest', observed_precision='second', observed_kind='observed')
     (folder / 'policy.md').write_text('---\n' + yaml.safe_dump(meta) + '---\n'
         'Synthetic policy requires safer setup and training.\n', encoding='utf-8', newline='\n')
-    (folder / 'manifest.json').write_text(json.dumps({'documents': {name: {
-        'observed_at': '2026-09-03T18:00:00+09:00'} for name in ('onboarding-checklist', 'sample-policy')}}),
-        encoding='utf-8', newline='\n')
+    write_snapshot_fixture_manifest((folder / 'manifest.json').parent, {name: {
+        'observed_at': '2026-09-03T18:00:00+09:00'} for name in ('onboarding-checklist', 'sample-policy')})
     knowledge = fold(engine._observations())
     policy = knowledge.get('sample-policy')[0]
     template = knowledge.get('onboarding-checklist')[0]
-    system, user = build_draft_context(policy, template, as_of=policy.effective_from)
+    system, user = build_draft_context(policy, template, as_of=policy.observed_at)
     _, drafter = engine.clients('pipeline')
     model = drafter.client.model
     key = hashlib.sha256(json.dumps([model, PROMPT_VERSION, system, user], ensure_ascii=False).encode('utf-8')).hexdigest()
