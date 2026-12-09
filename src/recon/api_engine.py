@@ -574,8 +574,9 @@ class ApiEngine:
         try:
             observations = self._observations()
             if observations:
+                observed_at = max(observation.observed_at for observation in observations).astimezone(KST)
                 live['knowledge_version'] = NOTION_PREFIX + knowledge_version(
-                    fold(observations).observable(datetime.combine(DEFAULT_TO, HEALTH_AT, KST)), DEFAULT_TO)
+                    fold(observations).observable(observed_at), observed_at.date())
         except Exception:
             pass
         self._metadata = standard, live

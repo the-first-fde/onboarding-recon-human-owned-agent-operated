@@ -1026,8 +1026,9 @@ def test_live_client_main_loads_selected_knowledge(inputs, tmp_path, monkeypatch
     select = eq.input_path
     monkeypatch.setattr(eq, "input_path", lambda path: select(knowledge if path == requested else path))
     reads = []
-    def load_selected(path):
+    def load_selected(path, *, allow_replay):
         assert path == knowledge
+        assert allow_replay is False
         reads.append(path)
         return KnowledgeBase((document(id="ga-procedure", kind="policy"),
                               document(id="ai-security-guide", kind="policy"),
@@ -1385,7 +1386,7 @@ def test_fixed_cli_cleans_temporary_work_and_handles_unexpected_errors(inputs, m
 
 def test_live_cli_maps_incomplete_to_exit_three(inputs, monkeypatch, capsys):
     _, knowledge, _, out = inputs
-    monkeypatch.setattr(eq, 'load_knowledge', lambda *args: KnowledgeBase((
+    monkeypatch.setattr(eq, 'load_knowledge', lambda *args, **kwargs: KnowledgeBase((
         document(id='ga-procedure', kind='policy'), document(id='ai-security-guide', kind='policy'),
         document(version='v3'), document(version='v3.1'))))
     monkeypatch.setattr(eq, 'compare_live_clients', lambda *a, **k: {
@@ -1440,7 +1441,7 @@ def test_live_execution_failure_takes_precedence_over_other_pair_difference(inpu
 
 def test_live_cli_import_error_is_safe_and_preserves_previous_report(inputs, monkeypatch, capsys):
     _, knowledge, _, out = inputs
-    monkeypatch.setattr(eq, 'load_knowledge', lambda *args: KnowledgeBase((
+    monkeypatch.setattr(eq, 'load_knowledge', lambda *args, **kwargs: KnowledgeBase((
         document(id='ga-procedure', kind='policy'), document(id='ai-security-guide', kind='policy'),
         document(version='v3'), document(version='v3.1'))))
     def fail(*args, **kwargs):

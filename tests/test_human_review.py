@@ -51,6 +51,7 @@ def test_h1_event_boundary_and_memo_fingerprint(monkeypatch):
     assert all(value == (('synthetic', 'v1'),) for value in selected)
     assert inputs[0][2:] == (event.ts.date(), event.ts)
     changed = old.model_copy(update={'version': 'v2'})
+    mapper.kb = KnowledgeBase((changed,))
     run(instant(), memo, KnowledgeBase((changed,)))
     assert len(inputs) == 3  # Same event, different observed/applicable edition: no reuse.
 
@@ -172,7 +173,7 @@ def test_h4_trace_input_assumption_and_snapshot_capture_are_distinct(tmp_path, m
     assert all(d.observed_kind == 'observed' and d.observed_basis == 'manifest' for d in captured.docs)
 
 
-def test_h3_live_health_obeys_same_default_cutoff(tmp_path, monkeypatch):
+def test_h3_live_health_uses_latest_snapshot_cutoff(tmp_path, monkeypatch):
     from recon import api_engine
     engine = api_engine.ApiEngine(root=tmp_path)
     at = instant(f'{api_engine.DEFAULT_TO}T18:00:00+09:00')
@@ -181,7 +182,7 @@ def test_h3_live_health_obeys_same_default_cutoff(tmp_path, monkeypatch):
     monkeypatch.setattr(engine, '_observations', lambda: (SimpleNamespace(observed_at=at.replace(hour=19)),))
     monkeypatch.setattr(api_engine, 'fold', lambda observations: kb)
     _, live = engine._health_metadata()
-    assert live['knowledge_version'] == api_engine.NOTION_PREFIX
+    assert live['knowledge_version'] == api_engine.NOTION_PREFIX + 'later v1'
 
 
 def test_h4_synthetic_probe_explicit_optin_with_observed_corpus():

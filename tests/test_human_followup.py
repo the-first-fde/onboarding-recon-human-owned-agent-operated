@@ -20,8 +20,10 @@ from test_snapshot_time import document, instant
 def mapping_setup(monkeypatch, kb):
     event = make_event(channel='chat', kind='space_post', actor='가온', text='가온 합성',
                        ts=instant('2026-11-18T12:00:00+09:00'))
-    selection = pipeline.RuleCandidates((CandidateItem(item_id='ON-01', name='Synthetic', owner='HR'),), {})
-    monkeypatch.setattr(pipeline, 'candidates_for', lambda *args, **kwargs: selection)
+    def select(*args, kb, **kwargs):
+        return pipeline.RuleCandidates((CandidateItem(item_id='ON-01',
+            name=' '.join(doc.body for doc in kb.docs), owner='HR'),), {})
+    monkeypatch.setattr(pipeline, 'candidates_for', select)
     class Mapper:
         general_affairs = ()
         def __init__(self): self.kb, self.calls = kb, []

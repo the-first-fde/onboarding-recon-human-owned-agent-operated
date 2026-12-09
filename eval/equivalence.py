@@ -27,7 +27,7 @@ from recon.collectors import MockCollector
 from recon import notion_normalize
 from recon.drafter import CachedClient, DRAFT_MODEL, PROMPT_VERSION, Drafter
 from recon.judge import KST
-from recon.knowledge import KnowledgeBase, load_knowledge
+from recon.knowledge import KnowledgeBase, KnowledgeError, load_knowledge
 from recon.notion import AllowEntry
 from recon.notion_live import (LiveRunError, NOTION_PREFIX, _unlinked_attempts, fold,
                                load_observations, run_live)
@@ -278,6 +278,10 @@ def build_synthetic_snapshots(knowledge_dir: Path, out_root: Path,
             elif via == "snapshot":
                 # Approved auxiliary path: skip B1 only, retain the original body.
                 meta = doc.model_dump(mode="json", exclude={"path", "body", "effective_to"})
+                if doc.observed_kind == 'replay_assumption':
+                    # The offline content is captured here; write_snapshot supplies actual capture metadata.
+                    for field in ('observed_at', 'observed_kind', 'observed_basis', 'observed_precision'):
+                        meta.pop(field)
                 meta.update(source=f"notion:{doc.id}")
                 texts[doc.id] = "---\n" + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False) + "---\n" + doc.body
             else:
@@ -409,7 +413,7 @@ def compare_case(case_id: str, *, mock_dir: Path, knowledge_dir: Path, out_root:
                  snapshots: Path | None = None, baseline: Path | None = None,
                  decisions: Path | None = None, via: str = "mcp",
                  schedule: Sequence[datetime] | None = None, compare_from: int | None = None,
-                 other_inputs: dict | None = None) -> CaseReport:
+                 other_inputs: dict | None = None, allow_replay: bool = False) -> CaseReport:
     out_root = output_path(out_root)
     mock_dir = input_path(mock_dir)
     knowledge_dir = input_path(knowledge_dir)
@@ -434,7 +438,7 @@ def compare_case(case_id: str, *, mock_dir: Path, knowledge_dir: Path, out_root:
         report.status, report.first = "input_mismatch", {"boundary": "inputs", "date": None, "path": diff}
         report.unavailable(BOUNDARIES, "input_mismatch")
         return report
-    kb = load_knowledge(knowledge_dir)
+    kb = load_knowledge(knowledge_dir, allow_replay=allow_replay)
     if not kb.docs:
         raise ValueError("invalid_inputs")
     report.inputs["knowledge"] = {p.name: _file_hash(p) for p in sorted(knowledge_dir.rglob("*.md"))}
@@ -487,7 +491,7 @@ def compare_case(case_id: str, *, mock_dir: Path, knowledge_dir: Path, out_root:
         report.steps.append(step)
         try:
             if case_id != "S6":
-                build_synthetic_snapshots(knowledge_dir, active, [at], via=via)
+                build_synthetic_snapshots(knowledge_dir, active, [at], via=via, allow_replay=allow_replay)
             else:
                 active = snapshots
             live_kb = fold(load_observations(active))
@@ -630,7 +634,7 @@ class _ResponseClient(RecordingClient):
 
 def compare_clients(*, mock_dir: Path, knowledge_dir: Path, out_root: Path,
                     rules_path: Path = ROOT / "rules/evidence_rules.yaml",
-                    schedule: Sequence[datetime] | None = None) -> CaseReport:
+                    schedule: Sequence[datetime] | None = None, allow_replay: bool = False) -> CaseReport:
     from recon.llm_langchain import LangChainDraftClient
 
     out_root = output_path(out_root)
@@ -640,11 +644,11 @@ def compare_clients(*, mock_dir: Path, knowledge_dir: Path, out_root: Path,
     cache = mock_dir / "llm_cache"
     decisions = input_path(mock_dir / "decisions.jsonl", missing_ok=True)
     inputs = input_fingerprints(mock_dir, rules_path, cache, decisions)
-    inputs["knowledge"] = _digest(kms_view(load_knowledge(knowledge_dir)))[:12]
+    inputs["knowledge"] = _digest(kms_view(load_knowledge(knowledge_dir, allow_replay=allow_replay)))[:12]
     report = CaseReport("S1-client", inputs=inputs,
                         boundaries={b: {"status": "not_run", "reason": "not_reached"}
                                     for b in ("B4", "B5", "B7")})
-    kb = load_knowledge(knowledge_dir)
+    kb = load_knowledge(knowledge_dir, allow_replay=allow_replay)
     collector = MockCollector(mock_dir)
     rules = yaml.safe_load(rules_path.read_text(encoding="utf-8"))
     rules_version = f"evidence_rules v{rules['version']} · template {rules['template']}"
@@ -800,6 +804,7 @@ def compare_live_clients(pairs, *, clients=None, max_calls=4) -> dict:
 
 
 def _client_main(args):
+    allow_replay = args.allow_replay_assumptions
     try:
         knowledge_dir = input_path(args.knowledge)
         if not args.live:
@@ -808,7 +813,7 @@ def _client_main(args):
         destination = output_path(args.out or ROOT / "out/e825/client")
         destination.mkdir(parents=True, exist_ok=True)
         if args.live:
-            kb = load_knowledge(knowledge_dir)
+            kb = load_knowledge(knowledge_dir, allow_replay=allow_replay)
             pairs = []
             for source_id, version in (("ga-procedure", "v3"), ("ai-security-guide", "v3.1")):
                 source = kb.get(source_id)[0]
@@ -822,7 +827,7 @@ def _client_main(args):
             with tempfile.TemporaryDirectory(prefix="execution-", dir=destination) as folder:
                 work = output_path(Path(folder))
                 report = compare_clients(mock_dir=mock_dir, knowledge_dir=knowledge_dir,
-                                         rules_path=rules_path, out_root=work).to_dict()
+                                         rules_path=rules_path, out_root=work, allow_replay=allow_replay).to_dict()
             payload = {"mode": "fixed", "cases": [report], "network_calls": 0}
         payload["adapter_transition"] = "not_justified_by_current_live_samples"
         _atomic_text(destination / "report.json", json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
@@ -830,6 +835,9 @@ def _client_main(args):
                      json.dumps(payload, ensure_ascii=False, indent=2) + "\n```\n")
     except FailClosedError as error:
         print(str(error))
+        return 2
+    except KnowledgeError:
+        print("equivalence: knowledge_unavailable")
         return 2
     except Exception:
         print("equivalence: comparison_failed")
@@ -870,6 +878,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--step", choices=["source", "client", "trace"], default="source")
     parser.add_argument("--live", action="store_true")
+    parser.add_argument("--allow-replay-assumptions", action="store_true")
     parser.add_argument("--max-calls", type=int, default=4)
     parser.add_argument("--rules", type=Path, default=ROOT / "rules/evidence_rules.yaml")
     parser.add_argument("--case", choices=["all", "S1", "S2", "S3", "S4", "S5", "S6"], default="all")
@@ -879,6 +888,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out", type=Path)
     parser.add_argument("--via", choices=["mcp", "snapshot"], default="mcp")
     args = parser.parse_args(argv)
+    if args.live and args.allow_replay_assumptions:
+        print("equivalence: invalid_live_mode")
+        return 2
     if args.step == "trace":
         from eval.equivalence_trace import main as trace_main
         return trace_main(args)
@@ -911,7 +923,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             for index, snapshots in enumerate(sources):
                 reports.append(compare_case(case, mock_dir=mock_dir, knowledge_dir=knowledge_dir,
                     out_root=work / f"{case}-{index}", snapshots=snapshots, via=args.via,
-                    baseline=ROOT / "out/e825/replay" if case == "S1" else None).to_dict())
+                    baseline=ROOT / "out/e825/replay" if case == "S1" else None,
+                    allow_replay=args.allow_replay_assumptions).to_dict())
         status, exit_code = _comparison_status(reports, args.via)
         payload = {"via": args.via, "excluded": EXCLUDED_FIELDS, "cases": reports,
                    "status": status, "evidence_role": "auxiliary_diagnostic" if args.via == "snapshot" else "primary_comparison",
@@ -922,6 +935,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         _atomic_text(destination / "report.json", json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         markdown = "# E8-25 입력 소스 비교\n\n```json\n" + json.dumps(payload, ensure_ascii=False, indent=2) + "\n```\n"
         _atomic_text(destination / "report.md", markdown)
+    except KnowledgeError:
+        import sys
+        print("knowledge_unavailable", file=sys.stderr)
+        return 2
     except (ValueError, OSError, TypeError, KeyError) as error:
         import sys
         code = str(error) if str(error) in {"invalid_path", "missing_snapshots_path", "no_observations"} else "comparison_failed"
