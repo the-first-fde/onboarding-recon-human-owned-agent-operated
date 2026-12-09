@@ -43,8 +43,8 @@ v1 이력(BACKLOG E0 ~ E8)과 병합 PR 은 그대로 두고, v2 이슈가 재�
 | 언어 | Python | 3.12 이상 (기준 환경 3.12.4, CI 3.12) | 기존 · E15-08 | — |
 | 도메인 계약 | Pydantic · PyYAML | 2.14.4 · 6.0.4 | 기존 | ADR-004 |
 | API | FastAPI · uvicorn | 0.165.1 · 0.55.0 | 기존 | ADR-008 |
-| DB | PostgreSQL + pgvector (Docker 이미지 `pgvector/pgvector:0.8.7-pg18-trixie`) | PostgreSQL 18 · pgvector 0.8.7 | E11-01 #14 | ADR-010 |
-| DB 접근 | SQLAlchemy · Alembic · psycopg(3) · pgvector(Python) | 2.1.10 · 1.20.1 · 3.3.9 · 0.5.1 | E11-01 · 02 | ADR-010 |
+| DB | PostgreSQL + pgvector (Docker 이미지 `pgvector/pgvector:0.8.7-pg18-trixie`, 루트 `compose.yaml`. CI coverage job 도 같은 compose 파일로 띄운다) | PostgreSQL 18 · pgvector 0.8.7 | E11-01 #14 (도입됨, 실행 · 복구는 `12_local_db.md`) | ADR-010 |
+| DB 접근 | SQLAlchemy · Alembic · psycopg(3, `psycopg[binary]`) · pgvector(Python) — 선택 설치 그룹 `db` | 2.1.10 · 1.20.1 · 3.3.9 · 0.5.1 | E11-01 (설치 · 연결 기반) · 02 (Alembic 골격 · 스키마) | ADR-010 |
 | 워크플로 | LangGraph · langgraph-checkpoint-postgres (+ psycopg-pool 3.2 이상, 체크포인터 의존) | 1.2.25 · 3.2.1 | E13-01 · 02 | ADR-011 |
 | LLM | anthropic · langchain-anthropic (선택) | 2.14.0 · 1.7.13 | 기존 | ADR-004 · 007 |
 | 추적 | LangSmith (선택) | 0.16.5 | 기존 · E15-03 | — |

@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 
-BLOCKED_PATHS = re.compile(r"^(data/(?!README\.md$)(?!.*\.gitkeep$)|out/|\.env$)")
+BLOCKED_PATHS = re.compile(r"^(?:data/(?!README\.md$)(?!.*\.gitkeep$)|out/)|(?:^|/)\.env(?:\.(?!example$)[^/]*)?$|\.(?:dump|sql\.gz|backup)$")
 PATTERNS = {
     "휴대전화": re.compile(r"(?<!\d)01[016789]-?\d{3,4}-?\d{4}(?!\d)"),
     "주민등록번호": re.compile(r"(?<!\d)\d{6}-[1-4]\d{6}(?!\d)"),
@@ -43,7 +43,7 @@ def scan_lines(path: str, lines: list[str]) -> list[str]:
 def staged() -> list[str]:
     problems = []
     for path in git_paths("diff", "--cached", "--name-only", "--diff-filter=AM"):
-        if BLOCKED_PATHS.match(path):
+        if BLOCKED_PATHS.search(path):
             problems.append(f"{path}: data/ · out/ · .env 는 커밋하지 않습니다")
             continue
         diff = git("diff", "--cached", "-U0", "--", path)
@@ -55,7 +55,7 @@ def staged() -> list[str]:
 def all_files() -> list[str]:
     problems = []
     for path in git_paths("ls-files"):
-        if BLOCKED_PATHS.match(path):
+        if BLOCKED_PATHS.search(path):
             problems.append(f"{path}: 추적되면 안 되는 경로")
             continue
         try:

@@ -19,6 +19,11 @@ legacy/
 
 # 비밀
 .env
+.env.*
+!.env.example
+*.dump
+*.sql.gz
+*.backup
 *.key
 credentials*.json
 

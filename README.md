@@ -64,6 +64,7 @@ flowchart LR
 | v2 요구사항 · RTM · 검증 계획 | [`docs/09_requirements_v2.md`](docs/09_requirements_v2.md) |
 | v2 기술 스택 · 기존 구조 조사 | [`docs/10_technology_stack.md`](docs/10_technology_stack.md) |
 | 측정 전 기술 실험 백로그 | [`docs/11_experiments.md`](docs/11_experiments.md) |
+| 로컬 PostgreSQL · pgvector 실행 · 복구 (v2, 선택) | [`docs/12_local_db.md`](docs/12_local_db.md) |
 | 이미 내린 결정과 이유 | [`docs/decisions/`](docs/decisions/) |
 | 폴더 · 파일 규칙 | [`conventions/directory_rules.md`](conventions/directory_rules.md) |
 | 증거 규칙 · 프롬프트 작성법 | [`conventions/agent_authoring.md`](conventions/agent_authoring.md) |
@@ -101,6 +102,8 @@ python -m eval.freshness_score               # 자료 최신화 채점 → out/f
 python scripts/export_schemas.py             # 출력 계약을 바꿨을 때만: schemas/ 다시 만들기
 pip install -e ".[ui]" && streamlit run ui/app.py   # 뷰어: 자료 최신화 · 온보딩 상태 (ui/README.md)
 ```
+
+위 파일 기반 경로는 DB · Docker 없이 돈다. v2 PostgreSQL · pgvector 개발 환경(선택 설치 `.[db]` + `docker compose`)은 [`docs/12_local_db.md`](docs/12_local_db.md) 를 본다.
 
 ## 데이터 주의 (public 레포)
 
