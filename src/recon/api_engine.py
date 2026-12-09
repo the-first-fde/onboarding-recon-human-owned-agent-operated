@@ -19,9 +19,10 @@ from eval.replay import CachedMapClient, DEFAULT_FROM, DEFAULT_TO, days
 from recon import pipeline
 from recon.access import AccessPolicy, FailClosedError, load_access_policy
 from recon.collectors import MockCollector
+from recon.snapshot import CollectionReport, SourceOutcome, CollectionFailed, ObservationAmbiguous, require_collection
 from recon.drafter import CachedClient, DRAFT_MODEL, Drafter
 from recon.judge import KST
-from recon.knowledge import KnowledgeBase, load_knowledge
+from recon.knowledge import with_capture, KnowledgeBase, load_knowledge
 from recon.mapper import Mapper
 from recon.notion_live import NOTION_PREFIX, Observation, fold
 from recon.output import FreshnessFile, StatusFile
@@ -29,6 +30,7 @@ from recon.proposals import build_freshness, knowledge_version
 from recon.reflection import DEFAULT_DECISIONS, load_decisions
 
 ROOT = Path(__file__).resolve().parents[2]
+HEALTH_AT = time(18)
 INPUT_FOLDERS = ('mock_notion', 'mock_normal_notion')
 RUNNERS = {name: (name, INPUT_FOLDERS) for name in ('pipeline', 'baseline')}
 
@@ -155,6 +157,18 @@ class _CombinedCollector:
     def __init__(self, collectors):
         self.collectors = tuple(collectors)
 
+    def report(self, as_of):
+        reports = [require_collection(collector, as_of, collector.policy) for collector in self.collectors]
+        grouped = {}
+        for report in reports:
+            for item in report.outcomes:
+                previous = grouped.get(item.source)
+                if previous is not None and previous.status != item.status:
+                    raise CollectionFailed()
+                grouped[item.source] = SourceOutcome(item.source, item.status, as_of,
+                    item.count + (previous.count if previous is not None else 0))
+        return CollectionReport(as_of, tuple(grouped[key] for key in sorted(grouped)))
+
     def _sources(self, as_of):
         sources = {}
         cases = []
@@ -247,8 +261,14 @@ class ApiEngine:
         _safe_tree(mock, self.data_root)
         if not all((mock / name).is_file() for name in
                    ('cases.json', 'events.jsonl', 'distractors.jsonl', 'checklist.jsonl')):
-            raise ApiError(503, '새로고침 · 입력 생성 명령 필요')
-        return MockCollector(mock, policy=policy), self._rules()
+            raise CollectionFailed()
+        try:
+            collector = MockCollector(mock, policy=policy)
+        except PermissionError:
+            raise CollectionFailed('access_denied') from None
+        except (OSError, ValueError, TypeError):
+            raise CollectionFailed() from None
+        return collector, self._rules()
 
     def _rules(self):
         path = self.root / 'rules' / 'evidence_rules.yaml'
@@ -262,7 +282,7 @@ class ApiEngine:
         _safe_tree(path, self.data_root)
         if not path.is_dir():
             raise ApiError(503, '새로고침 · 입력 생성 명령 필요')
-        kb = load_knowledge(path)
+        kb = load_knowledge(path, allow_replay=True)
         if not kb.docs:
             raise ApiError(503, '새로고침 · 입력 생성 명령 필요')
         return kb
@@ -290,6 +310,7 @@ class ApiEngine:
         prev, memo = None, {}
         for day in days(DEFAULT_FROM, DEFAULT_TO):
             as_of = datetime.combine(day, time(18), tzinfo=KST)
+            require_collection(collector, as_of, policy)
             if RUNNERS[runner][0] == 'baseline':
                 current = baseline.run(collector, rules, as_of, prev=prev)
             else:
@@ -314,7 +335,7 @@ class ApiEngine:
     def _record_version(self, runner: str, kind: str, doc, kb=None):
         version = {'rules_version': doc.rules_version, 'as_of': doc.as_of.isoformat(),
                    'knowledge_version': (doc.knowledge_version if kind == 'freshness'
-                                         else knowledge_version(kb, doc.as_of.date()) if kb else None)}
+                                         else knowledge_version(kb.observable(doc.as_of), doc.as_of.astimezone(KST).date()) if kb else None)}
         self._versions[runner] = dict(self._versions.get(runner, {}), **{kind: version})
 
     def status(self, runner: str = 'pipeline', day=None) -> StatusFile:
@@ -326,6 +347,9 @@ class ApiEngine:
                 result = self._group_status(runner, day, policy)
                 self._record_version(runner, 'status', result, self._knowledge_by_runner.get(runner))
                 return result.model_copy(deep=True)
+        except (CollectionFailed, ObservationAmbiguous) as error:
+            log_failure(error, runner, 'status')
+            raise ApiError(503, error.code) from None
         except ApiError as error:
             log_failure(error, runner, 'status')
             raise
@@ -368,10 +392,13 @@ class ApiEngine:
             times = [datetime.fromisoformat(item['observed_at']) for item in documents.values()]
             if any(t.tzinfo is None or t.utcoffset() is None for t in times):
                 raise ValueError('invalid_snapshot')
-            kb = load_knowledge(folder)
-            if not kb.docs or {doc.id for doc in kb.docs} != set(documents):
+            kb = load_knowledge(folder, observation_times={
+                key: datetime.fromisoformat(value['observed_at'])
+                for key, value in documents.items()})
+            docs = tuple(with_capture(doc, datetime.fromisoformat(documents[doc.id]['observed_at']), 'manifest') for doc in kb.docs)
+            if len(kb.docs) != len(documents) or {doc.id for doc in kb.docs} != set(documents):
                 raise ValueError('invalid_snapshot')
-            observations.append(Observation(folder, max(t.astimezone(KST) for t in times), kb.docs))
+            observations.append(Observation(folder, max(t.astimezone(KST) for t in times), docs))
         if not observations:
             raise ApiError(503, '새로고침 · 입력 생성 명령 필요')
         return tuple(sorted(observations, key=lambda o: (o.observed_at, o.folder.name)))
@@ -425,6 +452,7 @@ class ApiEngine:
                 if as_of in cached:
                     prev, last_run = cached[as_of], as_of.date()
                     continue
+                require_collection(collector, as_of, policy)
                 kb = fold(selected[:index + 1])
                 if last_run is None:
                     earliest = min((d.effective_from for d in kb.docs
@@ -457,6 +485,9 @@ class ApiEngine:
                     raise ApiError(404, '최신화 결과 없음')
                 self._record_version(runner, 'freshness', result)
                 return result.model_copy(deep=True)
+        except (CollectionFailed, ObservationAmbiguous) as error:
+            log_failure(error, runner, 'freshness')
+            raise ApiError(503, error.code) from None
         except ApiError as error:
             log_failure(error, runner, 'freshness')
             raise
@@ -535,14 +566,17 @@ class ApiEngine:
         except Exception:
             pass
         try:
-            standard['knowledge_version'] = knowledge_version(self._knowledge(), DEFAULT_TO)
+            standard['knowledge_version'] = knowledge_version(
+                self._knowledge().observable(datetime.combine(DEFAULT_TO, HEALTH_AT, KST)), DEFAULT_TO)
         except Exception:
             pass
         live = dict(standard, knowledge_version=None)
         try:
             observations = self._observations()
-            live['knowledge_version'] = NOTION_PREFIX + knowledge_version(
-                fold(observations), max(observations, key=lambda o: o.observed_at).observed_at.date())
+            if observations:
+                observed_at = max(observation.observed_at for observation in observations).astimezone(KST)
+                live['knowledge_version'] = NOTION_PREFIX + knowledge_version(
+                    fold(observations).observable(observed_at), observed_at.date())
         except Exception:
             pass
         self._metadata = standard, live

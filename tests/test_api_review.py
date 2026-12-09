@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from threading import Event
 
+from collection_helpers import write_snapshot_fixture_manifest
 import pytest
 from fastapi.testclient import TestClient
 
@@ -155,8 +156,8 @@ def make_snapshot(out, data, name='first', day=3):
     folder = out / 'notion' / 'snapshots' / name
     folder.mkdir(parents=True)
     shutil.copy2(data / 'knowledge' / 'template.md', folder / 'template.md')
-    (folder / 'manifest.json').write_text(json.dumps({'documents': {'onboarding-checklist': {
-        'observed_at': f'2026-09-{day:02}T12:30:00+09:00'}}}), encoding='utf-8', newline='\n')
+    write_snapshot_fixture_manifest((folder / 'manifest.json').parent, {'onboarding-checklist': {
+        'observed_at': f'2026-09-{day:02}T12:30:00+09:00'}})
     return folder
 
 

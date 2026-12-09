@@ -28,7 +28,7 @@ def test_routes_and_missing_inputs(tmp_path):
     assert [r['name'] for r in runners] == ['pipeline', 'baseline']
     response = client.get('/api/status', params={'runner': 'pipeline', 'date': '2026-09-01'})
     assert response.status_code == 503
-    assert '입력 생성' in response.json()['detail']
+    assert 'collection_failed' == response.json()['detail']
     assert tmp_path.as_posix() not in response.text
     assert client.get('/api/health').status_code == 200
 

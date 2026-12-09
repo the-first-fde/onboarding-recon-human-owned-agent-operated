@@ -107,7 +107,7 @@ def test_missing_input_gives_503_and_unavailable_listing(engine, folder):
     info = next(r for r in client.get('/api/runners').json() if r['name'] == GROUP)
     assert not info['available']
     response = client.get('/api/status', params={'runner': GROUP, 'date': DAY.isoformat()})
-    assert response.status_code == 503 and '새로고침' in response.json()['detail']
+    assert response.status_code == 503 and 'collection_failed' == response.json()['detail']
     assert 'cases' not in response.json() and engine.root.as_posix() not in response.text
     # Inspect the private cache because an HTTP error alone cannot rule out a partial cache entry.
     assert DAY not in engine._status.get((GROUP, engine._policy().allowed), {})

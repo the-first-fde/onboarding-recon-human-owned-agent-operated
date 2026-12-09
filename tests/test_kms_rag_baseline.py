@@ -1,7 +1,7 @@
 """E8-26 guarantees, using synthetic knowledge and local files only."""
 import json
 import subprocess
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import pytest
@@ -27,7 +27,8 @@ def out(tmp_path, monkeypatch):
 
 
 def doc(**changes):
-    values = dict(id="onboarding-checklist", kind="template", title="Synthetic",
+    values = dict(observed_at="2000-01-01T00:00:00+09:00", observed_precision="second",
+                  observed_basis="declared synthetic capture", observed_kind="observed", id="onboarding-checklist", kind="template", title="Synthetic",
                   source="notion:onboarding-checklist", version="v3.2",
                   effective_from=date(2026, 11, 19), item_ids=("ON-30", "ON-32"),
                   access_scope="llm_allowed", path=Path("synthetic.md"),
@@ -477,8 +478,8 @@ def test_link_stage_uses_observed_raw_to_normalized_loss(monkeypatch):
     text = to_knowledge_text(NotionFetch.from_response(raw, doc().id), entry)
     losses = {f'{doc().id}@{doc().version}': b.link_loss_count(raw, text)}
     assert losses == {f'{doc().id}@{doc().version}': 1}
-    a = knowledge_from_texts({doc().id: text})
-    n = knowledge_from_texts({doc().id: text})
+    a = knowledge_from_texts({doc().id: text}, observed_at=datetime.fromisoformat('2000-01-01T00:00:00+09:00'))
+    n = knowledge_from_texts({doc().id: text}, observed_at=datetime.fromisoformat('2000-01-01T00:00:00+09:00'))
     original = b.retrieve
     def filtered(knowledge, query, **kwargs):
         return () if knowledge is n else original(knowledge, query, **kwargs)
@@ -496,7 +497,7 @@ def test_synthetic_records_link_loss_evidence(out):
     from recon.notion_normalize import NotionFetch, to_knowledge_text
     entry = AllowEntry(doc_id=doc().id, kind='template', page_id='00000000-0000-0000-0000-000000000001')
     text = to_knowledge_text(NotionFetch.from_response(b.mcp_fixture(doc(), entry), doc().id), entry)
-    source = knowledge_from_texts({doc().id: text}).docs[0]
+    source = knowledge_from_texts({doc().id: text}, observed_at=datetime.fromisoformat('2000-01-01T00:00:00+09:00')).docs[0]
     source = source.model_copy(update={'body': source.body + '<mention-page id="00000000-0000-0000-0000-000000000002"/>'})
     *_, losses = b._synthetic(kb(source), out)
     assert losses == {f'{doc().id}@{doc().version}': 1}
@@ -702,7 +703,7 @@ def test_rv126_live_uses_side_boundaries_and_reports_source_divergence(out, tmp_
         return '---\n' + yaml.safe_dump(d.model_dump(mode='json', exclude={'body', 'path'})) + '---\n' + d.body
     (knowledge / 'old.md').write_text(text(old), encoding='utf-8')
     source = out / 'snapshots'
-    write_snapshot({old.id: text(old.model_copy(update={'effective_to': None}))}, source / 'observation', datetime(2026, 12, 3, 9, tzinfo=KST))
+    write_snapshot({old.id: text(old.model_copy(update={'effective_to': None}))}, source / 'observation', datetime(2026, 11, 23, 9, tzinfo=KST))
     code = b.main(['--side', 'live', '--snapshots', str(source / 'observation'), '--knowledge', str(knowledge), '--labels', str(labels), '--out', str(out / 'rv126-live')])
     assert code == 1
     report = json.loads((out / 'rv126-live/report.json').read_text(encoding='utf-8'))
@@ -817,7 +818,7 @@ def test_rv126f_diagnostic_stdout_explains_result_and_exit(out, tmp_path, capsys
     from recon.judge import KST
     from recon.notion_normalize import write_snapshot
     knowledge, labels = inputs(out, tmp_path)
-    snapshot = write_snapshot({doc().id: (knowledge / 'doc.md').read_text(encoding='utf-8')}, out / 'observation', datetime(2026, 12, 3, 9, tzinfo=KST))
+    snapshot = write_snapshot({doc().id: (knowledge / 'doc.md').read_text(encoding='utf-8')}, out / 'observation', datetime(2026, 11, 23, 9, tzinfo=KST))
     assert b.main(['--side', 'live', '--snapshots', str(snapshot), '--knowledge', str(knowledge), '--labels', str(labels), '--out', str(out / 'diagnostic')]) == 1
     stdout = capsys.readouterr().out
     assert 'diagnostic' in stdout and 'comparison_result=different' in stdout and 'exit_code=1' in stdout

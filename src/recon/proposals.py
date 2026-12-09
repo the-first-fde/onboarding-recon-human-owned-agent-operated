@@ -14,7 +14,8 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 
 from recon.access import AccessPolicy, default_access_policy
 from recon.answer_markers import has_doc_answer_marker
-from recon.collectors import is_collectable
+from recon.collectors import PolicyCollector, is_collectable
+from recon.snapshot import require_collection
 from recon.context import ContextError
 from recon.drafter import (
     TITLE_FIELD, VERSION_SUMMARY_FIELD, Drafter, DraftItem, row_cells, template_rows,
@@ -162,14 +163,26 @@ def _proposal(signal, draft, impact, template, cases, rules, kb, as_of, anchor):
                               observed=None, new_item_id=None, reason=None, decision=None))
 
 
+def _draft_template(kb: KnowledgeBase, source: KnowledgeDoc, as_of: datetime) -> KnowledgeDoc:
+    """Draft against the source's effective-day edition, observed by execution time."""
+    visible = kb.observable(as_of)
+    if not any((doc.id, doc.version) == (source.id, source.version) for doc in visible.docs) or source.effective_from > as_of.astimezone(KST).date():
+        raise KnowledgeError('proposal_source_unavailable')
+    template = visible.effective('onboarding-checklist', source.effective_from)
+    if template.access_scope != 'llm_allowed':
+        raise KnowledgeError('proposal_template_access_denied')
+    return template
+
+
 def to_proposals(signal: SignalLink | _KnowledgeLink, drafts: Sequence[DraftItem], kb, cases, rules,
                  as_of: datetime) -> tuple[ChangeProposal, ...]:
     if as_of.tzinfo is None or as_of.utcoffset() is None:
         raise ValueError("as_of must be timezone-aware")
+    kb = kb.observable(as_of)
     if signal.knowledge is None or signal.judgement != "확정":
         return ()
     try:
-        template = kb.effective("onboarding-checklist", as_of.astimezone(KST).date())
+        template = _draft_template(kb, signal.knowledge, as_of)
     except KnowledgeError:
         _LOG.warning("proposal_template_unavailable")
         return ()
@@ -227,8 +240,9 @@ def _new_proposals(link, kb, cases, rules, as_of, drafter):
         _LOG.warning("draft_disabled")
         return ()
     try:
-        template = kb.effective("onboarding-checklist", as_of.date())
-        outcome = drafter.draft(link.knowledge, template, as_of=as_of.date())
+        template = _draft_template(kb, link.knowledge, as_of)
+        outcome = drafter.draft(link.knowledge, template, as_of=as_of,
+                                **({'allow_replay': True} if kb.allow_replay else {}))
         _LOG.info("drafter model=%s prompt_version=%s attempts=%d",
                   outcome.model, outcome.prompt_version, outcome.attempts)
         if not outcome.drafts:
@@ -262,7 +276,9 @@ def _confirmed_draft_sources(kb: KnowledgeBase, day: date,
     return confirmed
 
 
-def _draft_changed_rows(kb: KnowledgeBase, day: date) -> list[tuple[date, set[str]]]:
+def _draft_changed_rows(kb: KnowledgeBase, day: date | datetime) -> list[tuple[date, set[str]]]:
+    kb = kb.observable(day)
+    day = day.astimezone(KST).date() if isinstance(day, datetime) else day
     try:
         versions = sorted((doc for doc in kb.get('onboarding-checklist')
                            if doc.effective_from <= day), key=lambda doc: doc.effective_from)
@@ -321,7 +337,7 @@ def _supersede_drafts(proposals: dict[str, ChangeProposal], kb: KnowledgeBase,
     confirmed = _confirmed_draft_sources(kb, as_of.date(), impacts)
     if not confirmed:
         return proposals
-    changes = _draft_changed_rows(kb, as_of.date())
+    changes = _draft_changed_rows(kb, as_of)
     candidates: dict[str, ChangeProposal] = {
         pid: p for pid, p in proposals.items()
         if _source_key(p.source) in confirmed and p.target.doc_id == 'onboarding-checklist'
@@ -413,6 +429,7 @@ def _diff_proposals(impacts: Sequence[DiffImpact], claimed: set[tuple[str, str, 
         if key in claimed:
             continue
         try:
+            _draft_template(kb, source, as_of)
             old = kb.version('onboarding-checklist', change.old_version, as_of.date())
             new = kb.version(old.id, change.new_version, as_of.date())
             draft = _diff_draft(impact, old, new)
@@ -458,6 +475,8 @@ def _rule_page(doc):
 
 def _co_cited_proposals(proposals, kb, day):
     """확정 체크리스트 행의 명시적인 문서 연결만 규정 페이지로 확장한다."""
+    kb = kb.observable(day)
+    day = day.astimezone(KST).date() if isinstance(day, datetime) else day
     try:
         template = kb.effective('onboarding-checklist', day)
     except KnowledgeError:
@@ -541,7 +560,7 @@ def _reflect_co_cited(reflected, kb, cases, rules, as_of, decisions):
                    if ref.startswith('onboarding-checklist@')}
         if parents and parents <= rejected:
             del reflected[previous.proposal_id]
-    for proposal in _co_cited_proposals(tuple(reflected.values()), kb, as_of.date()):
+    for proposal in _co_cited_proposals(tuple(reflected.values()), kb, as_of):
         previous = reflected.get(proposal.proposal_id)
         if previous is not None:
             proposal = ChangeProposal.model_validate(proposal.model_dump() | {
@@ -563,6 +582,10 @@ def build_freshness(collector, rules, kb: KnowledgeBase, as_of: datetime, *,
     if as_of.tzinfo is None or as_of.utcoffset() is None:
         raise ValueError("as_of must be timezone-aware")
     as_of = as_of.astimezone(KST)
+    if not isinstance(collector, PolicyCollector):
+        collector = PolicyCollector(collector, policy)
+    require_collection(collector, as_of, policy)
+    kb = kb.observable(as_of)
     registry = load_derived_docs() if drafter is not None else ()
     target_ids = set(TARGET_DOCS) | {doc.doc_id for doc in registry}
     cases = collector.cases(as_of)

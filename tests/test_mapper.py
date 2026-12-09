@@ -1,4 +1,5 @@
 """E4-02 사전 필터와 마스킹 검증. 모든 인물과 번호는 합성 값이다."""
+from collection_helpers import synthetic_cutoff
 from datetime import date, datetime
 import hashlib
 import json
@@ -236,7 +237,7 @@ def mapping_inputs(case, event):
     return dict(event=event, cases=[case],
                 candidates=[CandidateItem(item_id="ON-01", name="합성 준비", owner="인사")],
                 history=[], query=RetrievalQuery(item_ids=("ON-01",)),
-                as_of=date(2026, 9, 1))
+                as_of=date(2026, 9, 1), observed_as_of=synthetic_cutoff(date(2026, 9, 1)))
 
 
 def mapper_for(client, **changes):

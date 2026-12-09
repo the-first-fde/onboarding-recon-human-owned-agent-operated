@@ -1,4 +1,6 @@
 """E8-30-03: 합성 체크리스트 제안으로 파생 문서 계보를 검증한다."""
+
+from collection_helpers import SuccessfulCollection
 from datetime import date
 
 import pytest
@@ -10,7 +12,7 @@ from recon.reflection import reflect
 from test_reflection import document, instant, proposal
 
 
-class EmptyCollector:
+class EmptyCollector(SuccessfulCollection):
     def cases(self, as_of):
         return []
 

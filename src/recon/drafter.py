@@ -8,7 +8,7 @@ import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Callable, Literal
 
@@ -17,7 +17,8 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from recon.access import FailClosedError, GuardedClient, ModelInputBlocked, enforce_model_input
 from recon.answer_markers import DOC_ANSWER_MARKERS, has_doc_answer_marker
 from recon.context import ContextError
-from recon.knowledge import KnowledgeDoc
+from recon.knowledge import KnowledgeDoc, is_observable
+from recon.clock import kst_date
 from recon.mapper import LlmClient, redact
 from recon.output import ReflectionCheck, normalize_text
 
@@ -143,10 +144,11 @@ def row_cells(template, item_id) -> dict[str, str] | None:
     return dict(zip(template_headers(template), cells))
 
 
-def _guard_document(doc: KnowledgeDoc, as_of: date | None) -> None:
+def _guard_document(doc: KnowledgeDoc, as_of: date | datetime | None, *, allow_replay: bool = False) -> None:
     if doc.access_scope != "llm_allowed":
         raise ContextError("knowledge_access_denied")
-    if as_of is not None and doc.effective_from > as_of:
+    day = kst_date(as_of) if isinstance(as_of, datetime) else as_of
+    if as_of is not None and (doc.effective_from > day or not is_observable(doc, as_of, allow_replay=allow_replay)):
         raise ContextError("future_knowledge")
     values = (doc.id, doc.source, str(doc.path), doc.body)
     if has_doc_answer_marker(*values):
@@ -154,11 +156,12 @@ def _guard_document(doc: KnowledgeDoc, as_of: date | None) -> None:
 
 
 def build_draft_context(source: KnowledgeDoc, template: KnowledgeDoc, *,
-                        as_of: date | None = None) -> tuple[str, str]:
-    """기본은 신호 지식 적용일, 리플레이에서는 명시한 날짜로 미래 판을 막는다."""
-    as_of = as_of if as_of is not None else source.effective_from
-    _guard_document(source, as_of)
-    _guard_document(template, as_of)
+                        as_of: date | datetime | None = None, allow_replay: bool = False) -> tuple[str, str]:
+    """Require an explicit execution cutoff before building any draft context."""
+    if as_of is None:
+        raise ContextError('as_of is required')
+    _guard_document(source, as_of, allow_replay=allow_replay)
+    _guard_document(template, as_of, allow_replay=allow_replay)
     headers = template_headers(template)
     if any(marker in header for header in headers for marker in _PRIVATE_COLUMNS):
         raise ContextError("private_template_columns")
@@ -280,7 +283,7 @@ class Drafter:
         return result[1] if result is not None and result[0] > since else None
 
     def draft(self, source: KnowledgeDoc, template: KnowledgeDoc, *,
-              as_of: date | None = None) -> DraftOutcome:
+              as_of: date | datetime | None = None, allow_replay: bool = False) -> DraftOutcome:
         self._attempt_sequence += 1
         sequence = self._attempt_sequence
         key = (source.id, source.version)
@@ -289,7 +292,7 @@ class Drafter:
 
         record("context_error")
         try:
-            system, user = build_draft_context(source, template, as_of=as_of)
+            system, user = build_draft_context(source, template, as_of=as_of, allow_replay=allow_replay)
         except ContextError as error:
             code = str(error) if str(error) in _CONTEXT_CODES else "context_error"
             _LOG.warning("draft_context_rejected code=%s exception=%s", code, type(error).__name__)

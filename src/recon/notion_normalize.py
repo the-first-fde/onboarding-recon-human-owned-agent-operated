@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
 
-from recon.knowledge import KnowledgeDoc, load_knowledge
+from recon.knowledge import KnowledgeContent, KnowledgeDoc, load_knowledge
 
 if TYPE_CHECKING:
     from recon.notion import AllowEntry
@@ -232,7 +232,7 @@ def to_knowledge_text(fetch: NotionFetch, entry: AllowEntry) -> str:
                 "source": f"notion:{entry.doc_id}", "version": props.version,
                 "effective_from": props.effective_from.isoformat(), "item_ids": list(ids),
                 "access_scope": "llm_allowed"}
-        KnowledgeDoc(**meta, body=body, path=Path(f"{entry.doc_id}.md"))
+        KnowledgeContent(**meta, body=body, path=Path(f"{entry.doc_id}.md"))
         return "---\n" + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False) + "---\n" + body
     except NotionReadError:
         raise
@@ -254,12 +254,27 @@ def write_snapshot(texts: dict[str, str], out_dir: Path, observed_at: datetime) 
         out_dir.parent.mkdir(parents=True, exist_ok=True)
         temp = Path(tempfile.mkdtemp(prefix=".notion-", dir=out_dir.parent))
         for doc_id, text in texts.items():
-            (temp / f"{doc_id}.md").write_text(text, encoding="utf-8")
+            # Attach the actual capture time only at the capture boundary.
+            if not text.startswith('---\n'):
+                raise ValueError
+            _, header, body = text.split('---', 2)
+            meta = yaml.safe_load(header)
+            if not isinstance(meta, dict):
+                raise ValueError
+            if (('observed_kind' in meta and meta['observed_kind'] != 'observed')
+                    or ('observed_precision' in meta and meta['observed_precision'] != 'second')):
+                raise ValueError
+            meta.update(observed_at=observed_at.isoformat(), observed_kind='observed',
+                        observed_precision='second', observed_basis='manifest')
+            doc = KnowledgeDoc(**meta, body=body.removeprefix('\n'), path=Path(f'{doc_id}.md'))
+            (temp / f"{doc_id}.md").write_text(
+                '---\n' + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False) + '---\n' + doc.body,
+                encoding="utf-8", newline="\n")
         kb = load_knowledge(temp)
         if {doc.id for doc in kb.docs} != set(texts):
             raise ValueError
         manifest = {"documents": {key: {"observed_at": observed_at.astimezone(ZoneInfo("Asia/Seoul")).isoformat()} for key in texts}}
-        (temp / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        (temp / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
         temp.rename(out_dir)
         committed = True
         load_knowledge(out_dir)

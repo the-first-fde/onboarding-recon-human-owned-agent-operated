@@ -1,4 +1,6 @@
 """E8-30-12: synthetic replacement candidates keep precommit removals pending."""
+
+from collection_helpers import SuccessfulCollection
 from datetime import date
 
 import pytest
@@ -11,7 +13,7 @@ from recon.proposals import _KnowledgeLink, _diff_proposals, build_freshness, to
 from recon.reflection import guard_remove_replacements, reflect
 
 
-class Collector:
+class Collector(SuccessfulCollection):
     def cases(self, as_of):
         return []
 

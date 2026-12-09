@@ -27,9 +27,9 @@ def candidate(kb, op='modify', item='ON-10', keywords=(), source_id='synthetic-p
                         [draft], kb, [], {}, instant(day))[0]
 
 
-def run(kb, proposals, day=11, drafter=None, decisions=None):
+def run(kb, proposals, day=11, drafter=None, decisions=None, previous_day=10):
     previous = FreshnessFile(
-        schema_version='1.0', as_of=instant(10), runner='pipeline', rules_version='synthetic',
+        schema_version='1.0', as_of=instant(previous_day), runner='pipeline', rules_version='synthetic',
         knowledge_version='synthetic', signals=[], proposals=list(proposals),
         summary=FreshnessFile.summarize([], list(proposals)))
     return build_freshness(EmptyCollector(), {}, kb, instant(day), prev=previous,
@@ -69,13 +69,15 @@ def test_changed_row_kept_even_without_source_attribution():
 ])
 def test_add_overlap_and_retro_removed(keywords, removed, caplog):
     from recon.output import RetroTarget
-    kb = knowledge()
+    # Source applies on v2's first day, so E1 legitimately targets v2.
+    kb = knowledge(doc('synthetic-policy', 'p1', 11, SOURCE))
     proposal = candidate(kb, 'add', keywords=keywords, day=11)
+    assert proposal.target.version == 'v2'
     proposal = proposal.model_copy(update={'retro': [RetroTarget(
         case_id='synthetic-case', name='Synthetic', item_id=None, due=None,
         status='확인 필요', reason='synthetic', evidence_refs=['synthetic:case'])]})
     with caplog.at_level(logging.INFO, logger='recon.proposals'):
-        result = run(kb, [proposal])
+        result = run(kb, [proposal], day=12, previous_day=11)
     assert (proposal.proposal_id not in ids(result)) == removed
     if removed:
         assert result is None
@@ -317,7 +319,7 @@ def test_review_explicit_sort_for_unordered_template_versions(monkeypatch):
     from recon.proposals import _draft_changed_rows
     original_get = KnowledgeBase.get
     monkeypatch.setattr(KnowledgeBase, 'get', lambda self, id_: tuple(reversed(original_get(self, id_))))
-    changes = _draft_changed_rows(kb, instant(15).date())
+    changes = _draft_changed_rows(kb, instant(15))
     assert [day for day, _ in changes] == [instant(11).date(), instant(15).date()]
     assert 'ON-10' not in changes[0][1] and 'ON-10' in changes[1][1]
 

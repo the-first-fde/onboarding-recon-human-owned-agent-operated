@@ -1,4 +1,5 @@
 """E8-06: 합성 지식과 결정으로 일별 반영 확인을 검증한다."""
+from collection_helpers import synthetic_cutoff
 import os
 import socket
 from datetime import date, datetime
@@ -32,10 +33,10 @@ def no_network(monkeypatch):
 
 
 def document(version, start, end, body, items=('ON-01',), id_='synthetic-template'):
-    return KnowledgeDoc(id=id_, kind='template' if id_ == 'synthetic-template' else 'policy',
+    return KnowledgeDoc(observed_at="2000-01-01T00:00:00+09:00", id=id_, kind='template' if id_ == 'synthetic-template' else 'policy',
                         title='Synthetic', source='synthetic:source', version=version,
                         effective_from=date(2026, 2, start), effective_to=date(2026, 2, end) if end else None,
-                        item_ids=items, access_scope='code_only', body=body, path=Path('synthetic.md'))
+                        item_ids=items, access_scope='code_only', body=body, path=Path('synthetic.md'), observed_basis='manifest', observed_precision='second', observed_kind='observed')
 
 
 HEADER = '| ID | 항목 | 담당 | 비고 |\n| --- | --- | --- | --- |\n'
@@ -86,8 +87,8 @@ def person(updated=True):
 @pytest.mark.parametrize('method', ['field_contains', 'new_item', 'item_presence', 'text', 'template_version'])
 def test_daily_methods(kb, method):
     p = proposal(method)
-    before = module.check_reflection(p, kb, instant().date())
-    after = module.check_reflection(p, kb, instant(11).date())
+    before = module.check_reflection(p, kb, synthetic_cutoff(instant().date()))
+    after = module.check_reflection(p, kb, synthetic_cutoff(instant(11).date()))
     assert before.status == '남음'
     assert after.status == '반영됨' and after.checked_on == date(2026, 2, 11)
     assert after.observed_version == 'v2'
@@ -100,8 +101,8 @@ def test_cells_sections_and_normalized_values(kb):
     assert module.row_cells(template, 'ON-56') is None
     assert module.section_items(template, 'Alpha (v2).') == ('ON-01', 'ON-03')
     assert module.section_items(template, 'absent') == ()
-    assert module.check_reflection(proposal('field_values', fields={'비고': 'safer setup'}), kb, instant(11).date()).status == '반영됨'
-    assert module.check_reflection(proposal('field_values', fields={'담당': 'Other'}), kb, instant(11).date()).status == '남음'
+    assert module.check_reflection(proposal('field_values', fields={'비고': 'safer setup'}), kb, synthetic_cutoff(instant(11).date())).status == '반영됨'
+    assert module.check_reflection(proposal('field_values', fields={'담당': 'Other'}), kb, synthetic_cutoff(instant(11).date())).status == '남음'
 
 
 @pytest.mark.parametrize('method', ['text', 'new_item'])
@@ -112,24 +113,24 @@ def test_changed_language_needs_review(kb, method):
         data['check']['keywords'] = ['other wording']
     elif method == 'text':
         data['check']['text'] = 'other wording'
-    result = module.check_reflection(ChangeProposal.model_validate(data), kb, instant(11).date())
+    result = module.check_reflection(ChangeProposal.model_validate(data), kb, synthetic_cutoff(instant(11).date()))
     assert result.status == '확인 필요' and result.reason
 
 
 def test_changed_field_language_is_reflected(kb):
     p = proposal(fields={'비고': 'other wording'})
-    result = module.check_reflection(p, kb, instant(11).date())
+    result = module.check_reflection(p, kb, synthetic_cutoff(instant(11).date()))
     assert result.status == '반영됨' and result.reason is None
 
 
 def test_unchanged_relevant_field_stays_pending(kb):
     p = proposal(fields={'담당': 'Other'})
-    assert module.check_reflection(p, kb, instant(11).date()).status == '남음'
+    assert module.check_reflection(p, kb, synthetic_cutoff(instant(11).date())).status == '남음'
 
 
 @pytest.mark.parametrize('fields', [{'missing': 'x'}, {'비고': 'x', 'missing': 'x'}])
 def test_missing_column(kb, fields):
-    result = module.check_reflection(proposal(fields=fields), kb, instant(11).date())
+    result = module.check_reflection(proposal(fields=fields), kb, synthetic_cutoff(instant(11).date()))
     assert result.status == '확인 필요' and result.reason
 
 
@@ -137,8 +138,8 @@ def test_missing_row_and_document(kb):
     data = proposal().model_dump()
     data['target']['item_id'] = data['check']['item_id'] = 'ON-56'
     data['proposal_id'] = data['proposal_id'].replace('ON-01', 'ON-56')
-    assert module.check_reflection(ChangeProposal.model_validate(data), kb, instant(11).date()).status == '확인 필요'
-    result = module.check_reflection(proposal(), KnowledgeBase(()), instant().date())
+    assert module.check_reflection(ChangeProposal.model_validate(data), kb, synthetic_cutoff(instant(11).date())).status == '확인 필요'
+    result = module.check_reflection(proposal(), KnowledgeBase(()), synthetic_cutoff(instant().date()))
     assert result.status == '확인 필요' and result.reason and result.observed_version is None
 
 
@@ -146,13 +147,13 @@ def test_ambiguous_new_items(kb):
     second = kb.docs[1].model_dump()
     second['body'] = NEW.replace('## Beta\n', '| ON-05 | security training | HR | duplicate |\n## Beta\n')
     second['item_ids'] += ('ON-05',)
-    result = module.check_reflection(proposal('new_item'), KnowledgeBase((kb.docs[0], KnowledgeDoc.model_validate(second))), instant(11).date())
+    result = module.check_reflection(proposal('new_item'), KnowledgeBase((kb.docs[0], KnowledgeDoc.model_validate(second))), synthetic_cutoff(instant(11).date()))
     assert result.status == '확인 필요' and result.reason and result.new_item_id is None
 
 
 def test_old_keyword_item_is_not_new(kb):
     p = proposal('new_item', keywords=['Setup'])
-    assert module.check_reflection(p, kb, instant(11).date()).status == '확인 필요'
+    assert module.check_reflection(p, kb, synthetic_cutoff(instant(11).date())).status == '확인 필요'
 
 
 def test_decisions_loading_time_duplicates_and_safe_logs(tmp_path, caplog):
@@ -188,7 +189,7 @@ def test_r68_duplicate_decisions_keep_first_valid_line(tmp_path, days):
 def test_r68_missing_effective_document_names_owner(owner):
     data = proposal().model_dump()
     data['target']['owner'] = owner
-    result = module.check_reflection(ChangeProposal.model_validate(data), KnowledgeBase(()), instant().date())
+    result = module.check_reflection(ChangeProposal.model_validate(data), KnowledgeBase(()), synthetic_cutoff(instant().date()))
     assert result.status == '확인 필요'
     assert result.reason == f'원본과 수정 기록이 없어 대조할 수 없음 — {owner} 확인'
     assert result.checked_on == instant().date() and result.observed_version is None
@@ -275,55 +276,55 @@ def test_all_fields_must_match_and_observed_is_redacted(kb, method):
     private = 'synthetic@example.com'
     knowledge = with_docs(kb, body=NEW.replace('safer setup (v2).', 'safer setup ' + private))
     p = proposal(method, fields={'담당': 'Other', '비고': 'safer setup'})
-    result = module.check_reflection(p, knowledge, instant(11).date())
+    result = module.check_reflection(p, knowledge, synthetic_cutoff(instant(11).date()))
     assert result.status == ('남음' if method == 'field_values' else '확인 필요')
     assert private not in result.observed and '[가림]' in result.observed
 
 
 def test_template_order_is_effective_date_not_version_string(kb):
     knowledge = with_docs(kb, version='v0')
-    assert module.check_reflection(proposal('template_version', version='v1'), knowledge, instant(11).date()).status == '반영됨'
-    assert module.check_reflection(proposal('template_version', version='missing'), knowledge, instant(11).date()).status == '남음'
+    assert module.check_reflection(proposal('template_version', version='v1'), knowledge, synthetic_cutoff(instant(11).date())).status == '반영됨'
+    assert module.check_reflection(proposal('template_version', version='missing'), knowledge, synthetic_cutoff(instant(11).date())).status == '남음'
 
 
 @pytest.mark.parametrize('method', ['new_item', 'text'])
 def test_missing_section_needs_review(kb, method):
     data = proposal(method).model_dump()
     data['target']['section'] = 'absent'
-    result = module.check_reflection(ChangeProposal.model_validate(data), kb, instant(11).date())
+    result = module.check_reflection(ChangeProposal.model_validate(data), kb, synthetic_cutoff(instant(11).date()))
     assert result.status == '확인 필요' and result.reason
 
 
 def test_text_matches_only_selected_section_or_full_document(kb):
     data = proposal('text', text='other section').model_dump()
-    assert module.check_reflection(ChangeProposal.model_validate(data), kb, instant(11).date()).status == '확인 필요'
+    assert module.check_reflection(ChangeProposal.model_validate(data), kb, synthetic_cutoff(instant(11).date())).status == '확인 필요'
     data['target']['section'] = None
     data['target']['item_id'] = 'ON-01'
     data['proposal_id'] = data['proposal_id'].replace('part-1', 'ON-01')
-    assert module.check_reflection(ChangeProposal.model_validate(data), kb, instant(11).date()).status == '반영됨'
+    assert module.check_reflection(ChangeProposal.model_validate(data), kb, synthetic_cutoff(instant(11).date())).status == '반영됨'
 
 
 @pytest.mark.parametrize('method', ['field_contains', 'text', 'new_item'])
 def test_unchanged_version_bump_stays_pending(kb, method):
     knowledge = with_docs(kb, body=OLD, item_ids=kb.docs[0].item_ids)
-    assert module.check_reflection(proposal(method), knowledge, instant(11).date()).status == '남음'
+    assert module.check_reflection(proposal(method), knowledge, synthetic_cutoff(instant(11).date())).status == '남음'
 
 
 def test_new_item_keywords_match_title_only(kb):
     knowledge = with_docs(kb, body=NEW.replace('| ON-03 | security training | HR | new |',
                                                              '| ON-03 | unrelated | HR | security training |'))
-    assert module.check_reflection(proposal('new_item'), knowledge, instant(11).date()).status == '확인 필요'
+    assert module.check_reflection(proposal('new_item'), knowledge, synthetic_cutoff(instant(11).date())).status == '확인 필요'
 
 
 def test_missing_baseline_does_not_invent_new_item(kb):
     knowledge = KnowledgeBase(kb.docs[1:])
-    result = module.check_reflection(proposal('new_item'), knowledge, instant(11).date())
+    result = module.check_reflection(proposal('new_item'), knowledge, synthetic_cutoff(instant(11).date()))
     assert result.status == '확인 필요' and result.reason
 
 
 def test_new_item_missing_title_column(kb):
     knowledge = with_docs(kb, body=NEW.replace('항목', 'Other'))
-    result = module.check_reflection(proposal('new_item'), knowledge, instant(11).date())
+    result = module.check_reflection(proposal('new_item'), knowledge, synthetic_cutoff(instant(11).date()))
     assert result.status == '확인 필요' and result.reason
 
 
@@ -420,14 +421,14 @@ def test_r1_escaped_pipe_does_not_split_cells(kb):
     knowledge = with_docs(kb, body=NEW.replace('| Setup |', r'| Setup \| extended |'))
     cells = module.row_cells(knowledge.docs[1], 'ON-01')
     assert cells == {'ID': 'ON-01', '항목': r'Setup \| extended', '담당': 'HR', '비고': 'safer setup (v2).'}
-    assert module.check_reflection(proposal(), knowledge, instant(11).date()).status == '반영됨'
+    assert module.check_reflection(proposal(), knowledge, synthetic_cutoff(instant(11).date())).status == '반영됨'
 
 
 @pytest.mark.parametrize('keywords, status', [(['security', 'training'], '반영됨'), (['unmatched'], '확인 필요')])
 def test_r1_unreadable_new_row_does_not_hide_match(kb, keywords, status):
     knowledge = with_docs(kb, body=NEW.replace('## Alpha\n' + HEADER, '## Alpha\n' + HEADER + '| ON-05 |\n'),
                           item_ids=kb.docs[1].item_ids + ('ON-05',))
-    result = module.check_reflection(proposal('new_item', keywords=keywords), knowledge, instant(11).date())
+    result = module.check_reflection(proposal('new_item', keywords=keywords), knowledge, synthetic_cutoff(instant(11).date()))
     assert result.status == status
     assert result.new_item_id == ('ON-03' if status == '반영됨' else None)
     if status == '확인 필요':
@@ -709,7 +710,7 @@ def test_e816_summary_field_requires_review(e816_kb, method, mixed, scenario):
     fields = {VERSION_SUMMARY_FIELD: 'safer setup' if scenario == 'matching' else 'different draft'}
     if mixed:
         fields['항목'] = 'Revised setup' if scenario == 'matching' else 'different title'
-    result = module.check_reflection(proposal(method, fields=fields), e816_kb, instant(day).date())
+    result = module.check_reflection(proposal(method, fields=fields), e816_kb, synthetic_cutoff(instant(day).date()))
     assert result.status == '확인 필요'
     assert result.reason and '판마다' in result.reason and '반영 기준' in result.reason
     assert result.observed_version == ('v1' if day == 10 else 'v2')
@@ -732,7 +733,7 @@ def test_e816_summary_field_decision_takes_priority(e816_kb, method, mixed):
 @pytest.mark.parametrize('method', ['field_values', 'field_contains'])
 def test_e816_summary_field_without_original_preserves_reason(method):
     p = proposal(method, fields={VERSION_SUMMARY_FIELD: 'safer setup'})
-    result = module.check_reflection(p, KnowledgeBase(()), instant(11).date())
+    result = module.check_reflection(p, KnowledgeBase(()), synthetic_cutoff(instant(11).date()))
     assert result.status == '확인 필요'
     assert result.reason == '원본과 수정 기록이 없어 대조할 수 없음 — HR 확인'
     assert result.observed_version is None
@@ -741,15 +742,15 @@ def test_e816_summary_field_without_original_preserves_reason(method):
 @pytest.mark.parametrize('method', ['field_values', 'field_contains'])
 def test_e816_other_field_is_still_checked(e816_kb, method):
     p = proposal(method, fields={'항목': 'Revised setup'})
-    result = module.check_reflection(p, e816_kb, instant(11).date())
+    result = module.check_reflection(p, e816_kb, synthetic_cutoff(instant(11).date()))
     assert result.status == '반영됨'
 
 
 @pytest.mark.parametrize('method', ['item_presence', 'new_item', 'text', 'template_version'])
 def test_e816_other_methods_keep_results_with_summary_column(kb, e816_kb, method):
     p = proposal(method)
-    result = module.check_reflection(p, e816_kb, instant(11).date())
-    original = module.check_reflection(p, kb, instant(11).date())
+    result = module.check_reflection(p, e816_kb, synthetic_cutoff(instant(11).date()))
+    original = module.check_reflection(p, kb, synthetic_cutoff(instant(11).date()))
     # 문서 본문을 바꿨으므로 관측 문자열은 달라져도 판정과 메타데이터는 같다.
     assert result.model_dump(exclude={'observed'}) == original.model_dump(exclude={'observed'})
     assert result.status == '반영됨'
@@ -786,7 +787,7 @@ def test_e816_checklist_text_requires_review_without_comparison(
 
     monkeypatch.setattr(module, '_section_body', forbidden)
     monkeypatch.setattr(module, '_baseline', forbidden)
-    result = module.check_reflection(p, knowledge, instant(day).date())
+    result = module.check_reflection(p, knowledge, synthetic_cutoff(instant(day).date()))
     assert result.status == '확인 필요'
     assert result.reason and all(word in result.reason for word in ('양식', '판 요약 칸', '문구 대조', '반영 기준'))
     assert result.observed_version == ('v1' if day == 10 else 'v2')
@@ -808,7 +809,7 @@ def test_e816_checklist_text_decision_takes_priority(e816_checklist_text, monkey
 
 def test_e816_checklist_text_without_original_preserves_reason(e816_checklist_text):
     p, _ = e816_checklist_text
-    result = module.check_reflection(p, KnowledgeBase(()), instant(11).date())
+    result = module.check_reflection(p, KnowledgeBase(()), synthetic_cutoff(instant(11).date()))
     assert result.status == '확인 필요'
     assert result.reason == '원본과 수정 기록이 없어 대조할 수 없음 — HR 확인'
     assert result.observed_version is None

@@ -31,9 +31,9 @@ def kb(tmp_path):
         ("sample-procedure", "procedure", "v1", "2026-02-11", None, [], "Synthetic procedure\n"),
     ]
     for index, (doc_id, kind, version, start, end, items, body) in enumerate(documents):
-        meta = dict(id=doc_id, kind=kind, version=version, effective_from=start,
+        meta = dict(observed_at="2000-01-01T00:00:00+09:00", id=doc_id, kind=kind, version=version, effective_from=start,
                     effective_to=end, item_ids=items, title="Synthetic knowledge",
-                    source=f"synthetic/{index}", access_scope="code_only")
+                    source=f"synthetic/{index}", access_scope="code_only", observed_basis='manifest', observed_precision='second', observed_kind='observed')
         (tmp_path / f"{index}.md").write_text(
             "---\n" + yaml.safe_dump(meta) + "---\n" + body, encoding="utf-8")
     return load_knowledge(tmp_path)

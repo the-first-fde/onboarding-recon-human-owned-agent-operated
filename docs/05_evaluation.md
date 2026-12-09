@@ -118,14 +118,16 @@ M4가 "알림이 아니라 대사"를 보여 주는 숫자다. 예를 들어 ON-
 ```bash
 python scripts/build_ground_truth.py
 python scripts/build_knowledge.py           # E8-10 지식 데이터 → data/knowledge (엔진 리플레이에 필수)
-python -m eval.replay                       # E5-01 엔진(pipeline.run), 08-10 ~ 11-23 → out/replay/pipeline/
-python -m eval.replay --runner baseline     # 체크박스만 믿는 기준선 → out/replay/baseline/
-python -m eval.replay --mapper anthropic    # E5-04 매퍼 실호출(상한 --max-calls 20) · 응답을 data/mock/llm_cache 에 저장
-python -m eval.replay --mapper cached       # 저장한 응답만으로 같은 결과를 다시 낸다. 없는 응답이 있으면 멈춘다
+python -m eval.replay --allow-replay-assumptions                       # E5-01 엔진(pipeline.run), 08-10 ~ 11-23 → out/replay/pipeline/
+python -m eval.replay --allow-replay-assumptions --runner baseline     # 체크박스만 믿는 기준선 → out/replay/baseline/
+python -m eval.replay --allow-replay-assumptions --mapper anthropic    # E5-04 매퍼 실호출(상한 --max-calls 20) · 응답을 data/mock/llm_cache 에 저장
+python -m eval.replay --allow-replay-assumptions --mapper cached       # 저장한 응답만으로 같은 결과를 다시 낸다. 없는 응답이 있으면 멈춘다
 python -m eval.score --compare out/replay/baseline   # E5-02 M1~M5 → out/score.json · out/score.md (3절)
 python scripts/build_freshness_truth.py --supplement data/raw/보충   # E8-08 정답 (6절)
 python -m eval.freshness_score              # 마지막 날 freshness.json 채점 → out/freshness_score.md
 ```
+
+`--allow-replay-assumptions`: 데이터팩 지식(`data/knowledge`)의 관측 시각은 공개 근거로 재구성한 일 · 월 정밀도 리플레이 가정이라(docs/02 6-1), 리플레이는 이 옵션을 명시해야 지식을 읽는다. 없으면 지식 로드를 거부한다. 실제 관측(Notion 스냅샷) 판이 섞인 지식에는 켤 수 없다.
 
 결과는 판정기별 폴더 `out/replay/<runner>/` 에 날짜별 `status.json` 과 `manifest.json` · `bundle.json` 으로 남고(형식: 07), 뷰어(`streamlit run ui/app.py`)가 읽는다. 판정기는 명시적으로 고른다: 기본은 엔진 `recon.pipeline.run` 이고, 엔진이 구현 전이면 기준선으로 바꾸지 않고 멈춘다. **채점 · 제출 수치는 전체 기간(08-10 ~ 11-23) 실행 결과만 쓴다.** 부분 기간 실행은 첫날을 이전 결과 없이 시작해 이력 · 누적 불일치 일수가 달라지므로 개발 · 디버깅용이다. 기준선은 「체크박스가 체크되면 완료, 아니면 예정」만 하므로 README 의 「체크리스트 알림」과 같은 시각이고, 엔진 결과와의 차이가 M4 다. 채점 표는 `out/score.md` 로 나온다. v1 에서는 제출용 수치를 `submission/`(v1 레포, README 「v1 이력 문서」)로 옮겼다.
 
@@ -201,7 +203,7 @@ python -m eval.freshness_score              # 마지막 날 freshness.json 채�
 ```bash
 python scripts/build_knowledge.py                                     # 지식 데이터 → data/knowledge
 python scripts/build_freshness_truth.py --supplement data/raw/보충    # 정답 → data/ground_truth (분모 10)
-python -m eval.replay --mapper cached --drafter cached                # 08-10 ~ 11-23 매일 18:00, 엔진
+python -m eval.replay --allow-replay-assumptions --mapper cached --drafter cached                # 08-10 ~ 11-23 매일 18:00, 엔진
 python -m eval.freshness_score --day 2026-11-23                       # 11-18 · 11-19 도 --day 로
 ```
 
@@ -255,8 +257,8 @@ v2 개선은 모두 이 기준선과 비교한다. v1 최종 측정(6절, main `
 재현 명령 (6절과 같고 출력 폴더만 다르다):
 
 ```bash
-python -m eval.replay --mapper cached --drafter cached --knowledge data/knowledge --out out/v2-baseline/pipeline
-python -m eval.replay --runner baseline --out out/v2-baseline/baseline
+python -m eval.replay --allow-replay-assumptions --mapper cached --drafter cached --knowledge data/knowledge --out out/v2-baseline/pipeline
+python -m eval.replay --allow-replay-assumptions --runner baseline --out out/v2-baseline/baseline
 python -m eval.score --run out/v2-baseline/pipeline --compare out/v2-baseline/baseline --out out/v2-baseline/score.md
 python -m eval.freshness_score --run out/v2-baseline/pipeline --day 2026-11-23 --out out/v2-baseline/freshness_2026-11-23.md   # 11-18 · 11-19 도
 ```

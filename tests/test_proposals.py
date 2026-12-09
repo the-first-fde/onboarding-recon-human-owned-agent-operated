@@ -1,4 +1,6 @@
 """E8-05: 신호부터 계약 출력까지 합성 입력으로 검증한다."""
+
+from collection_helpers import SuccessfulCollection
 import json
 from datetime import date, datetime
 
@@ -18,7 +20,7 @@ def instant(day=10):
     return datetime(2026, 2, day, 18, tzinfo=KST)
 
 
-class SyntheticCollector:
+class SyntheticCollector(SuccessfulCollection):
     def cases(self, as_of):
         return [Case(case_id=str(i), name=f"Synthetic Person {i}",
                      confirmed_on=date(2026, 1, 1), start_on=date(2026, 2, 1),

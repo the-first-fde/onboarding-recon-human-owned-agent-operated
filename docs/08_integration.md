@@ -132,4 +132,19 @@ E8-34에서 입력 `Case`와 출력 `CaseStatus`에만 `department: str | None =
 
 `python -m recon.api`로 루프백 API를 띄우고 `streamlit run ui/app.py`를 실행한다. 화면은 API가 기본이며 파일 모드도 선택할 수 있다. 선택 의존성 그룹은 `.[api]`다. worktree에서는 프로젝트 루트와 `src`가 PYTHONPATH에 있어야 하며, 입력 기본값은 `ROOT/data`, 관측 기본값은 `ROOT/out`이다. 메인 저장소 등 다른 위치를 사용하려면 서버 시작 설정 `--data-root`/`RECON_DATA_ROOT`, `--out-root`/`RECON_OUT_ROOT`를 명시한다(시작 인자가 우선). 이 경로는 HTTP 요청 인자로 받지 않는다. API는 고정된 판정기 목록만 받고 실호출 클라이언트 · Notion 조회 · 결과 파일 쓰기 없이 저장 응답과 메모리 캐시를 쓴다. 입력이나 코드 변경 시 서버를 재시작한다. `/api/health`에 판정기별 저장 응답 누락 수와 status·freshness 각각의 판 정보가 표시된다. health는 판정 잠금을 기다리지 않고 메모리 스냅샷을 읽는다. 포트가 다르면 화면의 `RECON_API_URL`을 루프백 URL로 지정한다. Notion 최신화는 요청 날짜까지 관측한 스냅샷을 선택하며, 날짜 생략 시 최신 관측을 사용한다.
 
+### 수집 결과와 오류 사유 (E10-02)
+
+수집기는 판정 전에 출처(`채널:kind`)별 결과를 보고한다(`recon.snapshot.CollectionReport`, 원문 없이 출처 · 상태 · 건수 · 관측 시각 · 코드만). 네 가지를 같은 결과로 처리하지 않는다.
+
+| 상태 | 뜻 | 판정 |
+|---|---|---|
+| `ok` (건수 0 포함) | 정상 수집. 0건은 「증거 없음」 | 기존과 같이 판정 |
+| `excluded` (`policy_excluded`) | 수집 허용 목록(`rules/sources.yaml`) 밖이라 정책상 뺀 출처. 접근 거부가 아니다 | 실패 아님. 필수 출처가 빠진 것이면 `collection_failed` |
+| `access_denied` | 필수 출처를 읽을 권한이 없음 | 그 기준 시각 판정 전체 실패 |
+| `collection_failed` | 필수 출처를 읽다 실패 · 입력 누락 · 보고 누락 · 중복 · 기준 시각보다 늦은 보고 | 그 기준 시각 판정 전체 실패 |
+
+- 보고가 없는 수집기는 성공으로 보지 않는다(`collection_failed`). 호환용 기본 `ok` 는 없다.
+- 리플레이: 실패하면 부분 결과를 내지 않는다(기존 `.partial`, 출력 폴더 불변).
+- API(`/api/status` · `/api/freshness`): **503**, `detail` 은 사유 코드 `access_denied` · `collection_failed` · `observation_ambiguous`(docs/02 6-1 월 정밀도). 입력 파일 누락도 `collection_failed` 다. 서버는 사유 코드만 실패 기록에 남긴다(원문 · 경로 없음). 실패 결과는 캐시하지 않아, 입력을 고치면 다음 요청이 다시 계산한다. 정상 응답(status.json · freshness.json)의 계약은 바뀌지 않았다.
+
 실화면 리뷰 반영: UI는 HTTP 응답 오류를 연결 실패와 구분하고 404/503 코드 및 서버 `detail` 문자열을 표시한다. 문자열 사유가 없는 응답은 코드만 표시하며 원문 응답 전체를 노출하지 않는다. 판정기/계약은 변경하지 않는다. 필터는 한국어 「전체」 자리표시와 빈 선택지 숨김을 적용하고, 목록/항목 표는 불일치 정보를 먼저 확인하도록 칸을 재배치했다. 선택 상태의 dataframe 키는 문맥의 SHA-256 해시를 사용한다.

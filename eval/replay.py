@@ -27,7 +27,7 @@ import shutil
 import sys
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
@@ -38,6 +38,7 @@ from recon import pipeline
 from recon.access import (AccessPolicy, AccessPolicyError, FailClosedError, ModelInputBlocked,
                           default_access_policy, enforce_model_input)
 from recon.collectors import Collector, MockCollector, PolicyCollector
+from recon.snapshot import require_collection
 from recon.drafter import PROMPT_VERSION, CachedClient, Drafter
 from recon.drafter import AnthropicDraftClient as AnthropicClient
 from recon.knowledge import KnowledgeBase, KnowledgeError, load_knowledge
@@ -154,6 +155,10 @@ class _ReplayMapper:
     @property
     def policy(self):
         return self.mapper.policy
+
+    @property
+    def kb(self):
+        return self.mapper.kb
 
     @property
     def general_affairs(self):
@@ -307,7 +312,8 @@ def replay(collector: Collector, rules: dict, start: date, end: date, *, at: str
            runner: Runner, runner_name: str, run_dir: Path, mapper=None, mapper_name: str | None = None,
            knowledge: KnowledgeBase | None = None, drafter: Drafter | None = None,
            kb: KnowledgeBase | None = None, decisions_path: Path | None = None,
-           drafter_mode: str | None = None, policy: AccessPolicy | None = None) -> Bundle:
+           drafter_mode: str | None = None, policy: AccessPolicy | None = None,
+           allow_replay: bool = False) -> Bundle:
     """start ~ end 를 하루씩 돌려 run_dir 아래에 날짜별 status.json 과 manifest · bundle · run.json 을 쓴다.
 
     작업 폴더에 모두 쓴 뒤에만 run_dir 로 옮긴다. 중간에 실패하면(MapperCacheMiss 등) run_dir 는 그대로다."""
@@ -318,6 +324,16 @@ def replay(collector: Collector, rules: dict, start: date, end: date, *, at: str
         raise AccessPolicyError("access_policy_unavailable")
     if policy is None:
         policy = mapper_policy if mapper_policy is not None else default_access_policy()
+    def replay_view(value: KnowledgeBase | None) -> KnowledgeBase | None:
+        if value is None:
+            return None
+        assumed = any(doc.observed_kind == 'replay_assumption' for doc in value.docs)
+        if assumed and not allow_replay:
+            raise KnowledgeError('replay_assumption_not_allowed')
+        if allow_replay and any(doc.observed_kind == 'observed' for doc in value.docs):
+            raise KnowledgeError('observed_knowledge_cannot_be_promoted')
+        return replace(value, allow_replay=allow_replay)
+    knowledge, kb = replay_view(knowledge), replay_view(kb)
     collector = PolicyCollector(collector, policy)
     work = _staging_dir(run_dir)
     try:
@@ -351,9 +367,10 @@ def _replay_into(run_dir: Path, collector: Collector, rules: dict, start: date, 
         print(f"Drafter: {drafter.client.model} · {PROMPT_VERSION}")
     for day in days(start, end):
         as_of = datetime.combine(day, time(hh, mm), tzinfo=KST)
+        require_collection(collector, as_of, policy)
         options = {}
         if knowledge is not None:
-            options["knowledge"] = knowledge
+            options["knowledge"] = knowledge.observable(as_of)
         if runner is pipeline.run:
             options["memo"] = memo
             options["policy"] = policy
@@ -365,7 +382,7 @@ def _replay_into(run_dir: Path, collector: Collector, rules: dict, start: date, 
         if kb is not None:
             try:
                 prev_freshness = build_freshness(
-                    collector, rules, kb, as_of, prev=prev_freshness, drafter=drafter,
+                    collector, rules, kb.observable(as_of), as_of, prev=prev_freshness, drafter=drafter,
                     last_run=last_run, policy=policy,
                     runner=runner_name, rules_version=baseline.rules_version(rules),
                     decisions=load_decisions(decisions_path if decisions_path is not None
@@ -410,6 +427,8 @@ def _arguments(argv):
                     help="수정 초안: none(기본) · cached(로컬 캐시만) · anthropic(호출 후 캐시)")
     ap.add_argument("--knowledge", type=Path, default=ROOT / "data" / "knowledge",
                     help="지식 폴더 (pipeline 판정에는 필수, 기준선은 없으면 freshness 생략)")
+    ap.add_argument("--allow-replay-assumptions", action="store_true",
+                    help="명시된 리플레이 가정 지식만 허용 (실제 관측 판 혼합 금지)")
     ap.add_argument("--decisions", type=Path, default=ROOT / DEFAULT_DECISIONS,
                     help="담당자의 반영하지 않음 결정 JSONL")
     ap.add_argument("--mock", type=Path,
@@ -425,14 +444,18 @@ def _make_drafter(mode: str) -> Drafter | None:
     return Drafter(CachedClient(inner, ROOT / "data" / "mock" / "llm_cache"))
 
 
-def _load_freshness_knowledge(path: Path) -> KnowledgeBase | None:
+def _load_freshness_knowledge(path: Path, *, allow_replay: bool = False) -> KnowledgeBase | None:
+    if path.is_symlink():
+        raise KnowledgeError("knowledge_unavailable")
+    if not path.exists():
+        return None
     if not path.is_dir():
-        return None
+        raise KnowledgeError("knowledge_unavailable")
     try:
-        return load_knowledge(path)
+        return load_knowledge(path, allow_replay=allow_replay)
     except (KnowledgeError, ValueError) as error:
-        _LOG.warning("freshness_knowledge_failed exception=%s", type(error).__name__)
-        return None
+        code = str(error) if str(error) in {"replay_assumption_not_allowed", "observed_knowledge_cannot_be_promoted"} else "knowledge_unavailable"
+        raise KnowledgeError(code) from None
 
 
 def _inside_out(path: Path) -> Path:
@@ -478,7 +501,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.runner == "pipeline":
             if not args.knowledge.is_dir():
                 raise ValueError("knowledge_unavailable")
-            kb = load_knowledge(args.knowledge)
+            kb = load_knowledge(args.knowledge, allow_replay=args.allow_replay_assumptions)
             if not kb.docs:
                 raise ValueError("knowledge_unavailable")
         policy = default_access_policy()
@@ -496,15 +519,16 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError):
         print("invalid_path: --out 은 저장소 out/ 아래 폴더여야 합니다", file=sys.stderr)
         return 1
-    if not is_full_range(args.start, args.end):
-        print(f"주의: 부분 기간 {args.start} ~ {args.end} — 개발 · 디버깅용. 채점 · 제출은 전체 기간 결과만 쓴다")
-
     try:
+        freshness_kb = kb if kb is not None else _load_freshness_knowledge(
+            args.knowledge, allow_replay=args.allow_replay_assumptions)
+        if not is_full_range(args.start, args.end):
+            print(f"주의: 부분 기간 {args.start} ~ {args.end} — 개발 · 디버깅용. 채점 · 제출은 전체 기간 결과만 쓴다")
         bundle = replay(collector, rules, args.start, args.end, at=args.at, runner=RUNNERS[args.runner],
                         runner_name=args.runner, run_dir=run_dir, mapper=mapper, knowledge=kb,
                         drafter=_make_drafter(args.drafter), drafter_mode=args.drafter,
-                        kb=kb if kb is not None else _load_freshness_knowledge(args.knowledge),
-                        decisions_path=decisions_path, policy=policy)
+                        kb=freshness_kb,
+                        decisions_path=decisions_path, policy=policy, allow_replay=args.allow_replay_assumptions)
     except NotImplementedError as e:
         if args.runner == "pipeline" and str(e) == UNIMPLEMENTED:
             print("recon.pipeline.run 이 아직 구현 전입니다 (E3-06). 기준선으로 보려면: --runner baseline",
@@ -513,6 +537,10 @@ def main(argv: list[str] | None = None) -> int:
         raise   # 엔진 안쪽의 다른 미구현은 숨기지 않는다
     except (ModelInputBlocked, FailClosedError) as error:
         print(f"{error}", file=sys.stderr)
+        return 1
+    except KnowledgeError as error:
+        code = str(error) if str(error) in {"replay_assumption_not_allowed", "observed_knowledge_cannot_be_promoted"} else "knowledge_unavailable"
+        print(code, file=sys.stderr)
         return 1
     except MapperCacheMiss:
         print("mapper_cache_miss: 저장된 매퍼 응답이 없습니다 → 먼저 --mapper anthropic 으로 채웁니다 "

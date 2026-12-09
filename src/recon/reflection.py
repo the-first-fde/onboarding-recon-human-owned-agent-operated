@@ -32,6 +32,7 @@ REPLACEMENT_REASON = '같은 원본의 새 항목 후보와 함께 — 대체일
 
 def guard_remove_replacements(proposals, kb, as_of):
     """유효한 새 항목과 함께 나온 반영 전 삭제 확정만 보류한다."""
+    kb = kb.observable(as_of)
     proposals = tuple(proposals)
     add_sources = {(p.source.doc_id, p.source.version) for p in proposals
                    if p.target.doc_id == CHECKLIST_DOC_ID and p.op == 'add'
@@ -197,7 +198,8 @@ def _field_changed(old_cells, cells, key) -> bool:
     return bool(after and normalize_text(old_cells.get(TITLE_FIELD, '')))
 
 
-def _unique_source_diff(proposal: ChangeProposal, kb: KnowledgeBase, day: date) -> bool:
+def _unique_source_diff(proposal: ChangeProposal, kb: KnowledgeBase, day: date,
+                        as_of: datetime | None = None) -> bool:
     """원본 적용일 창 안의 확정 판 차이만 반영 확인 근거로 쓴다."""
     if proposal.target.doc_id != CHECKLIST_DOC_ID:
         return False
@@ -206,7 +208,7 @@ def _unique_source_diff(proposal: ChangeProposal, kb: KnowledgeBase, day: date) 
         current = kb.effective(proposal.target.doc_id, day)
     except KnowledgeError:
         return False
-    as_of = datetime(day.year, day.month, day.day, tzinfo=KST)
+    as_of = as_of if as_of is not None else datetime(day.year, day.month, day.day, tzinfo=KST)
     for impact in template_diff_impacts(kb, as_of):
         if (impact.change.op != 'modify' or impact.change.item_id != proposal.target.item_id
                 or (impact.source.id, impact.source.version)
@@ -225,7 +227,7 @@ def _unique_source_diff(proposal: ChangeProposal, kb: KnowledgeBase, day: date) 
 
 
 def _field_check(proposal: ChangeProposal, kb: KnowledgeBase, day: date,
-                 template: KnowledgeDoc) -> Reflection:
+                 template: KnowledgeDoc, *, as_of: datetime | None = None) -> Reflection:
     check = proposal.check
     if VERSION_SUMMARY_FIELD in check.fields:
         return _result(day, template, status='확인 필요', reason=_VERSION_SUMMARY_REASON)
@@ -255,7 +257,7 @@ def _field_check(proposal: ChangeProposal, kb: KnowledgeBase, day: date,
                 and old_cells is not None and not (set(check.fields) - old_cells.keys())
                 and all(_field_changed(old_cells, cells, key) for key in check.fields)):
             return _result(day, template, status='반영됨', observed=observed)
-        if _unique_source_diff(proposal, kb, day):
+        if _unique_source_diff(proposal, kb, day, as_of):
             return _result(day, template, status='반영됨', observed=observed)
     if check.method == 'field_values':
         return _result(day, template, observed=observed)
@@ -317,7 +319,10 @@ def _text_check(proposal, kb, day, template):
                      lambda doc: _section_body(doc, proposal.target.section))
 
 
-def check_reflection(proposal, kb: KnowledgeBase, day: date) -> Reflection:
+def check_reflection(proposal, kb: KnowledgeBase, day: datetime) -> Reflection:
+    kb = kb.observable(day)
+    as_of = day
+    day = day.astimezone(KST).date()
     if _is_co_cited(proposal):
         return _co_cited_check(proposal, kb, day)
     try:
@@ -330,7 +335,7 @@ def check_reflection(proposal, kb: KnowledgeBase, day: date) -> Reflection:
         matches = (check.item_id in template.item_ids) == check.expect_present
         return _result(day, template, status='반영됨' if matches else '남음')
     if check.method in {'field_values', 'field_contains'}:
-        return _field_check(proposal, kb, day, template)
+        return _field_check(proposal, kb, day, template, as_of=as_of)
     if check.method == 'new_item':
         return _new_check(proposal, kb, day, template)
     if check.method == 'text':
@@ -414,6 +419,7 @@ def reflect(proposal, kb, cases, rules, as_of, decisions) -> ChangeProposal:
     if not _aware(as_of):
         raise ValueError('as_of must be timezone-aware')
     as_of = as_of.astimezone(KST)
+    kb = kb.observable(as_of)
     day = as_of.date()
     try:
         decision = decisions.get(proposal.proposal_id)
@@ -422,7 +428,7 @@ def reflect(proposal, kb, cases, rules, as_of, decisions) -> ChangeProposal:
             data['note'] = redact(decision.note) if decision.note is not None else None
             reflection = _result(day, status='반영하지 않음', decision=Decision.model_validate(data))
         else:
-            reflection = check_reflection(proposal, kb, day)
+            reflection = check_reflection(proposal, kb, as_of)
         return _rebuild(proposal, reflection, kb, cases, rules, as_of)
     except ValidationError as error:
         _log_contract(error)

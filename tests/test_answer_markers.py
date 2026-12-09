@@ -1,4 +1,5 @@
 """E4-10: 합성 값으로 문서·이벤트 표지 경계와 기존 사용처를 검증한다."""
+from collection_helpers import synthetic_cutoff
 import ast
 import importlib
 import os
@@ -64,12 +65,12 @@ def test_fresh_interpreter_import(module):
 @pytest.fixture
 def document():
     from recon.knowledge import KnowledgeDoc
-    return KnowledgeDoc(
+    return KnowledgeDoc(observed_at="2000-01-01T00:00:00+09:00",
         id="synthetic", kind="policy", title="Synthetic policy",
         source="synthetic/policy", version="v1", effective_from=date(2026, 1, 1),
         item_ids=("ON-01",), access_scope="llm_allowed", body="Synthetic policy",
         path=Path("synthetic/policy.md"),
-    )
+    observed_basis='manifest', observed_precision='second', observed_kind='observed')
 
 
 @pytest.mark.parametrize("field", ["id", "source", "path", "body"])
@@ -83,15 +84,15 @@ def test_document_consumers_block_uppercase(document, field, marker):
     day = date(2026, 11, 19)
     query = retriever.RetrievalQuery(item_ids=("ON-01",), keywords=("policy",))
     assert retriever.has_answer_markers(marked)
-    assert retriever.retrieve_paragraphs(kb, query, as_of=day) == ()
+    assert retriever.retrieve_paragraphs(kb, query, as_of=day, observed_as_of=synthetic_cutoff(day)) == ()
     with pytest.raises(ValueError, match="^answer_markers$"):
-        retriever.related_paragraphs(kb, marked, as_of=day)
+        retriever.related_paragraphs(kb, marked, as_of=day, observed_as_of=synthetic_cutoff(day))
     with pytest.raises(ContextError, match="^answer_markers$"):
         drafter._guard_document(marked, day)
     assert freshness.unlinked_knowledge(kb, (), datetime(2026, 11, 19, tzinfo=timezone.utc),
                                       since=date(2026, 1, 1)) == ()
     # 선택지 1: 문서 단위 retrieve()의 기존 동작은 유지한다.
-    assert len(retriever.retrieve(kb, query, as_of=day)) == 1
+    assert len(retriever.retrieve(kb, query, as_of=day, observed_as_of=synthetic_cutoff(day))) == 1
 
 
 @pytest.mark.parametrize("field", ["ref", "source"])
@@ -105,7 +106,7 @@ def test_candidate_string_markers(document, field, marker, expected):
     from recon.retriever import RetrievalQuery, retrieve
     day = date(2026, 11, 19)
     candidate, = retrieve(KnowledgeBase((document,)),
-                          RetrievalQuery(item_ids=("ON-01",)), as_of=day)
+                          RetrievalQuery(item_ids=("ON-01",)), as_of=day, observed_as_of=synthetic_cutoff(day))
     marked = candidate.model_copy(update={field: marker})
     assert audit_candidates((marked,), KnowledgeBase(()), day).answer_marker == expected
 
@@ -118,7 +119,7 @@ def test_labels_guide_keeps_document_event_distinction(document):
     kb = KnowledgeBase((doc,))
     assert not retriever.has_answer_markers(doc)
     assert retriever.retrieve_paragraphs(kb, retriever.RetrievalQuery(keywords=("policy",)),
-                                        as_of=day)
+                                        as_of=day, observed_as_of=synthetic_cutoff(day))
     drafter._guard_document(doc, day)
     assert freshness.unlinked_knowledge(kb, (), datetime(2026, 11, 19, tzinfo=timezone.utc),
                                       since=date(2026, 1, 1)) == (doc,)

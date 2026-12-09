@@ -1,4 +1,5 @@
 """E10-01 AC-04..12. Every credential and personal value is synthetic."""
+from collection_helpers import synthetic_cutoff
 from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import Mock
@@ -116,7 +117,7 @@ def mapping_inputs():
     event = Event(ts=datetime(2026, 9, 1, 12), channel="chat", kind="space_post",
                   actor=case.name, text=SECRET, ref="synthetic-event")
     kwargs = dict(cases=[case], candidates=[CandidateItem(item_id="ON-01", name="합성", owner="인사")],
-                  history=[], query=RetrievalQuery(item_ids=("ON-01",)), as_of=date(2026, 9, 1))
+                  history=[], query=RetrievalQuery(item_ids=("ON-01",)), as_of=date(2026, 9, 1), observed_as_of=synthetic_cutoff(date(2026, 9, 1)))
     return event, kwargs
 
 
@@ -141,8 +142,8 @@ def test_mapper_gate_error_escapes_retry(monkeypatch):
 
 
 def documents():
-    common = dict(kind="policy", title="합성", source="synthetic", version="v1",
-                  effective_from=date(2026, 1, 1), item_ids=(), access_scope="llm_allowed", path=Path("synthetic.md"))
+    common = dict(observed_at="2000-01-01T00:00:00+09:00", kind="policy", title="합성", source="synthetic", version="v1",
+                  effective_from=date(2026, 1, 1), item_ids=(), access_scope="llm_allowed", path=Path("synthetic.md"), observed_basis='manifest', observed_precision='second', observed_kind='observed')
     return (KnowledgeDoc(id="fake-policy", body=SECRET, **common),
             KnowledgeDoc(id="onboarding-checklist", body="| ON-01 | 합성 |", **(common | {"kind": "template", "item_ids": ("ON-01",)})))
 
@@ -152,7 +153,7 @@ def test_drafter_block_is_existing_failure_no_retry(caplog):
     inner = Mock(model="fake")
     drafter = Drafter(inner)
     source, template = documents()
-    outcome = drafter.draft(source, template)
+    outcome = drafter.draft(source, template, as_of=synthetic_cutoff(date(2026,9,1)))
     assert outcome.attempts == 0
     assert (drafter.failures, drafter.gate_blocked, drafter.cache_misses) == (1, 1, 0)
     inner.complete.assert_not_called()
@@ -164,7 +165,7 @@ def test_drafter_gate_error_escapes_retry(monkeypatch):
     monkeypatch.setattr(access, "check_model_input", Mock(side_effect=OSError(SECRET)))
     inner = Mock(model="fake")
     with pytest.raises(ModelGateError):
-        Drafter(inner).draft(*documents())
+        Drafter(inner).draft(*documents(), as_of=synthetic_cutoff(date(2026,9,1)))
     inner.complete.assert_not_called()
 
 
@@ -174,7 +175,7 @@ def test_replay_mapper_block_preserves_published_output(tmp_path):
     from test_pipeline import SyntheticCollector, make_case, make_event, make_rules, mapping_rule, stamp
     from recon.mapper import MappingOutcome
     # Custom/injected mapper must also escalate a blocked outcome.
-    mapper = Mock(general_affairs=(), client=Mock(model="fake"))
+    mapper = Mock(general_affairs=(), client=Mock(model="fake"), kb=KnowledgeBase((documents()[1],)))
     mapper.map.return_value = MappingOutcome(status="rejected", reason_code="model_input_blocked:credential",
                                              event_ref="synthetic", model="fake", attempts=0)
     collector = SyntheticCollector(cases=[make_case(template_history=[], template_version="v1")], events=[make_event(channel="chat", kind="space_post", actor="가온", text="합성 인용")])
@@ -423,7 +424,7 @@ def test_r8_guard_is_created_once_before_retry_loop(monkeypatch, kind):
         Mapper(inner, KnowledgeBase(()), ()).map(event.model_copy(update={"text": "safe"}), **kwargs)
     else:
         source, template = documents()
-        module.Drafter(inner).draft(source.model_copy(update={"body": "safe"}), template)
+        module.Drafter(inner).draft(source.model_copy(update={"body": "safe"}), template, as_of=synthetic_cutoff(date(2026,9,1)))
     assert inner.complete.call_count == 2
     assert wrapper.call_count == 1
 

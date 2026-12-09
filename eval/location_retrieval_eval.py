@@ -2,13 +2,15 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass
 from datetime import date
 import json
 import sys
 from pathlib import Path
 
-from recon.knowledge import KnowledgeBase, KnowledgeDoc
-from recon.retriever import RetrievalQuery, extract_keywords, retrieve_paragraphs, split_paragraphs, _is_effective
+from recon.knowledge import KnowledgeContent
+from recon.retriever import (RetrievalQuery, extract_keywords, split_paragraphs,
+                             is_effective, rank_paragraphs)
 from scripts.build_corpus_manifest import safe_path, walk_files, write_json, validate_output, input_errors
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +30,21 @@ def _knowledge_files():
     root = _inside(ROOT/'data'/'knowledge', ROOT/'data')
     return {path.as_posix(): path for path in walk_files(root)
             if path.is_file() and path.suffix == '.md'} if root.exists() else {}
+
+
+@dataclass(frozen=True)
+class DiagnosticCorpus:
+    # Content-only inventory: this cannot be supplied as runtime KnowledgeBase.
+    docs: tuple[KnowledgeContent, ...]
+
+
+def retrieve_paragraphs(corpus: DiagnosticCorpus, query, *, as_of, purpose, top_k,
+                        exclude_doc_ids=()):
+    """Rank diagnostic inventory, then audit observation evidence separately below."""
+    if purpose != 'code':
+        raise ValueError('diagnostic_code_only')
+    return rank_paragraphs(corpus.docs, query, as_of=as_of, purpose=purpose,
+                           top_k=top_k, exclude_doc_ids=exclude_doc_ids)
 
 
 def _documents(corpus):
@@ -53,7 +70,7 @@ def _documents(corpus):
                 # 원본 사람별 기록·CSV 속성은 조회하지 않고 파일 메타데이터만 검색한다.
                 body = row.get('relative_path', path.name)
         version = row.get('version', 'unknown')
-        doc = KnowledgeDoc(id=row['doc_id'], kind=row['kind'] if row['kind'] in
+        doc = KnowledgeContent(id=row['doc_id'], kind=row['kind'] if row['kind'] in
             {'policy', 'procedure', 'rule', 'template', 'history', 'glossary'} else 'history',
             title=row.get('relative_path', row['doc_id']), source=row['source_path'], version=version,
             effective_from=date.fromisoformat(row['effective_from']) if row.get('effective_from') else date.min,
@@ -61,14 +78,14 @@ def _documents(corpus):
             item_ids=tuple(row.get('item_ids', [])), access_scope='code_only', body=body, path=path)
         docs.append(doc)
         entries[(doc.id, doc.version)] = row
-    return KnowledgeBase(tuple(docs)), entries
+    return DiagnosticCorpus(tuple(docs)), entries
 
 
 def _retrievable_locations(kb, expected, as_of=None):
     """검색 가능 분모는 말뭉치 내 문서·앵커의 존재로 정의한다."""
     available = set()
     for doc in kb.docs:
-        if as_of is not None and not _is_effective(doc, as_of):
+        if as_of is not None and not is_effective(doc, as_of):
             continue
         paragraphs = split_paragraphs(doc)
         if paragraphs:

@@ -2,6 +2,9 @@
 
 앞쪽 테스트는 가짜 수집기로 돌아 데이터팩이 없어도 된다. 마지막 테스트만 data/mock 이 필요하다.
 """
+from collection_helpers import synthetic_cutoff
+
+from collection_helpers import SuccessfulCollection
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -18,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 RULES = yaml.safe_load((ROOT / "rules" / "evidence_rules.yaml").read_text(encoding="utf-8"))
 
 
-class FakeCollector:
+class FakeCollector(SuccessfulCollection):
     """입사자 1명, ON-38 만 09-14 에 체크되는 수집기."""
 
     case = Case(case_id="T-1", name="가상 입사자", confirmed_on=date(2026, 8, 10), start_on=date(2026, 9, 1),
@@ -125,10 +128,10 @@ def cli_inputs(tmp_path, monkeypatch):
         (mock / filename).write_text("", encoding="utf-8", newline="\n")
     kb_dir = tmp_path / "data/knowledge"
     kb_dir.mkdir()
-    kb = KnowledgeBase((KnowledgeDoc(
+    kb = KnowledgeBase((KnowledgeDoc(observed_at="2000-01-01T00:00:00+09:00",
         id="onboarding-checklist", kind="template", title="합성 양식", source="synthetic",
         version="v3", effective_from="2026-07-01", item_ids=("ON-01",),
-        access_scope="code_only", body="합성 양식", path=kb_dir / "template.md"),))
+        access_scope="code_only", body="합성 양식", path=kb_dir / "template.md", observed_basis='manifest', observed_precision='second', observed_kind='observed'),))
     meta = kb.docs[0].model_dump(mode="json", exclude={"body", "path"})
     (kb_dir / "template.md").write_text("---\n" + yaml.safe_dump(meta) + "---\n합성 양식", encoding="utf-8", newline="\n")
     rules = dict(version=1, template="v3", roles={}, items=[dict(
@@ -287,7 +290,7 @@ def test_fake_signal_uses_rules_without_recomputing_candidates(cli_inputs, monke
     outcome = mapper.map(event, cases=[FakeCollector.case],
                          candidates=[CandidateItem(item_id="ON-01", name="합성 항목", owner="인사")],
                          history=[], query=RetrievalQuery(item_ids=("ON-01",)),
-                         as_of=event.ts.date())
+                         as_of=event.ts.date(), observed_as_of=synthetic_cutoff(event.ts.date()))
     if len(signals) == 1:
         assert outcome.status == "accepted"
         assert outcome.result.signal == signals[0]
@@ -328,7 +331,7 @@ def test_replay_mapper_preserves_budget_outcome_and_event_count(cli_inputs):
                   actor=FakeCollector.case.name, text="합성 인용", ref="synthetic:budget")
     options = dict(cases=[FakeCollector.case], candidates=[CandidateItem(
         item_id="ON-01", name="합성 항목", owner="인사")], history=[],
-        query=RetrievalQuery(item_ids=("ON-01",)), as_of=event.ts.date())
+        query=RetrievalQuery(item_ids=("ON-01",)), as_of=event.ts.date(), observed_as_of=synthetic_cutoff(event.ts.date()))
     first = mapper.map(event, **options)
     assert first.status == "accepted" and mapper.blocked_events == 0
     blocked = mapper.map(event.model_copy(update={"ref": "synthetic:blocked"}), **options)

@@ -7,24 +7,28 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+import hashlib
+import json
 from datetime import date, datetime, timedelta, timezone
 from types import MappingProxyType
 
 from recon.access import AccessPolicy, ModelInputBlocked, default_access_policy
 from recon.answer_markers import has_event_answer_marker
-from recon.collectors import Collector, is_collectable, template_version_on
+from recon.collectors import Collector, PolicyCollector, is_collectable, template_version_on
+from recon.snapshot import require_collection
 from recon.context import CandidateItem
 from recon.deadlines import item_due
 from recon.drafter import TITLE_FIELD, VERSION_SUMMARY_FIELD, row_cells
 from recon.evidence import evaluate_rule
 from recon.judge import KST, judge_item
-from recon.knowledge import CHECKLIST_DOC_ID, KnowledgeBase, active_items, is_retroactive
+from recon.knowledge import CHECKLIST_DOC_ID, KnowledgeBase, KnowledgeError, active_items, is_retroactive
 from recon.mapper import Mapper, MappingOutcome, redact, should_map
 from recon.models import Case, CheckState, Event, MappingResult
 from recon.output import SCHEMA_VERSION, CaseStatus, EvidenceOut, ItemStatus, StatusFile
 from recon.retriever import RetrievalQuery
 
 _EVENTS_SINCE = datetime.min.replace(tzinfo=timezone(timedelta(hours=9)))
+MemoKey = tuple[str, str, str, str, str, str, str, str]
 
 
 def _timestamp(event: Event) -> datetime:
@@ -85,7 +89,7 @@ def run(collector: Collector, rules: dict, as_of: datetime, *,
         prev: StatusFile | None = None,
         mapper: Mapper | None = None,
         knowledge: KnowledgeBase | None = None,
-        memo: dict[tuple[str, str], MappingOutcome] | None = None,
+        memo: dict[MemoKey, MappingOutcome] | None = None,
         holidays: frozenset[date] | set[date] | None = None,
         policy: AccessPolicy | None = None) -> StatusFile:
     """as_of 기준으로 진행 중인 모든 케이스를 판정해 status.json 한 장을 돌려준다.
@@ -94,7 +98,8 @@ def run(collector: Collector, rules: dict, as_of: datetime, *,
     - prev   : 전날 결과. history · days_wrong 를 이어 쌓는 데 쓴다. None 이면 첫날
     - knowledge : 매퍼 사용 시 필수. 매퍼 없이 None이면 모든 규칙과 기존 소급 기한을 쓴다
     - mapper : None 이면 LLM 을 부르지 않는다 (등급 A · H 만으로 판정)
-    - memo   : 실행 내 (case_id, ref) 매핑 결과. 리플레이는 날짜 사이에 같은 dict를 전달한다
+    - memo   : 실행 내 (case_id, ref, 현재 이벤트·후보·관측 지식·history·case·policy 지문) 매핑 결과. 리플레이는 날짜 사이에 같은 dict를 전달한다
+      memo는 같은 mapper 설정에서만 재사용한다.
     - holidays : 평소 기한을 앞 평일로 당길 공휴일 집합. None 이면 주말만 보정한다
 
     파일을 쓰지 않는다. 쓰기는 부르는 쪽이 recon.output.write_json(status_path(day)) 로 한다.
@@ -107,6 +112,9 @@ def run(collector: Collector, rules: dict, as_of: datetime, *,
     if "items" not in rules or "roles" not in rules:
         raise ValueError("rules must contain items and roles")
 
+    collector = PolicyCollector(collector, policy)
+    require_collection(collector, as_of, policy)
+    knowledge = knowledge.observable(as_of) if knowledge is not None else None
     prev_items = {(c.case_id, i.item_id): i
                   for c in (prev.cases if prev else []) for i in c.items}
     memo = {} if memo is None else memo
@@ -159,8 +167,23 @@ def _usable_events(events: list[Event], as_of: datetime, policy: AccessPolicy | 
     return [event for event in events if is_collectable(event, policy) and event.ts <= as_of]
 
 
+def _input_fingerprint(value) -> str:
+    """Keep canonical input hashes in memo keys, never raw event or case data."""
+    payload = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
+def _knowledge_fingerprint(kb: KnowledgeBase) -> str:
+    """Conservatively hash every observable edition used by internal mapper retrieval."""
+    documents = sorted(json.dumps(doc.model_dump(mode='json'),
+                                  ensure_ascii=False, sort_keys=True)
+                       for doc in kb.docs)
+    payload = json.dumps([kb.allow_replay, documents], ensure_ascii=False)
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()
+
+
 def _mapped_evidence(mapper: Mapper, case: Case, rules: dict, events: Sequence[Event],
-                     kb: KnowledgeBase, memo: dict[tuple[str, str], MappingOutcome], policy: AccessPolicy
+                     kb: KnowledgeBase, memo: dict[MemoKey, MappingOutcome], policy: AccessPolicy
                      ) -> dict[str, list[EvidenceOut]]:
     """이벤트 시각에 격리한 매핑 결과만 실행 메모에 보존한다."""
     pool = sorted((e for e in events if is_collectable(e, policy) and not _answer_marker(e)
@@ -168,22 +191,37 @@ def _mapped_evidence(mapper: Mapper, case: Case, rules: dict, events: Sequence[E
                    and should_map(e, case, mapper.general_affairs)),
                   key=lambda e: (_timestamp(e), e.ref))
     mapped: dict[str, list[EvidenceOut]] = {}
+    case_key = _input_fingerprint(case.model_dump(mode='json'))
+    policy_key = _input_fingerprint(sorted(policy.allowed))
+    event_keys = {id(event): _input_fingerprint(event.model_dump(mode='json')) for event in pool}
     seen = set()
     for event in pool:
         if event.ref in seen:
             continue
         seen.add(event.ref)
         timestamp = _timestamp(event)
-        selection = candidates_for(event, case, rules, events, timestamp, kb=kb, policy=policy)
+        event_kb = kb.observable(timestamp)
+        selection = candidates_for(event, case, rules, events, timestamp, kb=event_kb, policy=policy)
         if not selection:
             continue
-        key = case.case_id, event.ref
+        mapper_kb = getattr(mapper, 'kb', None)
+        if not isinstance(mapper_kb, KnowledgeBase):
+            raise KnowledgeError('mapper_knowledge_unavailable')
+        mapper_view = mapper_kb.observable(timestamp)
+        candidates_key = hashlib.sha256(json.dumps(
+            [item.model_dump(mode='json') for item in selection.items],
+            ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
+        history = [e for e in pool if _timestamp(e) < timestamp]
+        history_key = _input_fingerprint([
+            event_keys[id(prior)] for prior in history])
+        event_key = event_keys[id(event)]
+        key = (case.case_id, event.ref, event_key, candidates_key,
+               _knowledge_fingerprint(mapper_view), history_key, case_key, policy_key)
         if key not in memo:
-            history = [e for e in pool if _timestamp(e) < timestamp]
             memo[key] = mapper.map(
                 event, cases=[case], candidates=selection.items, history=history,
                 query=RetrievalQuery(item_ids=tuple(c.item_id for c in selection)),
-                as_of=timestamp.date(), policy=policy)
+                as_of=timestamp.date(), policy=policy, observed_as_of=timestamp)
         outcome = memo[key]
         if (outcome.reason_code or "").startswith("model_input_blocked:"):
             raise ModelInputBlocked(outcome.reason_code.split(":", 1)[1])

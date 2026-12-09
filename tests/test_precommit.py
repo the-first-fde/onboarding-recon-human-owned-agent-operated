@@ -1,4 +1,6 @@
 """E8-30-06: synthetic evidence confirms only supported precommit edits."""
+
+from collection_helpers import SuccessfulCollection
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -18,9 +20,9 @@ def instant(day=10):
 
 
 def document(doc_id, body, kind='policy', **updates):
-    values = dict(id=doc_id, kind=kind, title='Synthetic', source='synthetic:source',
+    values = dict(observed_at="2000-01-01T00:00:00+09:00", id=doc_id, kind=kind, title='Synthetic', source='synthetic:source',
                   version='v1', effective_from=date(2026, 2, 1), effective_to=None,
-                  item_ids=(), access_scope='llm_allowed', body=body, path=Path('synthetic.md'))
+                  item_ids=(), access_scope='llm_allowed', body=body, path=Path('synthetic.md'), observed_basis='manifest', observed_precision='second', observed_kind='observed')
     return KnowledgeDoc(**(values | updates))
 
 
@@ -83,7 +85,7 @@ def test_proposal_confirmation_and_daily_carry(evidence, op, quote):
                              rules_version='synthetic', knowledge_version='synthetic', signals=[],
                              proposals=[proposal], summary=FreshnessFile.summarize([], [proposal]))
 
-    class Collector:
+    class Collector(SuccessfulCollection):
         def cases(self, as_of):
             return []
 

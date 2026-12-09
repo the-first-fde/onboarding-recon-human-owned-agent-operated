@@ -13,11 +13,12 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from recon.access import AccessPolicy, default_access_policy
-from recon.collectors import Collector, is_collectable
+from recon.collectors import Collector, PolicyCollector, is_collectable
+from recon.snapshot import CollectionFailed, ObservationAmbiguous, require_collection
 from recon.drafter import Drafter
 from recon.freshness import detect_signals, unlinked_knowledge
 from recon.judge import KST
-from recon.knowledge import KnowledgeBase, KnowledgeDoc, _check_versions, load_knowledge
+from recon.knowledge import KnowledgeBase, KnowledgeDoc, with_capture, _check_versions, load_knowledge
 from recon.notion_normalize import DOC_ID, NotionReadError, checked_path
 from recon.output import Decision, FreshnessFile, freshness_path, read_freshness, write_json
 from recon.proposals import TARGET_DOCS, build_freshness
@@ -82,10 +83,13 @@ def load_observations(root: Path) -> tuple[Observation, ...]:
                 if observed_at.tzinfo is None or observed_at.utcoffset() is None:
                     raise ValueError
                 times.append(observed_at.astimezone(KST))
-            kb = load_knowledge(folder)
-            if {doc.id for doc in kb.docs} != set(documents) or not kb.docs:
+            kb = load_knowledge(folder, observation_times={
+                key: datetime.fromisoformat(value['observed_at'])
+                for key, value in documents.items()})
+            docs = tuple(with_capture(doc, datetime.fromisoformat(documents[doc.id]['observed_at']), 'manifest') for doc in kb.docs)
+            if {doc.id for doc in kb.docs} != set(documents) or len(kb.docs) != len(documents):
                 raise ValueError
-            observations.append(Observation(folder, max(times), kb.docs))
+            observations.append(Observation(folder, max(times), docs))
         if not observations:
             raise ValueError
         return tuple(sorted(observations, key=lambda o: (o.observed_at, o.folder.name)))
@@ -101,22 +105,22 @@ def fold(observations: tuple[Observation, ...]) -> KnowledgeBase:
     originals: dict[tuple[str, str], KnowledgeDoc] = {}
     latest: dict[str, tuple[str, str]] = {}
     folded: dict[tuple[str, str], KnowledgeDoc] = {}
-    for observation in sorted(observations, key=lambda o: (o.observed_at, o.folder.name)):
-        for doc in observation.docs:
-            key = (doc.id, doc.version)
-            if key in originals:
-                if doc.model_dump(exclude={'path'}) != originals[key].model_dump(exclude={'path'}):
-                    raise LiveRunError('version_conflict', doc.id)
-                continue
-            previous_key = latest.get(doc.id)
-            if previous_key is not None:
-                previous = folded[previous_key]
-                if doc.effective_from <= previous.effective_from:
-                    raise LiveRunError('effective_order', doc.id)
-                folded[previous_key] = previous.model_copy(update={'effective_to': doc.effective_from})
-            originals[key] = doc
-            folded[key] = doc
-            latest[doc.id] = key
+    for doc in sorted((doc for observation in observations for doc in observation.docs),
+                      key=lambda doc: (doc.observed_at, doc.id, doc.version, doc.path.as_posix())):
+        key = (doc.id, doc.version)
+        if key in originals:
+            if doc.model_dump(exclude={'path', 'observed_at'}) != originals[key].model_dump(exclude={'path', 'observed_at'}):
+                raise LiveRunError('version_conflict', doc.id)
+            continue
+        previous_key = latest.get(doc.id)
+        if previous_key is not None:
+            previous = folded[previous_key]
+            if doc.effective_from <= previous.effective_from:
+                raise LiveRunError('effective_order', doc.id)
+            folded[previous_key] = previous.model_copy(update={'effective_to': doc.effective_from})
+        originals[key] = doc
+        folded[key] = doc
+        latest[doc.id] = key
     docs = tuple(sorted(folded.values(), key=lambda d: (d.id, d.effective_from)))
     try:
         _check_versions(docs)
@@ -238,6 +242,8 @@ def run_live(snapshots_root: Path, runs_root: Path, collector: Collector, rules:
     if prev is not None and as_of < prev.as_of:
         raise LiveRunError('stale_snapshot')
     try:
+        collector = PolicyCollector(collector, policy)
+        require_collection(collector, as_of, policy)
         if prev is not None:
             last_run = prev.as_of.astimezone(KST).date()
         else:
@@ -266,6 +272,8 @@ def run_live(snapshots_root: Path, runs_root: Path, collector: Collector, rules:
             'knowledge_version': f'{NOTION_PREFIX}{result.knowledge_version}'})
     except LiveRunError:
         raise
+    except (CollectionFailed, ObservationAmbiguous) as error:
+        raise LiveRunError(error.code) from None
     except Exception as error:
         _LOG.debug('%s', type(error).__name__)
         raise LiveRunError('engine_failed') from None

@@ -1,6 +1,6 @@
 """E8-26 link checks: fake identifiers only, no live entry point calls."""
 import json
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import pytest
@@ -18,7 +18,8 @@ def allow():
 
 
 def knowledge(**changes):
-    values = dict(id="guide", kind="policy", title="Synthetic", source="notion:guide", version="v1",
+    values = dict(observed_at="2000-01-01T00:00:00+09:00", observed_precision="second",
+                  observed_basis="declared synthetic capture", observed_kind="observed", id="guide", kind="policy", title="Synthetic", source="notion:guide", version="v1",
                   effective_from=date(2026, 1, 1), item_ids=(), access_scope="llm_allowed", body="Synthetic", path=Path("fake.md"))
     return KnowledgeBase((KnowledgeDoc(**(values | changes)),))
 
@@ -121,6 +122,11 @@ def test_mock_main_keeps_links_on_normalization_failure(tmp_path, monkeypatch, c
         assert allowlist == entries
         return raw
     monkeypatch.setattr(p, 'fetch_pages', fetch)
+    class SyntheticCaptureClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 11, 23, 9, tzinfo=tz)
+    monkeypatch.setattr(p, 'datetime', SyntheticCaptureClock)
     labels = tmp_path / 'labels.json'
     labels.write_text(json.dumps({'scenarios': {
         'R1': {'docs': ['onboarding-checklist@v3.2'], 'rows': ['ON-30', 'ON-32'],

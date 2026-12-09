@@ -1,7 +1,7 @@
 """E3-07/E3-08: 합성 지식 로더·정답 격리와 로컬 지식 메타데이터를 검증한다."""
 import ast
 from dataclasses import FrozenInstanceError
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 import pytest
@@ -15,12 +15,12 @@ from recon.knowledge import (
 )
 
 BODY = "SYNTHETIC_BODY_SENTINEL\n# Synthetic knowledge\n"
-META = {
+META = {"observed_at": "2000-01-01T00:00:00+09:00",
     "id": "sample-policy", "kind": "policy", "title": "Synthetic policy",
     "source": "synthetic/policy.md", "version": "v1",
     "effective_from": "2026-01-01", "effective_to": "2026-02-01",
     "item_ids": ["ON-01", "ON-56"], "access_scope": "llm_allowed",
-}
+'observed_basis': 'manifest', 'observed_precision': 'second', 'observed_kind': 'observed'}
 LOCAL_KNOWLEDGE = Path(__file__).resolve().parents[1] / "data/knowledge"
 
 
@@ -49,6 +49,8 @@ def test_model_values_and_immutability(tmp_path):
     assert doc.model_dump() == META | {
         "effective_from": date(2026, 1, 1), "effective_to": date(2026, 2, 1),
         "item_ids": ("ON-01", "ON-56"), "body": BODY, "path": path,
+        "observed_at": datetime.fromisoformat(META['observed_at']),
+        "observed_kind": "observed", "observed_precision": "second", "observed_basis": "manifest",
     }
     with pytest.raises(ValidationError):
         doc.title = "Changed"
@@ -284,7 +286,7 @@ def test_module_has_only_local_parsing_dependencies():
             imports.add(node.module)
     assert imports <= {
         "__future__", "re", "dataclasses", "datetime", "pathlib", "typing", "yaml", "pydantic",
-        "recon.collectors", "recon.models", "recon.answer_markers",
+        "recon.clock", "recon.snapshot", "recon.models", "recon.answer_markers",
     }
 
 

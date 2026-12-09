@@ -107,7 +107,7 @@ def test_live_errors_are_failures_and_do_not_leak(response):
 
 def test_live_semantic_difference_and_same_context_per_pair(inputs):
     mock, knowledge, _, _ = inputs
-    response = json.loads(next((mock / "llm_cache").glob("*.json")).read_text(encoding="utf-8"))["response"]
+    response = json.loads(sorted((mock / "llm_cache").glob("*.json"))[0].read_text(encoding="utf-8"))["response"]
     contexts = []
     class Client:
         model = DRAFT_MODEL
@@ -163,7 +163,7 @@ def test_client_missing_cache_preserves_failure(inputs):
 
 def test_live_report_only_contains_template_item_ids(inputs):
     mock, knowledge, _, _ = inputs
-    raw = json.loads(next((mock / "llm_cache").glob("*.json")).read_text(encoding="utf-8"))["response"]
+    raw = json.loads(sorted((mock / "llm_cache").glob("*.json"))[0].read_text(encoding="utf-8"))["response"]
     payload = json.loads(raw)
     valid = payload["drafts"][0]
     arbitrary = ["PRIVATE ITEM SENTINEL", "ON-99", "arbitrary/not-an-item"]
@@ -208,7 +208,8 @@ def test_normcase_case_sensitive_branch_on_case_folding_host(tmp_path, monkeypat
 
 
 def document(**changes):
-    values = dict(id="onboarding-checklist", kind="template", title="Synthetic",
+    values = dict(observed_at="2000-01-01T00:00:00+09:00", observed_precision="second",
+                  observed_basis="declared synthetic capture", observed_kind="observed", id="onboarding-checklist", kind="template", title="Synthetic",
                   source="synthetic", version="v1", effective_from=date(2026, 1, 1),
                   item_ids=("ON-01",), access_scope="llm_allowed", path=Path("synthetic.md"),
                   body="## Synthetic section\n| ID | 항목 | 담당 |\n| --- | --- | --- |\n| ON-01 | Setup | HR |\n")
@@ -489,9 +490,26 @@ def test_one_character_body_difference_keeps_b2_first_after_execution_failure(in
     assert "draft_incomplete" in report.boundaries["B7"]["reason"]
 
 
+def prepare_single_edition_request(mock, knowledge):
+    (knowledge / "doc-0.md").unlink()
+    edition = knowledge / "doc-1.md"
+    edition.write_text(edition.read_text(encoding="utf-8").replace(
+        "effective_from: '2026-11-19'", "effective_from: '2026-11-18'"),
+        encoding="utf-8", newline="\n")
+    # Re-record this synthetic request under its actual updated input key.
+    from recon.knowledge import parse_knowledge_file
+    template = parse_knowledge_file(edition)
+    source = parse_knowledge_file(knowledge / "doc-2.md")
+    system, user = build_draft_context(source, template, as_of=instant(19))
+    key = hashlib.sha256(json.dumps([DRAFT_MODEL, PROMPT_VERSION, system, user], ensure_ascii=False).encode("utf-8")).hexdigest()
+    response = json.loads(sorted((mock / "llm_cache").glob("*.json"))[0].read_text(encoding="utf-8"))["response"]
+    (mock / "llm_cache" / f"{key}.json").write_text(json.dumps({"model": DRAFT_MODEL,
+        "prompt_version": PROMPT_VERSION, "response": response}), encoding="utf-8", newline="\n")
+
+
 def test_different_prompt_hash_is_reported_before_business_result(inputs, monkeypatch):
     mock, knowledge, rules, out = inputs
-    (knowledge / "doc-0.md").unlink()
+    prepare_single_edition_request(mock, knowledge)
     factory = eq._client
     clients = []
     class ChangedRecording(eq.RecordingClient):
@@ -518,7 +536,7 @@ def test_s5_rejection_survives_later_observation(inputs):
     mock, knowledge, rules, out = inputs
     from recon.knowledge import parse_knowledge_file
     from recon.output import read_freshness
-    response = json.loads(next((mock / "llm_cache").glob("*.json")).read_text(encoding="utf-8"))["response"]
+    response = json.loads(sorted((mock / "llm_cache").glob("*.json"))[0].read_text(encoding="utf-8"))["response"]
     response = response.replace("ON-01", "ON-03")
     for path in knowledge.glob("*.md"):
         text = path.read_text(encoding="utf-8").replace("ON-01", "ON-03")
@@ -624,7 +642,7 @@ def test_r1_continues_across_days_after_b2_difference(inputs):
 def test_prompt_difference_and_draft_failure_obey_comparison_order(inputs, monkeypatch,
                                                                   preparation, expected_first):
     mock, knowledge, rules, out = inputs
-    (knowledge / "doc-0.md").unlink()
+    prepare_single_edition_request(mock, knowledge)
     factory = eq._client
     clients = []
     class MissingResponse(eq.RecordingClient):
@@ -1008,8 +1026,9 @@ def test_live_client_main_loads_selected_knowledge(inputs, tmp_path, monkeypatch
     select = eq.input_path
     monkeypatch.setattr(eq, "input_path", lambda path: select(knowledge if path == requested else path))
     reads = []
-    def load_selected(path):
+    def load_selected(path, *, allow_replay):
         assert path == knowledge
+        assert allow_replay is False
         reads.append(path)
         return KnowledgeBase((document(id="ga-procedure", kind="policy"),
                               document(id="ai-security-guide", kind="policy"),
@@ -1213,7 +1232,7 @@ def test_apptest_compares_actual_source_runs(inputs, monkeypatch, record_propert
 @pytest.mark.parametrize("field", ["proposed", "check.fields", "quote", "section"])
 def test_live_compares_validated_content_without_disclosing_it(inputs, field):
     mock, knowledge, _, _ = inputs
-    raw = json.loads(next((mock / "llm_cache").glob("*.json")).read_text(encoding="utf-8"))["response"]
+    raw = json.loads(sorted((mock / "llm_cache").glob("*.json"))[0].read_text(encoding="utf-8"))["response"]
     changed = json.loads(raw)
     item = changed["drafts"][0]
     if field == "proposed":
@@ -1244,7 +1263,7 @@ def test_live_compares_validated_content_without_disclosing_it(inputs, field):
 
 def test_live_uses_drafter_business_validation_and_rejection_codes(inputs):
     mock, knowledge, _, _ = inputs
-    raw = json.loads(next((mock / "llm_cache").glob("*.json")).read_text(encoding="utf-8"))["response"]
+    raw = json.loads(sorted((mock / "llm_cache").glob("*.json"))[0].read_text(encoding="utf-8"))["response"]
     value = json.loads(raw)
     value["drafts"].append(value["drafts"][0] | {"quote": "PRIVATE UNSUPPORTED QUOTE"})
     class Client:
@@ -1293,7 +1312,7 @@ def test_fixed_client_failures_keep_side_and_safe_code(inputs, monkeypatch, side
 
 def test_live_compares_business_rejection_reasons(inputs):
     mock, knowledge, _, _ = inputs
-    raw = json.loads(next((mock / "llm_cache").glob("*.json")).read_text(encoding="utf-8"))["response"]
+    raw = json.loads(sorted((mock / "llm_cache").glob("*.json"))[0].read_text(encoding="utf-8"))["response"]
     quote = json.loads(raw)
     quote["drafts"][0]["quote"] = "PRIVATE UNKNOWN QUOTE"
     check = json.loads(raw)
@@ -1367,7 +1386,7 @@ def test_fixed_cli_cleans_temporary_work_and_handles_unexpected_errors(inputs, m
 
 def test_live_cli_maps_incomplete_to_exit_three(inputs, monkeypatch, capsys):
     _, knowledge, _, out = inputs
-    monkeypatch.setattr(eq, 'load_knowledge', lambda *args: KnowledgeBase((
+    monkeypatch.setattr(eq, 'load_knowledge', lambda *args, **kwargs: KnowledgeBase((
         document(id='ga-procedure', kind='policy'), document(id='ai-security-guide', kind='policy'),
         document(version='v3'), document(version='v3.1'))))
     monkeypatch.setattr(eq, 'compare_live_clients', lambda *a, **k: {
@@ -1422,7 +1441,7 @@ def test_live_execution_failure_takes_precedence_over_other_pair_difference(inpu
 
 def test_live_cli_import_error_is_safe_and_preserves_previous_report(inputs, monkeypatch, capsys):
     _, knowledge, _, out = inputs
-    monkeypatch.setattr(eq, 'load_knowledge', lambda *args: KnowledgeBase((
+    monkeypatch.setattr(eq, 'load_knowledge', lambda *args, **kwargs: KnowledgeBase((
         document(id='ga-procedure', kind='policy'), document(id='ai-security-guide', kind='policy'),
         document(version='v3'), document(version='v3.1'))))
     def fail(*args, **kwargs):

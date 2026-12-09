@@ -1,4 +1,5 @@
 """E4-06: 합성 입력만 사용하는 Context Builder 계약·격리 검증."""
+from collection_helpers import synthetic_cutoff
 import ast
 import inspect
 import json
@@ -49,11 +50,11 @@ def inputs(tmp_path):
         {"id": "private", "access_scope": "code_only", "body": "PRIVATE_SENTINEL"},
     ]
     for index, changes in enumerate(rows):
-        meta = {
+        meta = {"observed_at": "2000-01-01T00:00:00+09:00",
             "kind": "policy", "title": "가상 규칙", "source": "synthetic/policy",
             "version": "v1", "effective_from": "2026-01-01", "effective_to": None,
             "item_ids": ["ON-01"], "access_scope": "llm_allowed",
-        } | changes
+        'observed_basis': 'manifest', 'observed_precision': 'second', 'observed_kind': 'observed'} | changes
         body = meta.pop("body")
         (tmp_path / f"{index}.md").write_text(
             "---\n" + yaml.safe_dump(meta, allow_unicode=True) + "---\n" + body,
@@ -73,7 +74,7 @@ def inputs(tmp_path):
         history=[event("old", ts="2026-11-18T12:00:00+09:00"),
                  event("recent", ts="2026-11-19T11:00:00+09:00")],
         output_model=MappingResult, as_of=DAY,
-    )
+    observed_as_of=synthetic_cutoff(DAY))
 
 
 def slot(bundle, id_):
@@ -172,7 +173,7 @@ def test_retrieve_is_called_with_llm_and_current_signal(inputs, monkeypatch):
         return original(kb, query, **kwargs)
     monkeypatch.setattr(context, "retrieve", spy)
     build_context(**inputs)
-    assert calls == [dict(as_of=DAY, purpose="llm", top_k=5, signal=inputs["event"])]
+    assert calls == [dict(as_of=DAY, purpose="llm", top_k=5, signal=inputs["event"], observed_as_of=synthetic_cutoff(DAY))]
     assert "purpose" not in inspect.signature(build_context).parameters
 
 
@@ -180,7 +181,7 @@ def test_version_boundaries_and_empty_knowledge(inputs):
     for day, expected in [("2026-09-02", "v3"), ("2026-09-03", "v3.1"),
                           ("2026-11-19", "v3.2")]:
         bundle = build_context(**(inputs | {
-            "as_of": date.fromisoformat(day), "event": event(ts=day + "T12:00:00"),
+            "as_of": date.fromisoformat(day), "observed_as_of": synthetic_cutoff(date.fromisoformat(day)), "event": event(ts=day + "T12:00:00"),
             "history": [], "query": RetrievalQuery(doc_ids=("checklist",)),
         }))
         assert slot(bundle, "S3").refs == ("kms:checklist@" + expected,)
@@ -336,7 +337,7 @@ def test_empty_knowledge_distinguishes_no_match_from_budget_omission(inputs):
 def test_candidate_ref_must_match_kms_doc_id_and_version(inputs, monkeypatch, ref):
     candidate = context.retrieve(
         inputs["kb"], RetrievalQuery(doc_ids=("alpha",)), as_of=DAY,
-    )[0]
+    observed_as_of=synthetic_cutoff(DAY))[0]
     monkeypatch.setattr(context, "retrieve", lambda *args, **kwargs: (
         candidate.model_copy(update={"ref": ref}),
     ))

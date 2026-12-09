@@ -12,7 +12,7 @@ import re
 import secrets
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
-from datetime import date, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol
 
@@ -212,10 +212,13 @@ class Mapper:
 
     def map(self, event: Event, *, cases: Sequence[Case],
             candidates: Sequence[CandidateItem], history: Sequence[Event],
-            query: RetrievalQuery, as_of: date, policy: AccessPolicy | None = None) -> MappingOutcome:
+            query: RetrievalQuery, as_of: date, policy: AccessPolicy | None = None,
+            observed_as_of: datetime | None = None) -> MappingOutcome:
         from recon.context import ContextError, build_context
         from recon.collectors import is_collectable
 
+        if observed_as_of is None:
+            raise ValueError('observed_as_of is required')
         policy = self.policy if policy is None else policy
 
         safe_ref = safe_event_ref(event.ref)
@@ -247,7 +250,7 @@ class Mapper:
             bundle = build_context(
                 instructions=self.instructions, event=event, cases=allowed,
                 candidates=candidates, kb=self.kb, query=query, history=history,
-                as_of=as_of, budget=self.budget, output_model=MappingResult,
+                as_of=as_of, observed_as_of=observed_as_of, budget=self.budget, output_model=MappingResult,
             )
         except ContextError:
             return finish("rejected", "context_error", 0)
