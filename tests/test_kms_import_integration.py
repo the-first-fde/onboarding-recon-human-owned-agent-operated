@@ -576,6 +576,20 @@ def test_t_first_import_rejects_metadata_tampering(kms, old, new):
     assert _rows(engine, 'SELECT status FROM recon.access_sync_state') == [('failed',)]
 
 
+def test_u2_first_import_rejects_scope_above_approval_ceiling(kms):
+    from recon.kms_db import KmsImportError
+    engine, root, rules = kms
+    entry = _approved_entry(root / 'first.md')
+    entry['access_scope'] = 'code_only'
+    _set_approved(root, [entry])
+    with pytest.raises(KmsImportError, match='^kms_approval_mismatch$'):
+        _import_knowledge(engine, root, rules)
+    assert _rows(engine, 'SELECT count(*) FROM recon.knowledge_doc') == [(0,)]
+    assert _rows(engine, 'SELECT count(*) FROM recon.access_current') == [(0,)]
+    assert _rows(engine, 'SELECT count(*) FROM recon.index_version') == [(0,)]
+    assert _rows(engine, 'SELECT status,manifest_digest FROM recon.access_sync_state') == [('failed', None)]
+
+
 def test_t_scope_ceiling_and_restriction_survives_failure(kms):
     from recon.kms_db import KmsImportError
     engine, root, rules = kms

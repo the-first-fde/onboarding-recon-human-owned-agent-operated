@@ -51,6 +51,21 @@ def test_t1_t3_approval_format_and_scope_order():
         _parse_approval_list(yaml.safe_dump({'editions':[item, item]}).encode('utf-8'))
 
 
+def test_u1_scope_comparison_uses_explicit_rank(monkeypatch):
+    import recon.kms_db as kms
+    doc = parse_knowledge_bytes(Path('synthetic.md'), knowledge_bytes())
+    approval = {'content_hash': content_hash(doc), 'edition_hash': kms.edition_hash(doc),
+                'access_scope': 'code_only'}
+    restricted = doc.model_copy(update={'access_scope': 'code_only'})
+    assert not kms._approval_matches(doc, approval)
+    approval['access_scope'] = 'llm_allowed'
+    assert kms._approval_matches(restricted, approval)
+    monkeypatch.setattr(kms, '_SCOPE_RANK', {'code_only': 1, 'llm_allowed': 0})
+    assert not kms._approval_matches(restricted, approval)
+    approval['access_scope'] = 'code_only'
+    assert kms._approval_matches(doc, approval)
+
+
 def test_t5_unexpected_snapshot_error_marks_sync_failed(monkeypatch):
     import recon.kms_db as kms
     from test_kms_import_unit import _patch_import, _FakeEngine, _FakeConnection

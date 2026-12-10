@@ -81,7 +81,7 @@ v1 KMS 는 Markdown + YAML front matter 파일이고, 검색은 메타데이터 
 
 1. **승인 근거는 저장소 승인 목록이다.** `rules/kms_approved_editions.yaml` 의 항목 `(doc_id, version, content_hash, access_scope, edition_hash)` 이 그 판의 승인 근거이고, 목록 변경은 PR 리뷰로 승인한다. 지식 생성 도구와 import 는 목록을 고치지 않는다. 목록에는 본문 · 개인정보 · 로컬 경로를 넣지 않는다
 2. **해시 계약.** `content_hash` 는 DB 불변 비교용 정의(식별 · 제목 · 출처 · 항목 · 정규화 본문) 그대로 둔다. `edition_hash` 는 `doc_id` · `version` · `content_hash` · 적용 기간 두 칸 · 관측 4칸을 정규 JSON(키 정렬, 구분자 `,` `:`, UTF-8, 날짜 ISO, `observed_at` 은 UTC ISO 8601)으로 직렬화한 sha256 이다. 두 해시 중 하나라도 파일과 다르면 `kms_approval_mismatch`
-3. **권한은 상한으로 승인한다.** 목록의 `access_scope` 는 허용 상한이다. 명시 순위(`code_only` < `llm_allowed`)로 비교하고, 파일이 더 넓으면 거부, 같거나 좁으면 파일 값을 쓴다. 하향은 추가 승인 없이 권한 제한 단계(Phase A)에서 먼저 적용해 뒤의 실패로 취소되지 않는다
+3. **권한은 상한으로 승인한다.** 목록의 `access_scope` 는 허용 상한이다. 명시 순위(`code_only` < `llm_allowed`)로 비교하고, 파일이 더 넓으면 거부, 같거나 좁으면 파일 값을 쓴다. 하향은 추가 승인 없이 권한 제한 단계(Phase A)에서 먼저 적용해 뒤의 실패로 취소되지 않는다. 하향했던 파일이 목록 상한 안으로 다시 올라가는 것은 목록 변경 없이 허용된다(상한이 승인 범위)
 4. **허용되는 메타데이터 변경.** 새 판이 나와 이전 판의 `effective_to` 가 바뀌면 같은 PR 에서 이전 판의 `edition_hash` 를 갱신한다. 이미 적재된 판의 관측 4칸은 목록을 바꿔도 바꿀 수 없다(결정 5, `kms_observation_immutable`). `replay_assumption` 은 명시 허용일 때만, observed 승격은 금지(#56)
 5. **목록 밖 판.** 목록에 없는 판은 승인 판 표에 넣지 않고 최소 메타데이터만 보류 표에 둔다(본문 · 제목 없음). 승인됐다가 목록에서 빠진 판 · 규칙 파일에서 빠진 관계는 `withdrawn` 으로 바꾸고 권한을 뺀다. `pending` · `rejected` · `revoked` 는 사람 승인 흐름(#27) 전용이다
 
