@@ -23,18 +23,18 @@ import csv
 import json
 import sys
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime
 from pathlib import Path
 
 import yaml
 
 from eval.freshness_score import FULL_TO, _inside, replay_conditions
-from recon.clock import KST
+from recon.clock import KST, DAILY_AT, daily_cutoff
 from recon.output import M1, CaseStatus, Count, ItemStatus, ScoreFile, StatusFile, WrongItem, status_path, write_json
 
 ROOT = Path(__file__).resolve().parents[1]
 TRUTH_DAY = FULL_TO                                     # 정답 CSV(03 4절)는 11-23 18:00 기준 표다
-TRUTH_AT = time(18, 0)                                  # 리플레이 실행 시각 (eval.replay DEFAULT_AT)
+TRUTH_AT = DAILY_AT                                  # 리플레이 실행 시각 (eval.replay DEFAULT_AT)
 TRUTH_CASE = "E-15"                                     # 정답 CSV 의 입사자 채다온 (docs/07 3절 case_id)
 RULES = ROOT / "rules" / "evidence_rules.yaml"
 DONE = ("완료", "늦게 완료")
@@ -144,7 +144,7 @@ def status_conditions(run: Path, day: date, status: StatusFile, *, runner: str |
     if day != TRUTH_DAY:
         reasons.append(f"정답 CSV 는 {TRUTH_DAY} 기준 (채점한 날 {day})")
     local = status.as_of.astimezone(KST)
-    if local != datetime.combine(day, TRUTH_AT, KST):
+    if local != daily_cutoff(day):
         reasons.append(f"기준 시각이 {TRUTH_AT:%H:%M} KST 가 아님 ({local:%m-%d %H:%M})")
     cases = [c.case_id for c in status.cases]
     if cases != [TRUTH_CASE]:

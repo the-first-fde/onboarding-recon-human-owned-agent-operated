@@ -1456,3 +1456,115 @@ def test_live_cli_import_error_is_safe_and_preserves_previous_report(inputs, mon
     output = capsys.readouterr()
     assert output.out.strip() == 'equivalence: comparison_failed' and not output.err
     assert report.read_text(encoding='utf-8') == 'previous'
+
+
+def _e1509_write_knowledge(directory, docs):
+    for path in directory.glob('*.md'):
+        path.unlink()
+    for index, doc in enumerate(docs):
+        meta = doc.model_dump(mode='json', exclude={'body', 'path'})
+        (directory / f'edition-{index}.md').write_text(
+            '---\n' + yaml.safe_dump(meta, allow_unicode=True) + '---\n' + doc.body,
+            encoding='utf-8', newline='\n')
+
+
+def test_e1509_daily_snapshots_match_runtime_history(inputs):
+    from recon.notion_live import fold, load_observations
+    from recon.knowledge import load_knowledge
+    _, knowledge, _, out = inputs
+    first = document(effective_from=date(2026, 8, 10), effective_to=date(2026, 9, 3),
+                     observed_at='2026-08-10T18:00:00+09:00', body='## FIRST_SYNTHETIC\n')
+    second = document(version='v2', effective_from=date(2026, 9, 3),
+                      observed_at='2026-09-03T18:00:00+09:00', body='## SECOND_SYNTHETIC\n')
+    retro = document(id='retro-policy', kind='policy', version='p1',
+                     effective_from=date(2026, 8, 27),
+                     observed_at='2026-09-03T18:00:00+09:00', body='## RETRO_SYNTHETIC\n')
+    _e1509_write_knowledge(knowledge, [first, second, retro])
+    kb = load_knowledge(knowledge)
+    root = out / 'daily'
+    for at in eq._schedule('S1'):
+        folders = eq.build_synthetic_snapshots(knowledge, root, [at], via='snapshot')
+        content = (folders[0] / 'onboarding-checklist.md').read_text(encoding='utf-8')
+        if at.date() < date(2026, 9, 3):
+            assert 'SECOND_SYNTHETIC' not in content
+            assert not (folders[0] / 'retro-policy.md').exists()
+        else:
+            assert 'RETRO_SYNTHETIC' in (folders[0] / 'retro-policy.md').read_text(encoding='utf-8')
+        folded = fold(load_observations(root)).observable(at)
+        assert {(d.id, d.version, d.effective_to) for d in folded.docs} == {
+            (d.id, d.version, d.effective_to) for d in kb.observable(at).docs}
+    assert {d.version for d in folded.docs} == {'v1', 'v2', 'p1'}
+
+
+def test_e1509_empty_equivalence_capture_keeps_writer_failure(inputs):
+    from recon.notion_normalize import NotionReadError
+    _, knowledge, _, out = inputs
+    _e1509_write_knowledge(knowledge, [document(observed_at='2026-11-19T00:00:00+09:00')])
+    root = out / 'empty'
+    with pytest.raises(NotionReadError):
+        eq.build_synthetic_snapshots(knowledge, root, [instant()], via='snapshot')
+    assert not root.exists() or not list(root.rglob('*.md'))
+
+
+@pytest.mark.parametrize('kind', ['policy', 'ambiguous'])
+@pytest.mark.parametrize('prior', [False, True])
+def test_e1509_source_cli_fail_closed_preserves_reports(inputs, monkeypatch, capsys, kind, prior):
+    from recon.access import KnowledgePolicyError
+    from recon.snapshot import ObservationAmbiguous
+    mock, knowledge, rules, out = inputs
+    destination = out / 'fail-closed'
+    destination.mkdir()
+    saved = {'report.json': b'{"status":"equal"}\n', 'report.md': b'previous\n'}
+    if prior:
+        for name, content in saved.items():
+            (destination / name).write_bytes(content)
+    error = KnowledgePolicyError('replay_assumption_not_allowed') if kind == 'policy' else ObservationAmbiguous()
+    def fail(*args, **kwargs):
+        raise error
+    monkeypatch.setattr(eq, 'compare_case', fail)
+    assert eq.main(['--mock', str(mock), '--knowledge', str(knowledge), '--rules', str(rules),
+                    '--case', 'S2', '--out', str(destination)]) == 2
+    capture = capsys.readouterr()
+    assert capture.out == '' and capture.err == error.code + '\n'
+    for name, content in saved.items():
+        if prior:
+            assert (destination / name).read_bytes() == content
+        else:
+            assert not (destination / name).exists()
+
+
+def test_e1509_b2_matches_runtime_observable_and_restored_end(inputs, monkeypatch):
+    from recon.knowledge import load_knowledge
+    mock, knowledge, rules, out = inputs
+    old = document(effective_to=date(2026, 11, 19))
+    future = document(version='v2', effective_from=date(2026, 11, 19),
+                      observed_at='2026-11-20T00:00:00+09:00')
+    retro = document(id='sample-policy', kind='policy', version='p1', item_ids=(),
+                     effective_from=date(2026, 11, 17), observed_at='2026-11-20T00:00:00+09:00')
+    _e1509_write_knowledge(knowledge, [old, future, retro])
+    at = instant(19)
+    visible = load_knowledge(knowledge).observable(at)
+    expected = {(d.id, d.version, d.effective_to) for d in visible.docs
+                if d.effective_from <= at.date()}
+    assert expected == {('onboarding-checklist', 'v1', None)}
+    actual = []
+    original = eq.kms_view
+    def capture(kb):
+        actual.append({(d.id, d.version, d.effective_to) for d in kb.docs})
+        return original(kb)
+    monkeypatch.setattr(eq, 'kms_view', capture)
+    eq.compare_case('S2', mock_dir=mock, knowledge_dir=knowledge, rules_path=rules,
+                    out_root=out / 'b2', schedule=[at], via='snapshot')
+    assert actual[0] == expected
+    from eval import kms_rag_baseline as baseline
+    from recon.notion_live import fold, load_observations
+    from recon.retriever import RetrievalQuery, retrieve
+    source = load_knowledge(knowledge)
+    notion = fold(load_observations(out / 'b2' / 'snapshots'))
+    query = RetrievalQuery(item_ids=('ON-01',))
+    runtime = retrieve(source, query, as_of=at.date(), purpose='llm', top_k=5, observed_as_of=at)
+    scenario = baseline.Scenario('synthetic', at.date(), query)
+    evaluated = baseline.run_scenario(source, scenario)
+    captured = baseline.run_scenario(notion, scenario)
+    keys = lambda rows: {(d.doc_id, d.version) for d in rows}
+    assert keys(runtime) == keys(evaluated.documents) == keys(captured.documents) == {('onboarding-checklist', 'v1')}

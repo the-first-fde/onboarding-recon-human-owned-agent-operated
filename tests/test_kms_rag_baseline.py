@@ -330,9 +330,9 @@ def test_snapshot_variant_reuses_existing_writer_and_preserves_body(out, tmp_pat
     file.write_text(text, encoding='utf-8')
     original_body = load_knowledge(knowledge).docs[0].body
     calls = []
-    def writer(source, destination, schedule, *, via):
+    def writer(source, destination, schedule, *, via, allow_replay=False):
         calls.append((source, tuple(schedule), via))
-        folders = build_synthetic_snapshots(source, destination, schedule, via=via)
+        folders = build_synthetic_snapshots(source, destination, schedule, via=via, allow_replay=allow_replay)
         assert load_observations(destination)[-1].docs[0].body == original_body
         return folders
     def forbidden(*args, **kwargs):
@@ -894,3 +894,137 @@ def test_rv126w_cli_roots_reject_links(out, tmp_path, flag, symlink_or_skip):
     symlink_or_skip(link, target, target_is_directory=True)
     assert b.main(['--side', 'syn', '--knowledge', str(knowledge), '--labels', str(labels),
                    flag, str(link), '--out', str(out / 'linked-root')]) == 2
+
+
+def _e1509_replay_fixture(out, tmp_path):
+    knowledge, labels = inputs(out, tmp_path)
+    d = doc(effective_from=date(2026, 8, 1), observed_at='2026-08-01T00:00:00+09:00',
+            observed_kind='replay_assumption', observed_precision='day', observed_basis='synthetic replay')
+    metadata = d.model_dump(mode='json', exclude={'body', 'path'})
+    (knowledge / 'doc.md').write_text('---\n' + yaml.safe_dump(metadata, allow_unicode=True)
+                                      + '---\n' + d.body, encoding='utf-8', newline='\n')
+    return knowledge, labels
+
+
+@pytest.mark.parametrize('via', ['mcp', 'snapshot'])
+def test_e1509_cli_replay_option_propagates(out, tmp_path, monkeypatch, capsys, via):
+    knowledge, labels = _e1509_replay_fixture(out, tmp_path)
+    args = ['--side', 'syn', '--via', via, '--knowledge', str(knowledge),
+            '--labels', str(labels), '--out', str(out / f'replay-{via}')]
+    assert b.main(args) == 2
+    capture = capsys.readouterr()
+    assert capture.out == '' and capture.err == 'replay_assumption_not_allowed\n'
+    calls = []
+    original_load = b.load_knowledge
+    original_synthetic = b._synthetic
+    original_snapshot = b.build_synthetic_snapshots
+    original_run = b.run_scenario
+    original_audit = b.boundary_audit
+    def load(*args, **kwargs):
+        result = original_load(*args, **kwargs)
+        calls.append(('load', result.allow_replay))
+        return result
+    def synthetic(kb, work):
+        calls.append(('synthetic', kb.allow_replay))
+        return original_synthetic(kb, work)
+    def snapshot(*args, **kwargs):
+        calls.append(('snapshot', kwargs.get('allow_replay')))
+        return original_snapshot(*args, **kwargs)
+    def run(kb, scenario):
+        calls.append(('run', kb.allow_replay, tuple(d.observed_kind for d in kb.docs)))
+        return original_run(kb, scenario)
+    def audit(results, kb, allow):
+        calls.append(('audit', kb.allow_replay, tuple(d.observed_kind for d in kb.docs)))
+        return original_audit(results, kb, allow)
+    monkeypatch.setattr(b, 'load_knowledge', load)
+    monkeypatch.setattr(b, '_synthetic', synthetic)
+    monkeypatch.setattr(b, 'build_synthetic_snapshots', snapshot)
+    monkeypatch.setattr(b, 'run_scenario', run)
+    monkeypatch.setattr(b, 'boundary_audit', audit)
+    code = b.main(args + ['--allow-replay-assumptions'])
+    assert code in (0, 1)
+    assert ('load', True) in calls
+    assert (('synthetic', True) if via == 'mcp' else ('snapshot', True)) in calls
+    for phase in ('run', 'audit'):
+        entries = [entry for entry in calls if entry[0] == phase]
+        assert any(entry[1] and 'replay_assumption' in entry[2] for entry in entries)
+        assert any(not entry[1] and 'observed' in entry[2] for entry in entries)
+
+
+@pytest.mark.parametrize('kind', ['policy', 'ambiguous'])
+@pytest.mark.parametrize('prior', [False, True])
+def test_e1509_cli_fail_closed_preserves_reports(out, tmp_path, monkeypatch, capsys, kind, prior):
+    from recon.access import KnowledgePolicyError
+    from recon.snapshot import ObservationAmbiguous
+    knowledge, labels = inputs(out, tmp_path)
+    destination = out / 'fail-closed'
+    destination.mkdir()
+    saved = {'report.json': b'{"side":"syn","via":"mcp"}\n', 'report.md': b'previous\n'}
+    if prior:
+        for name, content in saved.items():
+            (destination / name).write_bytes(content)
+    error = KnowledgePolicyError('replay_assumption_not_allowed') if kind == 'policy' else ObservationAmbiguous()
+    def fail(*args, **kwargs):
+        raise error
+    monkeypatch.setattr(b, 'run_scenario', fail)
+    assert b.main(['--side', 'syn', '--knowledge', str(knowledge), '--labels', str(labels),
+                   '--out', str(destination)]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == '' and captured.err == error.code + '\n'
+    for name, content in saved.items():
+        assert (destination / name).read_bytes() == content if prior else not (destination / name).exists()
+
+
+def test_e1509_empty_kms_capture_skipped(out, monkeypatch):
+    future = doc(observed_at='2027-01-01T00:00:00+09:00')
+    kb, observations, raw, invalid, losses = b._synthetic(kb_for_e1509(future), out / 'empty')
+    assert not kb.docs and not observations and not raw and not invalid and not losses
+    assert not (out / 'empty' / 'synthetic').exists()
+
+
+def kb_for_e1509(*docs):
+    return KnowledgeBase(tuple(docs))
+
+
+def test_e1509_synthetic_capture_excludes_future_and_fold_retains_history(out, monkeypatch):
+    from recon.clock import KST
+    first_at = datetime(2026, 8, 10, 9, tzinfo=KST)
+    second_at = datetime(2026, 9, 3, 9, tzinfo=KST)
+    monkeypatch.setattr(b, 'SCHEDULE', (first_at, second_at))
+    first = doc(version='v1', effective_from=date(2026, 8, 1), effective_to=date(2026, 9, 3),
+                observed_at='2026-08-01T00:00:00+09:00', body='## FIRST_SYNTHETIC\n')
+    second = doc(version='v2', effective_from=date(2026, 9, 3),
+                 observed_at='2026-09-03T09:00:00+09:00', body='## SECOND_SYNTHETIC\n')
+    folded, observations, _, invalid, _ = b._synthetic(KnowledgeBase((first, second)), out / 'history')
+    assert not invalid
+    assert len(observations) == 2
+    first_file = observations[0].folder / f'{first.id}.md'
+    second_file = observations[1].folder / f'{second.id}.md'
+    assert 'FIRST_SYNTHETIC' in first_file.read_text(encoding='utf-8')
+    assert 'SECOND_SYNTHETIC' not in first_file.read_text(encoding='utf-8')
+    assert 'SECOND_SYNTHETIC' in second_file.read_text(encoding='utf-8')
+    assert {d.version for d in folded.docs} == {'v1', 'v2'}
+
+
+def test_e1509_live_option_does_not_promote_live_observations(out, tmp_path, monkeypatch):
+    from recon.clock import KST
+    from recon.notion import AllowEntry
+    from recon.notion_normalize import NotionFetch, to_knowledge_text, write_snapshot
+    knowledge, labels = _e1509_replay_fixture(out, tmp_path)
+    live = doc(effective_from=date(2026, 8, 1), observed_at='2026-11-23T09:00:00+09:00')
+    entry = AllowEntry(doc_id=live.id, kind=live.kind, page_id='00000000-0000-0000-0000-000000000001')
+    normalized = to_knowledge_text(NotionFetch.from_response(b.mcp_fixture(live, entry), live.id), entry)
+    folder = write_snapshot({live.id: normalized}, out / 'live-input', datetime(2026, 11, 23, 9, tzinfo=KST))
+    before = {p.name: p.read_bytes() for p in folder.iterdir()}
+    seen = []
+    original = b.run_scenario
+    def run(kb, scenario):
+        seen.append((kb.allow_replay, tuple((d.observed_kind, d.observed_at) for d in kb.docs)))
+        return original(kb, scenario)
+    monkeypatch.setattr(b, 'run_scenario', run)
+    code = b.main(['--side', 'live', '--snapshots', str(folder), '--knowledge', str(knowledge),
+                   '--labels', str(labels), '--out', str(out / 'live-result'), '--allow-replay-assumptions'])
+    assert code in (0, 1)
+    assert any(not allow and all(kind == 'observed' and observed == datetime(2026, 11, 23, 9, tzinfo=KST)
+                                 for kind, observed in docs) for allow, docs in seen if docs)
+    assert before == {p.name: p.read_bytes() for p in folder.iterdir()}

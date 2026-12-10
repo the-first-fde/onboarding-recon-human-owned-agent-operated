@@ -27,7 +27,8 @@ from recon.collectors import MockCollector
 from recon import notion_normalize
 from recon.drafter import CachedClient, DRAFT_MODEL, PROMPT_VERSION, Drafter
 from recon.judge import KST
-from recon.knowledge import KnowledgeBase, KnowledgeError, KnowledgePolicyError, load_knowledge
+from recon.clock import daily_cutoff, kst_date
+from recon.knowledge import KnowledgeBase, KnowledgeError, load_knowledge
 from recon.notion import AllowEntry
 from recon.notion_live import (LiveRunError, NOTION_PREFIX, _unlinked_attempts, fold,
                                load_observations, run_live)
@@ -258,6 +259,15 @@ def mcp_fixture(doc, allow_entry: AllowEntry) -> str:
                        + "</properties>\n<content>\n" + doc.body + "</content>"}, ensure_ascii=False)
 
 
+def _observed_versions(kb: KnowledgeBase, at: datetime, *, active_only: bool) -> KnowledgeBase:
+    """Select observed editions, retaining history unless active-only is requested."""
+    day = kst_date(at)
+    visible = kb.observable(at)
+    docs = tuple(doc for doc in visible.docs if doc.effective_from <= day
+                 and (not active_only or doc.effective_to is None or day < doc.effective_to))
+    return KnowledgeBase(docs, allow_replay=visible.allow_replay)
+
+
 def build_synthetic_snapshots(knowledge_dir: Path, out_root: Path,
                               schedule: Sequence[datetime], *, via: str = "mcp", allow_replay: bool = False) -> list[Path]:
     out_root = output_path(out_root)
@@ -266,10 +276,7 @@ def build_synthetic_snapshots(knowledge_dir: Path, out_root: Path,
     folders = []
     for at in schedule:
         texts = {}
-        for doc in kb.docs:
-            if not (doc.effective_from <= at.date()
-                    and (doc.effective_to is None or at.date() < doc.effective_to)):
-                continue
+        for doc in _observed_versions(kb, at, active_only=True).docs:
             entry = AllowEntry(doc_id=doc.id, kind=doc.kind,
                                page_id="00000000-0000-0000-0000-000000000001")
             if via == "mcp":
@@ -357,8 +364,9 @@ class CaseReport:
 
 
 def _schedule(case_id):
-    def at(day, hour=18):
-        return datetime.combine(day, datetime.min.time(), KST).replace(hour=hour)
+    def at(day, hour=None):
+        cutoff = daily_cutoff(day)
+        return cutoff if hour is None else cutoff.replace(hour=hour)
     start, end = date(2026, 8, 10), date(2026, 11, 23)
     if case_id in ("S1", "S3"):
         result = [at(start + timedelta(days=i)) for i in range((end - start).days + 1)]
@@ -464,14 +472,14 @@ def compare_case(case_id: str, *, mock_dir: Path, knowledge_dir: Path, out_root:
                                       decisions, last_run, rules_version)
             except LiveRunError as error:
                 return report.difference("B5", at, "$", code=error.code)
-            last_run = at.date()
-            path = freshness_path(at.date(), baseline)
+            last_run = kst_date(at)
+            path = freshness_path(kst_date(at), baseline)
             original = read_freshness(path) if path.exists() else None
             diff = first_difference(business_view(original), business_view(prev_data))
             if diff:
                 return report.difference("B5", at, diff, code="baseline_mismatch")
             if prev_data:
-                target = freshness_path(at.date(), out_root / "data")
+                target = freshness_path(kst_date(at), out_root / "data")
                 write_json(prev_data, target)
                 diff = first_difference(screen_view(path), screen_view(target))
                 if diff:
@@ -502,7 +510,7 @@ def compare_case(case_id: str, *, mock_dir: Path, knowledge_dir: Path, out_root:
                                      f"$.{error.doc_id}" if error.doc_id else "$", code=error.code)
         if index >= start:
             # Future versions have not entered either side's as_of comparison yet.
-            data_kms = kms_view(KnowledgeBase(tuple(d for d in kb.docs if d.effective_from <= at.date())))
+            data_kms = kms_view(_observed_versions(kb, at, active_only=False))
             notion_kms = kms_view(live_kb)
             step["kms_hashes"] = [_digest(data_kms), _digest(notion_kms)]
             report.compare("B2", at, data_kms, notion_kms, step=step)
@@ -560,13 +568,13 @@ def compare_case(case_id: str, *, mock_dir: Path, knowledge_dir: Path, out_root:
             if doc is None:
                 screens.append(None)
             else:
-                path = freshness_path(at.date(), out_root / side)
+                path = freshness_path(kst_date(at), out_root / side)
                 write_json(doc, path)
                 screens.append(screen_view(path) if index >= start else None)
         if index >= start:
             step["screen_hashes"] = [_digest(screen) for screen in screens]
             report.compare("B7", at, *screens, step=step)
-        prev_data, prev_notion, last_run = data_doc, notion_doc, at.date()
+        prev_data, prev_notion, last_run = data_doc, notion_doc, kst_date(at)
     sources = [out_root / side for side in ("data", "notion")]
     screens = [screen_view(path) if any(path.glob("*/freshness.json")) else None for path in sources]
     report.compare("B7", times[-1], *screens)
@@ -706,12 +714,12 @@ def compare_clients(*, mock_dir: Path, knowledge_dir: Path, out_root: Path,
         for folder, doc in zip(folders, docs):
             folder.mkdir(parents=True, exist_ok=True)
             if doc is not None:
-                write_json(doc, freshness_path(at.date(), folder))
+                write_json(doc, freshness_path(kst_date(at), folder))
         screens = [screen_view(folder) if any(folder.glob("*/freshness.json")) else None
                    for folder in folders]
         report.compare("B7", at, *screens, step=step)
         previous = docs
-        last_run = at.date()
+        last_run = kst_date(at)
     after = input_fingerprints(mock_dir, rules_path, cache, decisions)
     if first_difference(inputs | {"knowledge": None}, after | {"knowledge": None}):
         report.status = "input_mismatch"
@@ -833,12 +841,9 @@ def _client_main(args):
         _atomic_text(destination / "report.json", json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         _atomic_text(destination / "report.md", "# E8-25 모델 호출부 비교\n\n```json\n" +
                      json.dumps(payload, ensure_ascii=False, indent=2) + "\n```\n")
-    except KnowledgePolicyError as error:
+    except FailClosedError as error:
         import sys
         print(error.code, file=sys.stderr)
-        return 2
-    except FailClosedError as error:
-        print(str(error))
         return 2
     except KnowledgeError:
         print("equivalence: knowledge_unavailable")
@@ -939,7 +944,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         _atomic_text(destination / "report.json", json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         markdown = "# E8-25 입력 소스 비교\n\n```json\n" + json.dumps(payload, ensure_ascii=False, indent=2) + "\n```\n"
         _atomic_text(destination / "report.md", markdown)
-    except KnowledgePolicyError as error:
+    except FailClosedError as error:
         import sys
         print(error.code, file=sys.stderr)
         return 2
