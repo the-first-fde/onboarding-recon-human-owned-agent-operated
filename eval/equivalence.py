@@ -27,7 +27,7 @@ from recon.collectors import MockCollector
 from recon import notion_normalize
 from recon.drafter import CachedClient, DRAFT_MODEL, PROMPT_VERSION, Drafter
 from recon.judge import KST
-from recon.knowledge import KnowledgeBase, KnowledgeError, load_knowledge
+from recon.knowledge import KnowledgeBase, KnowledgeError, KnowledgePolicyError, load_knowledge
 from recon.notion import AllowEntry
 from recon.notion_live import (LiveRunError, NOTION_PREFIX, _unlinked_attempts, fold,
                                load_observations, run_live)
@@ -833,6 +833,10 @@ def _client_main(args):
         _atomic_text(destination / "report.json", json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         _atomic_text(destination / "report.md", "# E8-25 모델 호출부 비교\n\n```json\n" +
                      json.dumps(payload, ensure_ascii=False, indent=2) + "\n```\n")
+    except KnowledgePolicyError as error:
+        import sys
+        print(error.code, file=sys.stderr)
+        return 2
     except FailClosedError as error:
         print(str(error))
         return 2
@@ -935,6 +939,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         _atomic_text(destination / "report.json", json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
         markdown = "# E8-25 입력 소스 비교\n\n```json\n" + json.dumps(payload, ensure_ascii=False, indent=2) + "\n```\n"
         _atomic_text(destination / "report.md", markdown)
+    except KnowledgePolicyError as error:
+        import sys
+        print(error.code, file=sys.stderr)
+        return 2
     except KnowledgeError:
         import sys
         print("knowledge_unavailable", file=sys.stderr)

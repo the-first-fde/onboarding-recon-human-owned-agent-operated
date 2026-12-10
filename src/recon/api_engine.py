@@ -23,6 +23,7 @@ from recon.snapshot import CollectionReport, SourceOutcome, CollectionFailed, Ob
 from recon.drafter import CachedClient, DRAFT_MODEL, Drafter
 from recon.judge import KST
 from recon.knowledge import with_capture, KnowledgeBase, load_knowledge
+from recon.access import KnowledgePolicyError
 from recon.mapper import Mapper
 from recon.notion_live import NOTION_PREFIX, Observation, fold
 from recon.output import FreshnessFile, StatusFile
@@ -563,11 +564,15 @@ class ApiEngine:
         standard = {'rules_version': None, 'knowledge_version': None}
         try:
             standard['rules_version'] = baseline.rules_version(self._rules())
+        except KnowledgePolicyError as error:
+            log_failure(error, 'pipeline', 'metadata')
         except Exception:
             pass
         try:
             standard['knowledge_version'] = knowledge_version(
                 self._knowledge().observable(datetime.combine(DEFAULT_TO, HEALTH_AT, KST)), DEFAULT_TO)
+        except KnowledgePolicyError as error:
+            log_failure(error, 'pipeline', 'metadata')
         except Exception:
             pass
         live = dict(standard, knowledge_version=None)
@@ -577,6 +582,8 @@ class ApiEngine:
                 observed_at = max(observation.observed_at for observation in observations).astimezone(KST)
                 live['knowledge_version'] = NOTION_PREFIX + knowledge_version(
                     fold(observations).observable(observed_at), observed_at.date())
+        except KnowledgePolicyError as error:
+            log_failure(error, 'pipeline', 'metadata')
         except Exception:
             pass
         self._metadata = standard, live

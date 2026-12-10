@@ -17,7 +17,7 @@ from eval import equivalence
 from eval.equivalence import _atomic_text, build_synthetic_snapshots, mcp_fixture, output_path
 from eval.retrieval_eval import KS, RetrievedRun, audit_candidates, score_recall
 from recon.judge import KST
-from recon.knowledge import KnowledgeBase, KnowledgeDoc, KnowledgeError, load_knowledge
+from recon.knowledge import KnowledgeBase, KnowledgeDoc, KnowledgeError, KnowledgePolicyError, load_knowledge
 from recon.notion import AllowEntry, Allowlist, load_allowlist
 from recon.notion_live import LiveRunError, Observation, fold, load_observations
 from recon.notion_normalize import NotionFetch, NotionReadError, to_knowledge_text, write_snapshot
@@ -634,6 +634,9 @@ def main(argv=None) -> int:
                        'AC13': 'unverified', 'network_calls': 0,
                        'R2_live': 'N/A (current snapshot only)' if args.side == 'live' else None}
             write_report(destination, payload)
+    except KnowledgePolicyError as error:
+        print(error.code, file=sys.stderr)
+        return 2
     except (KnowledgeError, LiveRunError, NotionReadError):
         # No raw exception string: loader diagnostics may contain internal paths.
         write_report(destination, {'status': 'input_error', 'side': args.side,

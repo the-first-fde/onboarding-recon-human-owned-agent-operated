@@ -19,7 +19,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 OUT_BASE = ROOT / 'data'
 sys.path.insert(0, str(ROOT / 'src'))
-from recon.knowledge import ITEM_ID_RANGE, KnowledgeError, load_knowledge  # noqa: E402
+from recon.knowledge import ITEM_ID_RANGE, KnowledgeError, KnowledgePolicyError, load_knowledge  # noqa: E402
 
 VERSIONS = ('v3', 'v3.1', 'v3.2')
 DOCUMENT_NAMES = frozenset({
@@ -503,6 +503,9 @@ def main(argv: list[str] | None = None) -> int:
         out = checked_output(args.out)
         docs = build_all(args.raw)
         write_all(out, docs)
+    except KnowledgePolicyError as error:
+        print(error.code, file=sys.stderr)
+        return 1
     except BuildError as error:
         print(str(error), file=sys.stderr)
         return 1

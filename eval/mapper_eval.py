@@ -17,7 +17,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 import yaml
 
-from recon.access import AccessPolicy, default_access_policy
+from recon.access import AccessPolicy, KnowledgePolicyError, default_access_policy
 from recon.collectors import Collector, MockCollector, is_collectable
 from recon.context import CandidateItem
 from recon.pipeline import RuleCandidates, _answer_marker, _timestamp, candidates_for
@@ -386,6 +386,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         collector, rules, kb, dm = load_inputs(policy=policy)
         rules_version = _rules_version(rules)
         knowledge_version = _knowledge_version(kb)
+    except KnowledgePolicyError as error:
+        print(error.code, file=sys.stderr)
+        return 1
     except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError):
         print("input_unavailable", file=sys.stderr)
         return 1
@@ -397,7 +400,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
     meter = MeteredClient(client, max_calls=args.max_calls if args.live else None)
     mapper = Mapper(meter, kb, (), policy=policy)
-    rows = run_eval(mapper, collector, rules, dm, args.synthetic, candidate_registry=registry, policy=policy)
+    try:
+        rows = run_eval(mapper, collector, rules, dm, args.synthetic, candidate_registry=registry, policy=policy)
+    except KnowledgePolicyError as error:
+        print(error.code, file=sys.stderr)
+        return 1
     # 채점 전에 저장해 기대값 파손·삭제 또는 채점 실패에도 호출 결과를 남긴다.
     (folder / "rows.jsonl").write_text("".join(r.model_dump_json() + "\n" for r in rows), encoding="utf-8", newline="\n")
     try:

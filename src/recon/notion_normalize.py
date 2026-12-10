@@ -17,6 +17,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
 
 from recon.knowledge import KnowledgeContent, KnowledgeDoc, load_knowledge
+from recon.access import KnowledgePolicyError
 
 if TYPE_CHECKING:
     from recon.notion import AllowEntry
@@ -279,6 +280,10 @@ def write_snapshot(texts: dict[str, str], out_dir: Path, observed_at: datetime) 
         committed = True
         load_knowledge(out_dir)
         return out_dir
+    except KnowledgePolicyError:
+        if committed:
+            shutil.rmtree(out_dir)
+        raise
     except (OSError, ValueError, TypeError):
         if committed:
             shutil.rmtree(out_dir)

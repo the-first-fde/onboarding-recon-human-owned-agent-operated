@@ -19,6 +19,7 @@ from uuid import UUID
 import yaml
 
 from eval.equivalence import WINDOWS_DEVICES, _no_links
+from recon.access import KnowledgePolicyError
 from recon.judge import KST
 from recon.knowledge import KnowledgeBase, KnowledgeDoc, KnowledgeContent, validate_observation, capture_metadata
 from eval.location_retrieval_eval import DiagnosticCorpus
@@ -247,6 +248,9 @@ def main(argv=None) -> int:
                    'status': 'different' if invalid or missing or security else 'equal',
                    'security_finding': security}
         _write_report(destination, payload)
+    except KnowledgePolicyError as error:
+        print(error.code, file=sys.stderr)
+        return 2
     except (ValueError, OSError, KeyError, TypeError):
         print('link_probe_input_error', file=sys.stderr)
         return 2

@@ -8,7 +8,7 @@ import yaml
 from recon import pipeline
 from recon.access import default_access_policy
 from recon.context import CandidateItem
-from recon.knowledge import KnowledgeBase, KnowledgeError
+from recon.knowledge import KnowledgeBase, KnowledgeError, KnowledgePolicyError
 from recon.mapper import MappingOutcome
 from test_pipeline import make_case, make_rules, mapping_event, mapping_rule
 from test_snapshot_time import document, instant
@@ -103,8 +103,9 @@ def test_j3_direct_comparison_requires_explicit_replay_optin(inputs,mode):
     if mode.startswith('source'):
         kwargs.update(schedule=[instant(),instant('2026-11-19T18:00:00+09:00')],compare_from=1)
     if mode=='source-snapshot': kwargs['via']='snapshot'
-    with pytest.raises(KnowledgeError,match='replay_assumption_not_allowed'):
+    with pytest.raises(KnowledgePolicyError,match='replay_assumption_not_allowed') as caught:
         function(*args,**kwargs)
+    assert caught.value.code == 'replay_assumption_not_allowed'
     report=function(*args,**kwargs,allow_replay=True)
     assert report.status=='equal'
     assert all(value['status']=='equal' for value in report.boundaries.values())
@@ -119,7 +120,7 @@ def test_j3_cli_connects_replay_optin(inputs,monkeypatch,capsys,mode):
           '--rules',str(rules),'--out',str(out/mode)]
     assert eq.main(args)==2
     captured=capsys.readouterr()
-    assert 'knowledge_unavailable' in captured.out+captured.err
+    assert captured.err.strip() == 'replay_assumption_not_allowed'
     assert eq.main(args+['--allow-replay-assumptions'])==0
     assert (out/mode/'report.json').exists()
 

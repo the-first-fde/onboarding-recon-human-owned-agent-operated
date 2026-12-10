@@ -15,6 +15,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from recon.access import KnowledgePolicyError
 from recon.answer_markers import has_doc_answer_marker, has_event_answer_marker
 from recon.collectors import MockCollector
 from recon.context import (
@@ -799,6 +800,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             report = run_local(ROOT / 'data', args.start or START, args.end or END,
                                allow_replay=args.allow_replay_assumptions)
+    except KnowledgePolicyError as error:
+        import sys
+        print(error.code, file=sys.stderr)
+        return 1
     except FileNotFoundError as error:
         print(str(error))  # 사전 검사에서 확인한 누락 경로만 출력한다.
         return 1

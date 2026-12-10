@@ -16,7 +16,7 @@ from eval.equivalence import (_atomic_text, build_synthetic_snapshots, output_pa
 from recon.access import default_access_policy
 from recon.drafter import DRAFT_MODEL, PROMPT_VERSION, build_draft_context
 from recon.judge import KST
-from recon.knowledge import KnowledgeDoc
+from recon.knowledge import KnowledgeDoc, KnowledgePolicyError
 from recon.notion_live import write_policy_state
 from recon.output import FreshnessFile, FreshnessSummary, freshness_path, write_json
 from recon.tracing import PROJECT_NAME, STEPS, LangSmithTracer, make_tracer
@@ -270,6 +270,10 @@ def main(args) -> int:
         _atomic_text(destination / 'report.json', json.dumps(report, ensure_ascii=False, indent=2) + '\n')
         _atomic_text(destination / 'report.md', '# E8-25 관측 비교\n\n```json\n' +
                      json.dumps(report, ensure_ascii=False, indent=2) + '\n```\n')
+    except KnowledgePolicyError as error:
+        import sys
+        print(error.code, file=sys.stderr)
+        return 2
     except Exception:
         print('equivalence: trace_comparison_failed')
         return 2

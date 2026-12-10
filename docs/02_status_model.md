@@ -83,6 +83,7 @@
 - 일 · 월 정밀도와 `replay_assumption` 은 명시적으로 켠 리플레이 경로(리플레이 러너 · API 데이터팩 모드)에서만 받는다. 일 정밀도는 그 날짜 평가부터 볼 수 있다. 월 정밀도는 기준 시각이 그 달 안이면 관측일을 정하지 않고 `observation_ambiguous` 로 멈추고, 다음 달부터 볼 수 있다. 실제 운영 경로(Notion 스냅샷 · live)는 `observed` · `second` 만 받는다.
 - Notion 스냅샷은 `manifest.json` 의 문서별 관측 시각을 쓰고, 같은 판을 다시 관측해도 처음 값을 유지한다.
 - 직전 판의 적용 끝(`effective_to`)이 아직 관측되지 않은 후속 판에서 온 것이면, 그 기준 시각에서는 직전 판을 다음으로 보이는 판까지(없으면 끝 없이) 적용되는 것으로 본다. 보이지 않는 후속 판의 존재가 직전 판의 끝으로 새지 않게 하려는 것이다.
+- 관측 정책 오류는 고정 코드로 실행을 중단한다. `replay_assumption_not_allowed`는 허용되지 않은 리플레이 가정, `observed_knowledge_cannot_be_promoted`는 실제 관측을 리플레이 가정으로 승격하려는 시도, `observation_precision_invalid`는 실제 관측의 초 단위 정밀도 위반이다. 허용 목록 밖 코드는 `knowledge_policy_refused`로 정규화한다. 출력 경계는 메시지 대신 이 코드만 기록한다.
 - 알려진 한계: Notion live 폴드는 이미 본 판보다 적용일이 이른 판이 나중에 관측되면 `effective_order` 로 거부한다. live 경로의 소급 판 지원은 이번 범위 밖이다(후속 이슈 후보).
 - 데이터팩 지식 5판의 관측 근거는 `scripts/build_knowledge.py` 에 판별로 고정한다. 근거 공지(예: 08-27 총무 공지)와 개정판 공개(09-03 v3.1)는 다른 시각으로 본다. `ga-procedure` 는 수집 허용 출처에 08-27 공지가 없어, 인사 담당자가 대면으로 전달받은 09-03 을 관측일로 둔다(적용일 08-27 은 그대로).
 

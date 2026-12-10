@@ -286,7 +286,7 @@ def test_module_has_only_local_parsing_dependencies():
             imports.add(node.module)
     assert imports <= {
         "__future__", "re", "dataclasses", "datetime", "pathlib", "typing", "yaml", "pydantic",
-        "recon.clock", "recon.snapshot", "recon.models", "recon.answer_markers",
+        "recon.clock", "recon.snapshot", "recon.models", "recon.answer_markers", "recon.access",
     }
 
 

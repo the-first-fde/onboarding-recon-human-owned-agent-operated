@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from recon.knowledge import KnowledgeBase, KnowledgeError, load_knowledge
+from recon.knowledge import KnowledgeBase, KnowledgeError, KnowledgePolicyError, load_knowledge
 from test_snapshot_time import document, instant
 
 
@@ -173,9 +173,10 @@ def test_r6_explicit_replay_rejects_mixed_actual_capture_before_staging(tmp_path
     assumed=document(id='assumed',observed_kind='replay_assumption',observed_precision='day')
     kb=KnowledgeBase((document(),assumed))
     for allow in (False,True):
-        with pytest.raises(KnowledgeError):
+        with pytest.raises(KnowledgePolicyError) as caught:
             module.replay(SuccessfulCollection(),{},date(2026,11,18),date(2026,11,18),
                 runner=lambda:None,runner_name='pipeline',run_dir=tmp_path/'run',kb=kb,allow_replay=allow)
+        assert caught.value.code == ('observed_knowledge_cannot_be_promoted' if allow else 'replay_assumption_not_allowed')
         assert not (tmp_path/'run').exists()
         assert not list(tmp_path.iterdir())
 
@@ -292,9 +293,10 @@ def test_r17_manifest_conflicting_observation_is_rejected(tmp_path,field,value):
 @pytest.mark.parametrize('code',['replay_assumption_not_allowed','observed_knowledge_cannot_be_promoted'])
 def test_r18_optional_freshness_never_swallows_policy_refusal(tmp_path,monkeypatch,code):
     from eval import replay as module
-    def denied(*args,**kwargs):raise KnowledgeError(code)
+    def denied(*args,**kwargs):raise KnowledgePolicyError(code)
     monkeypatch.setattr(module,'load_knowledge',denied)
-    with pytest.raises(KnowledgeError,match=code):module._load_freshness_knowledge(tmp_path)
+    with pytest.raises(KnowledgePolicyError,match=code) as caught:module._load_freshness_knowledge(tmp_path)
+    assert caught.value.code == code
     assert module._load_freshness_knowledge(tmp_path/'absent') is None
 
 

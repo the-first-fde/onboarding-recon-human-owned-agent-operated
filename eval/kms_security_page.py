@@ -22,7 +22,7 @@ import yaml
 from eval import equivalence
 from eval.kms_rag_baseline import Scenario, boundary_audit, run_scenario
 from eval.retrieval_eval import KS
-from recon.access import require_mcp_context_exception
+from recon.access import KnowledgePolicyError, require_mcp_context_exception
 from recon.judge import KST
 from recon.knowledge import load_knowledge
 from recon.notion_live import Observation, fold
@@ -487,6 +487,10 @@ def main(argv=None) -> int:
         if live and live.status == 'ERROR':
             return 2
         return 0 if all(c.passed for c in cases) and contract and contract.registration == '보류' else 1
+    except KnowledgePolicyError as error:
+        import sys
+        print(error.code, file=sys.stderr)
+        return 2
     except (OSError, ValueError, TypeError, ImportError, yaml.YAMLError):
         # Never print external exception strings, input rows, URLs or page IDs.
         return 2
