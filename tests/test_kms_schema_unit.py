@@ -79,3 +79,14 @@ def test_alembic_config_paths_allow_spaces(tmp_path):
     config = Config(str(config_file))
     assert [Path(path) for path in config.get_prepend_sys_paths_list()] == [root / 'src', root]
     assert Path(config.get_main_option('script_location')) == root / 'migrations'
+
+
+def test_kms_path_is_mutable_and_historical(monkeypatch):
+    revision = load_revision()
+    statements = []
+    monkeypatch.setattr(revision.op, 'execute', lambda sql: statements.append(str(sql)))
+    revision.upgrade()
+    history = next(sql for sql in statements if 'CREATE TABLE recon.knowledge_history' in sql)
+    guard = next(sql for sql in statements if 'CREATE FUNCTION recon.protect_knowledge_doc' in sql)
+    assert "'kms_path'" in history
+    assert 'NEW.kms_path' not in guard and 'OLD.kms_path' not in guard

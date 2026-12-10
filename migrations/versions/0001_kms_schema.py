@@ -72,7 +72,7 @@ def upgrade():
         history_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
         subject text NOT NULL CHECK (subject IN ('edition','access','relation')),
         doc_id text, version text, relation_id bigint REFERENCES recon.doc_relation(relation_id),
-        field text NOT NULL CHECK (field IN ('effective_from','effective_to','access_scope','approval_status','present')),
+        field text NOT NULL CHECK (field IN ('effective_from','effective_to','access_scope','approval_status','present','kms_path')),
         old_value jsonb, new_value jsonb, recorded_at timestamptz NOT NULL DEFAULT now(),
         changed_by text NOT NULL, basis text NOT NULL,
         index_version_id bigint REFERENCES recon.index_version(index_version_id),
@@ -92,11 +92,11 @@ def upgrade():
     op.execute("""CREATE FUNCTION recon.protect_knowledge_doc() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
           IF TG_OP = 'DELETE' THEN RAISE EXCEPTION 'immutable_record'; END IF;
-          IF ROW(NEW.doc_id, NEW.version, NEW.kind, NEW.title, NEW.source, NEW.kms_path,
+          IF ROW(NEW.doc_id, NEW.version, NEW.kind, NEW.title, NEW.source,
                  NEW.body, NEW.content_hash, NEW.observed_at, NEW.observed_basis,
                  NEW.observed_precision, NEW.observed_kind, NEW.first_index_version_id)
              IS DISTINCT FROM
-             ROW(OLD.doc_id, OLD.version, OLD.kind, OLD.title, OLD.source, OLD.kms_path,
+             ROW(OLD.doc_id, OLD.version, OLD.kind, OLD.title, OLD.source,
                  OLD.body, OLD.content_hash, OLD.observed_at, OLD.observed_basis,
                  OLD.observed_precision, OLD.observed_kind, OLD.first_index_version_id)
           THEN RAISE EXCEPTION 'immutable_record'; END IF;

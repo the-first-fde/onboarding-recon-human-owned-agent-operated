@@ -83,12 +83,15 @@ def test_migration_lifecycle_and_constraints(isolated_objects, monkeypatch):
             rejected("UPDATE recon.knowledge_doc SET effective_to='2026-01-01' WHERE doc_id='synthetic'")
             conn.exec_driver_sql("UPDATE recon.knowledge_doc SET effective_to='2026-02-01' WHERE doc_id='synthetic'")
             for col, value in [('doc_id', 'other'), ('version', 'other'), ('kind', 'policy'),
-                               ('title', 'other'), ('source', 'other'), ('kms_path', 'other'),
+                               ('title', 'other'), ('source', 'other'),
                                ('body', 'other'), ('content_hash', 'b' * 64),
                                ('observed_at', '2000-01-01 00:00:00+00'),
                                ('observed_basis', 'other'), ('observed_precision', 'day'),
                                ('observed_kind', 'replay_assumption')]:
                 rejected(f"UPDATE recon.knowledge_doc SET {col}=%s WHERE doc_id='synthetic'", (value,))
+            conn.exec_driver_sql("UPDATE recon.knowledge_doc SET kms_path='new/path' WHERE doc_id='synthetic'")
+            conn.exec_driver_sql("""INSERT INTO recon.knowledge_history(subject,doc_id,version,field,changed_by,basis)
+                VALUES ('edition','synthetic','v1','kms_path','test','test')""")
             rejected("DELETE FROM recon.knowledge_doc WHERE doc_id='synthetic'")
             next_index = conn.exec_driver_sql("INSERT INTO recon.index_version(status,manifest_digest) VALUES ('building',%s) RETURNING index_version_id", (digest,)).scalar_one()
             rejected("UPDATE recon.knowledge_doc SET first_index_version_id=%s WHERE doc_id='synthetic'", (next_index,))
@@ -107,7 +110,7 @@ def test_migration_lifecycle_and_constraints(isolated_objects, monkeypatch):
             assert row[1]
             second = conn.exec_driver_sql("""INSERT INTO recon.knowledge_history(subject,doc_id,version,field,changed_by,basis)
                 VALUES ('edition','synthetic','v1','present','test','test') RETURNING history_id""").scalar_one()
-            assert [x[0] for x in conn.exec_driver_sql('SELECT history_id FROM recon.knowledge_history ORDER BY recorded_at, history_id')] == [row[0], second]
+            assert [x[0] for x in conn.exec_driver_sql("SELECT history_id FROM recon.knowledge_history WHERE field='present' ORDER BY recorded_at, history_id")] == [row[0], second]
             rejected("INSERT INTO recon.knowledge_history(history_id,subject,field,changed_by,basis) VALUES (900,'edition','present','test','test')")
             relation_id = conn.exec_driver_sql("""INSERT INTO recon.doc_relation
                 (from_doc_id,to_doc_id,relation_kind,approval_status,approval_source_kind,

@@ -172,6 +172,10 @@ def _split_document(path: Path) -> tuple[dict, str]:
         lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
     except (OSError, UnicodeError):
         raise KnowledgeError(f"{path}: file: cannot read UTF-8 knowledge") from None
+    return _split_document_lines(path, lines)
+
+
+def _split_document_lines(path: Path, lines: list[str]) -> tuple[dict, str]:
     if not lines or lines[0].strip() != "---":
         raise KnowledgeError(f"{path}: front_matter: missing opening delimiter")
     end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
@@ -191,6 +195,23 @@ def parse_knowledge_file(path: Path, *, allow_replay: bool = False,
     """front matter를 검증하고 본문을 보존한다. 오류에 본문을 포함하지 않는다."""
     _check_path(path)
     metadata, body = _split_document(path)
+    return _parse_document(path, metadata, body, allow_replay=allow_replay, observation_times=observation_times)
+
+
+def parse_knowledge_bytes(path: Path, data: bytes, *, allow_replay: bool = False,
+                          observation_times: dict[str, datetime] | None = None) -> KnowledgeDoc:
+    """Parse one immutable UTF-8 byte snapshot with the normal loader validation."""
+    _check_path(path)
+    try:
+        text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeError:
+        raise KnowledgeError(f"{path}: file: cannot read UTF-8 knowledge") from None
+    metadata, body = _split_document_lines(path, text.splitlines(keepends=True))
+    return _parse_document(path, metadata, body, allow_replay=allow_replay, observation_times=observation_times)
+
+
+def _parse_document(path: Path, metadata: dict, body: str, *, allow_replay: bool,
+                    observation_times: dict[str, datetime] | None) -> KnowledgeDoc:
     unknown = set(metadata) - FRONT_MATTER_FIELDS
     if unknown:
         fields = ", ".join(sorted(str(key) for key in unknown))

@@ -1,0 +1,413 @@
+"""Deterministic helpers and database boundary for file KMS import."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+from datetime import date, datetime
+from pathlib import Path
+
+import yaml
+
+from recon.access import FailClosedError, KnowledgePolicyError
+from recon.db import DbError, classify_error
+from recon.knowledge import KnowledgeDoc, KnowledgeError, _check_path, _check_versions, parse_knowledge_bytes
+from recon.snapshot import ObservationAmbiguous
+from recon.proposals import _DerivedDocs
+
+_CODES = frozenset({'kms_import_failed', 'kms_edition_conflict', 'kms_observation_immutable',
+                    'kms_invalid_knowledge', 'kms_unapproved_source', 'kms_schema_not_ready',
+                    'kms_input_changed', 'kms_access_unverifiable'})
+
+
+class KmsImportError(FailClosedError):
+    def __init__(self, code: str):
+        self.code = code if code in _CODES else 'kms_import_failed'
+        super().__init__(self.code)
+
+
+def file_hash(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def content_hash(doc: KnowledgeDoc) -> str:
+    body = doc.body.removeprefix('\ufeff').replace('\r\n', '\n').replace('\r', '\n')
+    values = {key: getattr(doc, key) for key in ('id', 'kind', 'title', 'source', 'version', 'item_ids')}
+    values['body'] = body
+    return file_hash(json.dumps(values, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8'))
+
+
+_LOCK_ID = 0x45313130324B4D53
+_TABLE_KEYS = {
+    'index_version': ('index_version_id',),
+    'knowledge_doc': ('doc_id', 'version'),
+    'knowledge_doc_item': ('doc_id', 'version', 'item_id'),
+    'index_version_doc': ('index_version_id', 'doc_id', 'version'),
+    'access_current': ('doc_id', 'version'),
+    'doc_relation': ('relation_id',),
+    'knowledge_history': ('history_id',),
+    'access_sync_state': ('id',),
+}
+
+
+def _query(conn, sql, **params):
+    from sqlalchemy import text
+    return conn.execute(text(sql), params)
+
+
+def is_dbapi_error(error):
+    try:
+        from sqlalchemy.exc import DBAPIError
+    except ImportError:
+        return False
+    return isinstance(error, DBAPIError)
+
+
+def _safe_path(path: Path, root: Path | None = None) -> None:
+    if path.is_symlink() or getattr(path, 'is_junction', lambda: False)():
+        raise KmsImportError('kms_invalid_knowledge')
+    try:
+        _check_path(path)
+    except KnowledgeError:
+        raise KmsImportError('kms_unapproved_source') from None
+    if root is not None:
+        if not path.absolute().is_relative_to(root.absolute()):
+            raise KmsImportError('kms_invalid_knowledge')
+        for part in (root, *[root.joinpath(*path.relative_to(root).parts[:i])
+                              for i in range(1, len(path.relative_to(root).parts) + 1)]):
+            if part.is_symlink() or getattr(part, 'is_junction', lambda: False)():
+                raise KmsImportError('kms_invalid_knowledge')
+        if not path.resolve().is_relative_to(root.resolve()):
+            raise KmsImportError('kms_invalid_knowledge')
+    elif path.is_symlink() or getattr(path, 'is_junction', lambda: False)():
+        raise KmsImportError('kms_invalid_knowledge')
+
+
+def _walk(root: Path) -> list[Path]:
+    _safe_path(root)
+    if not root.is_dir():
+        raise KmsImportError('kms_access_unverifiable')
+    paths = []
+    def fail(_error):
+        raise KmsImportError('kms_access_unverifiable')
+    for directory, subdirs, files in os.walk(root, followlinks=False, onerror=fail):
+        base = Path(directory)
+        for name in subdirs:
+            _safe_path(base / name, root)
+        for name in files:
+            path = base / name
+            _safe_path(path, root)
+            if path.suffix == '.md':
+                paths.append(path)
+    return sorted(paths)
+
+
+def _snapshot(root: Path, rules_path: Path, allow_replay: bool):
+    """Return all independently parsed editions and preserve individual errors for Phase A."""
+    paths = _walk(root)
+    docs, failures, hashes = {}, {}, {}
+    first_error = None
+    duplicates = set()
+    for path in paths:
+        rel = path.relative_to(root).as_posix()
+        try:
+            data = path.read_bytes()
+            hashes[rel] = file_hash(data)
+            doc = parse_knowledge_bytes(path, data, allow_replay=allow_replay)
+            if len(doc.item_ids) != len(set(doc.item_ids)):
+                raise KnowledgeError('duplicate item IDs')
+            key = (doc.id, doc.version)
+            if key in docs:
+                duplicates.add(key)
+                first_error = first_error or KmsImportError('kms_invalid_knowledge')
+            else:
+                docs[key] = (doc, rel, hashes[rel])
+        except (OSError, UnicodeError, KnowledgeError, KnowledgePolicyError, ObservationAmbiguous) as error:
+            failures[rel] = True
+            if first_error is None:
+                first_error = error if isinstance(error, (KnowledgePolicyError, ObservationAmbiguous)) else KmsImportError('kms_invalid_knowledge')
+    for key in duplicates:
+        docs.pop(key, None)
+    try:
+        _check_versions(tuple(sorted((entry[0] for entry in docs.values()),
+                                     key=lambda d: (d.id, d.effective_from, str(d.path)))))
+    except KnowledgeError:
+        duplicates.update(docs)
+        docs.clear()
+        first_error = first_error or KmsImportError('kms_invalid_knowledge')
+    derived = ()
+    try:
+        _safe_path(rules_path)
+        # Reject a symlink or junction in the immediate rules directory as well.
+        _safe_path(rules_path.parent)
+        rules_bytes = rules_path.read_bytes()
+        rules_hash = file_hash(rules_bytes)
+        derived = tuple(_DerivedDocs.model_validate(yaml.safe_load(rules_bytes.decode('utf-8'))).docs)
+    except (OSError, UnicodeError, ValueError, TypeError, KmsImportError) as error:
+        if isinstance(error, KmsImportError) and error.code == 'kms_unapproved_source':
+            first_error = first_error or error
+        else:
+            first_error = first_error or KmsImportError('kms_invalid_knowledge')
+        rules_hash = None
+    except Exception:
+        first_error = first_error or KmsImportError('kms_invalid_knowledge')
+        rules_hash = None
+    manifest = file_hash(json.dumps({'files': sorted(hashes.items()), 'rules_hash': rules_hash},
+                                    sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+    return docs, failures, duplicates, derived, rules_hash, manifest, first_error, hashes
+
+
+def _history(conn, subject, field, old, new, *, doc_id=None, version=None,
+             relation_id=None, basis, index_version_id=None):
+    def encode(value):
+        return None if value is None else json.dumps(value, ensure_ascii=False, default=str)
+    _query(conn, '''INSERT INTO recon.knowledge_history
+        (subject,doc_id,version,relation_id,field,old_value,new_value,changed_by,basis,index_version_id)
+        VALUES (:subject,:doc_id,:version,:relation_id,:field,CAST(:old AS jsonb),CAST(:new AS jsonb),
+                'kms_import',:basis,:index_id)''', subject=subject, doc_id=doc_id, version=version,
+           relation_id=relation_id, field=field, old=encode(old), new=encode(new), basis=basis, index_id=index_version_id)
+
+
+def _phase_a(conn, snapshot, *, root_failed=False):
+    if root_failed:
+        _query(conn, '''INSERT INTO recon.access_sync_state(id,status,checked_at,manifest_digest)
+            VALUES (1,'failed',now(),NULL) ON CONFLICT (id) DO UPDATE SET
+            status='failed',checked_at=now(),manifest_digest=NULL''')
+        return
+    docs, failures, duplicates, _, _, manifest, _, _ = snapshot
+    rows = _query(conn, '''SELECT d.doc_id,d.version,d.kms_path,a.access_scope,a.source_file_hash
+        FROM recon.knowledge_doc d JOIN recon.access_current a USING(doc_id,version)''').mappings().all()
+    for row in rows:
+        key = (row['doc_id'], row['version'])
+        entry = docs.get(key)
+        invalid = key in duplicates or entry is None
+        new_scope = None if invalid else entry[0].access_scope
+        if invalid:
+            _query(conn, 'DELETE FROM recon.access_current WHERE doc_id=:id AND version=:version', id=key[0], version=key[1])
+            _history(conn, 'access', 'present', True, False, doc_id=key[0], version=key[1], basis=row['source_file_hash'])
+        elif row['access_scope'] == 'llm_allowed' and new_scope == 'code_only':
+            _query(conn, "UPDATE recon.access_current SET access_scope='code_only', source_file_hash=:hash,updated_at=now() WHERE doc_id=:id AND version=:version", id=key[0], version=key[1], hash=entry[2])
+            _history(conn, 'access', 'access_scope', 'llm_allowed', 'code_only', doc_id=key[0], version=key[1], basis=entry[2])
+    _query(conn, '''INSERT INTO recon.access_sync_state(id,status,checked_at,manifest_digest)
+        VALUES (1,'verified',now(),:manifest) ON CONFLICT (id) DO UPDATE SET
+        status='verified',checked_at=now(),manifest_digest=excluded.manifest_digest''', manifest=manifest)
+
+
+def _verify_snapshot(root, rules_path, snapshot):
+    hashes = snapshot[7]
+    paths = _walk(root)
+    current = {p.relative_to(root).as_posix(): file_hash(p.read_bytes()) for p in paths}
+    _safe_path(rules_path)
+    _safe_path(rules_path.parent)
+    if current != hashes or file_hash(rules_path.read_bytes()) != snapshot[4]:
+        raise KmsImportError('kms_input_changed')
+
+
+def _phase_b(conn, root, rules_path, snapshot, before_commit=None):
+    docs, _, _, derived, rules_hash, manifest, error, _ = snapshot
+    if error:
+        raise error
+    active = _query(conn, "SELECT index_version_id,manifest_digest FROM recon.index_version WHERE status='active'").mappings().first()
+    if active and active['manifest_digest'] == manifest:
+        existing_access = {(r['doc_id'], r['version']): r['access_scope'] for r in
+                           _query(conn, 'SELECT doc_id,version,access_scope FROM recon.access_current').mappings()}
+        if all(existing_access.get(key) == entry[0].access_scope for key, entry in docs.items()):
+            try:
+                _verify_snapshot(root, rules_path, snapshot)
+            except (OSError, RuntimeError, ValueError, KmsImportError):
+                raise KmsImportError('kms_input_changed') from None
+            return False
+    index_id = _query(conn, "INSERT INTO recon.index_version(status,manifest_digest) VALUES ('building',:manifest) RETURNING index_version_id", manifest=manifest).scalar_one()
+    for key, (doc, rel, digest) in sorted(docs.items()):
+        approval_path = (Path('data') / 'knowledge' / rel).as_posix()
+        old = _query(conn, 'SELECT * FROM recon.knowledge_doc WHERE doc_id=:id AND version=:version', id=key[0], version=key[1]).mappings().first()
+        new_hash = content_hash(doc)
+        if old:
+            if old['content_hash'] != new_hash:
+                raise KmsImportError('kms_edition_conflict')
+            if any(old[name] != getattr(doc, name) for name in ('observed_at','observed_basis','observed_precision','observed_kind')):
+                raise KmsImportError('kms_observation_immutable')
+            for field, new in (('effective_from', doc.effective_from), ('effective_to', doc.effective_to), ('kms_path', rel)):
+                if old[field] != new:
+                    _query(conn, f'UPDATE recon.knowledge_doc SET {field}=:value WHERE doc_id=:id AND version=:version', value=new, id=key[0], version=key[1])
+                    _history(conn, 'edition', field, old[field], new, doc_id=key[0], version=key[1], basis=digest, index_version_id=index_id)
+            if old['approval_status'] != 'approved':
+                _query(conn, "UPDATE recon.knowledge_doc SET approval_status='approved' WHERE doc_id=:id AND version=:version", id=key[0], version=key[1])
+                _history(conn, 'edition', 'approval_status', old['approval_status'], 'approved', doc_id=key[0], version=key[1], basis=digest, index_version_id=index_id)
+            _query(conn, '''UPDATE recon.knowledge_doc SET file_hash=:hash,approval_source_kind='kms_file_policy',approval_source_path=:path,
+                approval_source_hash=:hash WHERE doc_id=:id AND version=:version''', hash=digest, path=approval_path, id=key[0], version=key[1])
+        else:
+            _query(conn, '''INSERT INTO recon.knowledge_doc
+                (doc_id,version,kind,title,source,kms_path,body,content_hash,file_hash,observed_at,
+                observed_basis,observed_precision,observed_kind,first_index_version_id,effective_from,effective_to,
+                approval_status,approval_source_kind,approval_source_path,approval_source_hash)
+                VALUES (:id,:version,:kind,:title,:source,:path,:body,:content_hash,:hash,:observed_at,
+                :observed_basis,:observed_precision,:observed_kind,:index_id,:effective_from,:effective_to,
+                'approved','kms_file_policy',:approval_path,:hash)''', approval_path=approval_path, id=doc.id, version=doc.version, kind=doc.kind,
+                title=doc.title, source=doc.source, path=rel, body=doc.body, content_hash=new_hash, hash=digest,
+                observed_at=doc.observed_at, observed_basis=doc.observed_basis, observed_precision=doc.observed_precision,
+                observed_kind=doc.observed_kind, index_id=index_id, effective_from=doc.effective_from, effective_to=doc.effective_to)
+            for item in doc.item_ids:
+                _query(conn, 'INSERT INTO recon.knowledge_doc_item(doc_id,version,item_id) VALUES (:id,:version,:item)', id=doc.id, version=doc.version, item=item)
+            for field, value in (('effective_from', doc.effective_from), ('effective_to', doc.effective_to), ('approval_status','approved'), ('kms_path',rel)):
+                _history(conn, 'edition', field, None, value, doc_id=doc.id, version=doc.version, basis=digest, index_version_id=index_id)
+        _query(conn, 'INSERT INTO recon.index_version_doc(index_version_id,doc_id,version,file_hash) VALUES (:index_id,:id,:version,:hash)', index_id=index_id, id=doc.id, version=doc.version, hash=digest)
+        access = _query(conn, 'SELECT access_scope FROM recon.access_current WHERE doc_id=:id AND version=:version', id=doc.id, version=doc.version).scalar_one_or_none()
+        if access is None:
+            _query(conn, 'INSERT INTO recon.access_current(doc_id,version,access_scope,source_file_hash) VALUES (:id,:version,:scope,:hash)', id=doc.id, version=doc.version, scope=doc.access_scope, hash=digest)
+            _history(conn, 'access', 'present', None, True, doc_id=doc.id, version=doc.version, basis=digest, index_version_id=index_id)
+            _history(conn, 'access', 'access_scope', None, doc.access_scope, doc_id=doc.id, version=doc.version, basis=digest, index_version_id=index_id)
+        elif access != doc.access_scope:
+            _query(conn, 'UPDATE recon.access_current SET access_scope=:scope,source_file_hash=:hash,updated_at=now() WHERE doc_id=:id AND version=:version', id=doc.id, version=doc.version, scope=doc.access_scope, hash=digest)
+            _history(conn, 'access', 'access_scope', access, doc.access_scope, doc_id=doc.id, version=doc.version, basis=digest, index_version_id=index_id)
+        else:
+            _query(conn, 'UPDATE recon.access_current SET source_file_hash=:hash WHERE doc_id=:id AND version=:version AND source_file_hash<>:hash', id=doc.id, version=doc.version, hash=digest)
+    _sync_relations(conn, derived, rules_path, rules_hash, index_id)
+    if active:
+        _query(conn, "UPDATE recon.index_version SET status='retired',retired_at=now() WHERE index_version_id=:id", id=active['index_version_id'])
+    _query(conn, "UPDATE recon.index_version SET status='active',activated_at=now() WHERE index_version_id=:id", id=index_id)
+    if before_commit:
+        before_commit()
+    try:
+        _verify_snapshot(root, rules_path, snapshot)
+    except (OSError, RuntimeError, ValueError, KmsImportError):
+        raise KmsImportError('kms_input_changed') from None
+    return True
+
+
+def _sync_relations(conn, derived, rules_path, digest, index_id):
+    wanted = {(doc.doc_id, item) for doc in derived for item in doc.items}
+    existing = _query(conn, "SELECT * FROM recon.doc_relation WHERE relation_kind='derived_from' AND approval_source_kind='repo_rules_file'").mappings().all()
+    existing_map = {(row['from_doc_id'], row['to_item_id']): row for row in existing}
+    for key in sorted(wanted | set(existing_map)):
+        row = existing_map.get(key)
+        status = 'approved' if key in wanted else 'revoked'
+        if row is None:
+            relation_id = _query(conn, '''INSERT INTO recon.doc_relation
+                (from_doc_id,to_item_id,relation_kind,approval_status,approval_source_kind,approval_source_path,approval_source_hash,origin_path,origin_hash)
+                VALUES (:doc,:item,'derived_from','approved','repo_rules_file',:path,:hash,:path,:hash) RETURNING relation_id''',
+                doc=key[0], item=key[1], path=(Path('rules') / rules_path.name).as_posix(), hash=digest).scalar_one()
+            _history(conn, 'relation', 'approval_status', None, status, relation_id=relation_id, basis=digest, index_version_id=index_id)
+        else:
+            _query(conn, '''UPDATE recon.doc_relation SET approval_status=:status,origin_hash=:hash,
+                approval_source_hash=:hash WHERE relation_id=:id''', status=status, hash=digest, id=row['relation_id'])
+            if row['approval_status'] != status:
+                _history(conn, 'relation', 'approval_status', row['approval_status'], status, relation_id=row['relation_id'], basis=digest, index_version_id=index_id)
+
+
+def import_knowledge(engine, root: Path, rules_path: Path, *, allow_replay: bool = False, before_commit=None):
+    """Serialize one import; Phase A commits restrictions before Phase B can expand access."""
+    root, rules_path = Path(root).absolute(), Path(rules_path).absolute()
+    with engine.connect() as conn:
+        _query(conn, 'SELECT pg_advisory_lock(:lock)', lock=_LOCK_ID)
+        try:
+            conn.commit()
+            try:
+                version = _query(conn, 'SELECT version_num FROM recon.alembic_version').scalar_one_or_none()
+            except Exception:
+                conn.rollback()
+                raise KmsImportError('kms_schema_not_ready') from None
+            conn.commit()
+            if version != '0001_kms_schema':
+                raise KmsImportError('kms_schema_not_ready')
+            try:
+                snapshot = _snapshot(root, rules_path, allow_replay)
+            except (OSError, RuntimeError, ValueError, KnowledgeError, KmsImportError) as error:
+                with conn.begin():
+                    _phase_a(conn, None, root_failed=True)
+                if isinstance(error, KmsImportError) and error.code == 'kms_unapproved_source':
+                    raise
+                raise KmsImportError('kms_access_unverifiable') from None
+            try:
+                with conn.begin():
+                    _phase_a(conn, snapshot)
+            except Exception as phase_error:
+                try:
+                    with conn.begin():
+                        _phase_a(conn, None, root_failed=True)
+                except Exception as sync_error:
+                    if isinstance(phase_error, (KmsImportError, KnowledgePolicyError, ObservationAmbiguous, DbError)):
+                        failure = phase_error
+                    elif is_dbapi_error(phase_error):
+                        failure = classify_error(phase_error)
+                    else:
+                        failure = KmsImportError('kms_import_failed')
+                    raise failure from sync_error
+                raise
+            with conn.begin():
+                return _phase_b(conn, root, rules_path, snapshot, before_commit)
+        except (KmsImportError, KnowledgePolicyError, ObservationAmbiguous, DbError):
+            raise
+        except Exception as error:
+            if is_dbapi_error(error):
+                raise classify_error(error) from None
+            raise KmsImportError('kms_import_failed') from None
+        finally:
+            original_error = sys.exc_info()[1]
+            try:
+                if conn.in_transaction():
+                    conn.rollback()
+                unlocked = _query(conn, 'SELECT pg_advisory_unlock(:lock)', lock=_LOCK_ID).scalar_one()
+                if not unlocked:
+                    raise KmsImportError('kms_import_failed')
+                conn.commit()
+            except Exception:
+                # Never return a potentially locked session to the pool.
+                try:
+                    conn.invalidate()
+                except Exception:
+                    pass
+                if original_error is None:
+                    raise KmsImportError('kms_import_failed') from None
+
+
+def reconstruct_at(engine, as_of: datetime):
+    """Reconstruct recorded edition and relation fields, joined with current access."""
+    if not isinstance(as_of, datetime) or as_of.tzinfo is None or as_of.utcoffset() is None:
+        raise ValueError('as_of_requires_timezone')
+    with engine.connect() as conn:
+        rows = _query(conn, '''SELECT history_id,subject,doc_id,version,relation_id,field,new_value
+            FROM recon.knowledge_history WHERE recorded_at<=:as_of ORDER BY recorded_at,history_id''', as_of=as_of).mappings()
+        editions, relations = {}, {}
+        for row in rows:
+            if row['subject'] == 'edition':
+                key = (row['doc_id'], row['version'])
+                value = row['new_value']
+                if row['field'] in ('effective_from', 'effective_to') and value is not None:
+                    value = date.fromisoformat(value)
+                editions.setdefault(key, {})[row['field']] = value
+            elif row['subject'] == 'relation':
+                relations.setdefault(row['relation_id'], {})[row['field']] = row['new_value']
+        access = {(r['doc_id'],r['version']):r['access_scope'] for r in
+                  _query(conn, 'SELECT doc_id,version,access_scope FROM recon.access_current').mappings()}
+        for key, fields in editions.items():
+            fields['access_scope'] = access.get(key)
+        return {'editions': editions, 'relations': relations}
+
+
+def consistency(engine):
+    """Return canonical row digests and sequence state without revealing source values."""
+    result = {'tables': {}, 'active_index_version_id': None, 'access_sync_state': None, 'sequences': {}}
+    with engine.connect().execution_options(isolation_level='REPEATABLE READ') as conn:
+        with conn.begin():
+            for table, keys in _TABLE_KEYS.items():
+                order = ','.join(keys)
+                rows = _query(conn, f'SELECT * FROM recon.{table} ORDER BY {order}').mappings()
+                hasher = hashlib.sha256()
+                count = 0
+                for row in rows:
+                    encoded = json.dumps(dict(row), sort_keys=True, ensure_ascii=False, separators=(',', ':'), default=str)
+                    hasher.update(encoded.encode('utf-8') + b'\n')
+                    count += 1
+                result['tables'][table] = {'count': count, 'sha256': hasher.hexdigest()}
+            result['active_index_version_id'] = _query(conn, "SELECT index_version_id FROM recon.index_version WHERE status='active'").scalar_one_or_none()
+            sync = _query(conn, 'SELECT status,checked_at,manifest_digest FROM recon.access_sync_state WHERE id=1').mappings().first()
+            result['access_sync_state'] = dict(sync) if sync else None
+            if sync:
+                result['access_sync_state']['checked_at'] = sync['checked_at'].isoformat()
+            for table, column in (('index_version','index_version_id'), ('doc_relation','relation_id'), ('knowledge_history','history_id')):
+                name = f'{table}_{column}_seq'
+                row = _query(conn, f'SELECT last_value,is_called FROM recon.{name}').one()
+                result['sequences'][name] = {'last_value': row[0], 'is_called': row[1]}
+    return result

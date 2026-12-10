@@ -180,7 +180,7 @@ docker compose exec -T db pg_dump -U postgres -d recon --data-only > backups/rec
    이미 행이 있어 키가 겹치는 등 오류가 나면 전부 롤백된다. `ON_ERROR_STOP=1` 이 없으면 `psql` 은 오류 뒤에도 다음 문장을 실행해 일부만 들어간 상태가 남을 수 있다
 3. `bootstrap` → `check` 로 상태를 확인한다
 
-- 위 절차는 2026-12-10 PG 18.7 에서 시험했다(전체 복구 · 데이터 전용 복구 · 일반 SQL 전체 덤프의 충돌 중단 · 중복 키 롤백 · 복구 뒤 `bootstrap` · `check` 통과). 실제 업무 테이블의 복구 검증은 #18 에서 스키마가 생긴 뒤 한다
+- 위 절차는 2026-12-10 PG 18.7 에서 시험했다(전체 복구 · 데이터 전용 복구 · 일반 SQL 전체 덤프의 충돌 중단 · 중복 키 롤백 · 복구 뒤 `bootstrap` · `check` 통과). KMS 색인 표의 복구는 2026-12-10 #18 에서 시험했다(전체 복구 · `--disable-triggers` 데이터 전용 복구 모두 `kms_consistency` 출력이 원본과 같음). KMS 이력 표가 있는 DB 의 데이터 전용 복구는 12-4 의 추가 옵션을 따른다
 
 **커밋 방지 규칙**
 
@@ -249,7 +249,7 @@ docker compose up -d --wait && python scripts/db_env.py bootstrap && python scri
 
 - 연결은 `recon.db.load_settings()` · `create_engine()` 을 쓴다. 새 연결 설정을 만들지 않는다
 - 테이블은 앱 역할 소유 `recon` 스키마에 둔다. 앱 역할은 `public` 에 만들 수 없으므로 연결 옵션의 `search_path=recon,public` 이 기본 생성 위치를 `recon` 으로 정한다(`vector` 형은 `public` 에서 찾는다). Alembic 은 `version_table_schema="recon"` 을 명시한다. Alembic 골격(`alembic.ini` · 마이그레이션 폴더)과 첫 리비전은 #18 이 만들고 directory_rules 를 같은 PR 에서 고친다
-- 실행 역할과 마이그레이션 역할을 나눌지 판단한다 (지금은 앱 역할 하나)
+- 실행 역할과 마이그레이션 역할 분리는 #68 로 넘겼다 (지금은 앱 역할 하나). 구현 결과는 12절
 - 시각 칸은 9절. `observed_at` 불변 · 변경 이력 추가 전용은 ADR-010 결정 5 · 9
 
 **E13-02 #19 (Postgres 체크포인터)**
@@ -258,3 +258,68 @@ docker compose up -d --wait && python scripts/db_env.py bootstrap && python scri
 - 체크포인트 테이블 위치(앱 역할 소유 스키마)와 `setup()` 권한을 정한다. 체크포인트에 원문 · 개인정보 · 비밀을 넣지 않는다
 
 **공통**: 통합 테스트는 `RECON_DB_TESTS=1` 과 테스트 DB 이름 검사(`recon_test` · `recon_test_*`)를 재사용한다.
+
+## 12. KMS 색인 (E11-02 #18, ADR-010 · ADR-012)
+
+파일 KMS(`data/knowledge`)가 원본이고 DB 는 그 색인이다. DB 내용은 언제든 파일에서 다시 만들 수 있다. 다만 변경 이력(`knowledge_history`)은 DB 에만 남는다.
+
+### 12-1. 마이그레이션
+
+```bash
+alembic upgrade head        # 저장소 루트. 접속은 RECON_DATABASE_URL (recon.db.load_settings)
+alembic current             # 버전 표 recon.alembic_version
+```
+
+- 리비전 `0001_kms_schema` 은 `recon` 스키마에 다음 표를 만든다: `index_version` · `knowledge_doc` · `knowledge_doc_item` · `index_version_doc` · `access_current` · `doc_relation` · `knowledge_history` · `access_sync_state`
+- 지금은 앱 역할이 마이그레이션도 실행한다. 소유 역할과 실행 역할을 나누는 일은 #68 이 맡고, **운영 DB 검색 · 쓰기와 외부 배포의 전제 조건**이다
+- `downgrade base` 는 이 리비전이 만든 표 · 함수만 지운다. 이력도 함께 사라지므로 개발 · 테스트 DB 에서만 쓴다
+
+### 12-2. import
+
+```bash
+python scripts/kms_import.py                               # data/knowledge · rules/derived_docs.yaml 고정
+python scripts/kms_import.py --allow-replay-assumptions    # 리플레이 가정 판(observed_kind=replay_assumption)까지 허용
+python scripts/kms_consistency.py                          # 표별 행 수 · digest, 활성 색인 판, 권한 동기화 상태, 시퀀스 (원문 없음)
+```
+
+- 출력은 `imported` · `unchanged` 한 줄이다. 실패하면 표준 오류에 고정 코드 하나만 쓴다(본문 · 경로 · 비밀 · traceback 없음)
+- 종료 코드: 0 성공, 2 입력 · 설정 · import 실패(`kms_*` 코드 · `DbConfigError`), 3 인증, 4 연결, 5 확장 (`db_env.py` 와 같다)
+- 한 번에 하나만 돈다(세션 advisory lock). 기다린 쪽은 잠금을 얻은 **뒤에** 파일을 읽고, 커밋 직전에 파일 해시를 다시 확인해 바뀌었으면 `kms_input_changed` 로 롤백한다. 같은 입력을 다시 넣으면 아무것도 바꾸지 않는다
+
+| 코드 | 뜻 | 조치 |
+|---|---|---|
+| `kms_invalid_knowledge` | 파일 형식 · 같은 판 중복 · 심링크 · 허용 경로 밖 | 파일을 고친다 (`scripts/build_knowledge.py` 검사) |
+| `kms_edition_conflict` | 이미 들어간 판(`id` · `version`)의 내용이 다르다 | 판을 올린다. 기존 판 내용은 바꿀 수 없다 |
+| `kms_observation_immutable` | 이미 들어간 판의 관측 시각 · 근거가 다르다 | 관측 칸은 바꿀 수 없다. 원인을 확인한다 |
+| `kms_unapproved_source` | 승인 출처(파일 KMS · 저장소 규칙 파일) 밖 | 승인 출처로만 넣는다 |
+| `kms_schema_not_ready` | 마이그레이션 안 됨 · 리비전 다름 | 12-1 |
+| `kms_input_changed` | 실행 중 입력 파일이 바뀜 | 다시 실행 |
+| `kms_access_unverifiable` | KMS 폴더를 읽을 수 없어 권한을 확인하지 못함. `access_sync_state=failed` | 폴더 · 권한 확인 뒤 다시 실행 |
+| `kms_import_failed` | 그 밖의 실패 | 다시 실행. 반복되면 사람이 확인 |
+
+**두 단계 실행 (권한 제한 먼저)**
+
+1. Phase A — 권한 제한만 따로 커밋한다: 사라졌거나 읽을 수 없는 판은 `access_current` 에서 빼고, `llm_allowed` → `code_only` 로 낮아진 판은 낮춘다. 이어서 `access_sync_state` 를 `verified` 로 쓴다
+2. Phase B — 색인 · 권한 확대 · 관계 · 활성 판 교체를 한 트랜잭션으로 커밋한다
+
+Phase B 가 실패해 롤백돼도 Phase A 에서 막은 권한은 되살아나지 않는다. 파일 위치만 바뀐 판(`kms_path`)은 같은 판으로 보고 위치와 이력만 갱신한다.
+
+### 12-3. #24 검색 · #27 승인이 지킬 계약
+
+- **#24 검색**은 다음 순서를 지킨다. ① `access_sync_state.status = 'verified'` 가 아니면 검색하지 않는다(fail-closed) ② `access_current` 와 inner join 한다. 행이 없는 판은 결과에 넣지 않는다 ③ `observed_at <= as_of` ④ 판정용 질의에서만 `effective_from/to` 를 적용한다. `llm_allowed` 가 아닌 판은 LLM 입력에 넣지 않는다
+- 과거 시점을 재구성해도 권한은 **항상 현재 값**을 쓴다(`recon.kms_db.reconstruct_at`). `as_of` 는 시간대가 있는 시각만 받고, `recorded_at <= as_of` 인 이력을 `(recorded_at, history_id)` 순으로 적용한다. 첫 기록 전 시점은 「기록 없음」이다. DB 기록 시각 이전 상태를 추정하지 않는다
+- **#27 승인**: `approval_status` 의 `pending` · `rejected` · `revoked` 값과 사람 승인 기록은 #27 이 쓴다. 지금 import 는 파일 KMS 판(`kms_file_policy`, ADR-007 결정 3)과 저장소 규칙 파일 관계(`repo_rules_file`)만 `approved` 로 넣는다. 형식 검증 통과는 승인 근거가 아니다. 승인 상태 · `access_scope` · `observed_kind` 는 서로에서 파생하지 않는다
+
+### 12-4. 이력 보호와 복구
+
+- `knowledge_history` 는 추가만 된다. UPDATE · DELETE · TRUNCATE 는 트리거가 거부하고, `recorded_at` 은 넣는 값과 관계없이 DB 시각(`now()`)으로 정해진다. 판의 내용 · 해시 · 관측 칸도 바꾸거나 지울 수 없다
+- 앱 경로(코드 · CLI)에는 트리거를 끄거나 우회하는 기능이 없다
+- **복구는 관리 역할만 한다.** 5-1 절차를 따른다
+  - 전체 DB 복구(`pg_restore --clean`)는 트리거를 데이터 뒤에 다시 만들므로 그대로 된다
+  - 데이터 전용 복구는 이력 표 트리거가 `recorded_at` 을 덮어쓰므로 **`--disable-triggers` 를 반드시 붙인다** (`pg_restore --data-only --disable-triggers --single-transaction --exit-on-error`, 일반 SQL 은 `pg_dump --data-only --disable-triggers` 로 만든 것만). 이 옵션은 superuser 가 필요하다
+- 복구 뒤 `python scripts/kms_consistency.py` 출력이 백업 직전 출력과 같은지 본다(표별 행 수 · digest, 활성 판, 권한 동기화 상태, identity 시퀀스)
+
+### 12-5. 남은 위험
+
+- Phase A 뒤 `access_sync_state='failed'` 기록마저 실패하면(DB 연결 끊김 등) 이전 `verified` 가 남는다. 이때 CLI 는 실패 코드로 끝나므로, 실패한 import 뒤에는 성공할 때까지 #24 검색을 쓰지 않는다
+- 앱 역할이 테이블 소유자라 SQL 을 직접 실행하면 트리거를 지울 수 있다. 역할 분리(#68) 전까지는 운영 데이터에 쓰지 않는다
