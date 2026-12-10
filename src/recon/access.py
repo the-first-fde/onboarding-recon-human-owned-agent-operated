@@ -28,11 +28,14 @@ POLICY_CODES = frozenset({
 })
 
 
+KNOWLEDGE_POLICY_DEFAULT = "knowledge_policy_refused"
+
+
 class KnowledgePolicyError(FailClosedError):
     """A fixed policy code and an optional separate diagnostic message."""
 
     def __init__(self, code: str, message: str | None = None):
-        self.code = code if code in POLICY_CODES else "knowledge_policy_refused"
+        self.code = code if code in POLICY_CODES else KNOWLEDGE_POLICY_DEFAULT
         self.message = message
         super().__init__(self.code)
 

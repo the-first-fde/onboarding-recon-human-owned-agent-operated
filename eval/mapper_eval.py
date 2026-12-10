@@ -403,6 +403,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         rows = run_eval(mapper, collector, rules, dm, args.synthetic, candidate_registry=registry, policy=policy)
     except KnowledgePolicyError as error:
+        try:
+            folder.rmdir()  # Remove only an empty directory created by this run.
+        except OSError:
+            pass
         print(error.code, file=sys.stderr)
         return 1
     # 채점 전에 저장해 기대값 파손·삭제 또는 채점 실패에도 호출 결과를 남긴다.

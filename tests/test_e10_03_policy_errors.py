@@ -377,7 +377,6 @@ def test_mapper_eval_execution_policy(tmp_path, monkeypatch, capsys, message):
     monkeypatch.setattr(mapper_eval, '_rules_version', lambda rules: 'synthetic')
     monkeypatch.setattr(mapper_eval, '_knowledge_version', lambda kb: 'synthetic')
     out = tmp_path / 'results'
-    monkeypatch.setattr(mapper_eval, '_run_folder', lambda *args: out)
     def deny(*args, **kwargs):
         raise knowledge.KnowledgePolicyError('observation_precision_invalid', message)
     monkeypatch.setattr(mapper_eval, 'run_eval', deny)
@@ -385,7 +384,12 @@ def test_mapper_eval_execution_policy(tmp_path, monkeypatch, capsys, message):
     captured = capsys.readouterr()
     assert captured.err == 'observation_precision_invalid\n'
     assert message not in captured.out
-    assert not out.exists()
+    parent = out / 'fake'
+    assert parent.is_dir()
+    assert list(parent.iterdir()) == []
+    assert not list(out.rglob('rows.jsonl'))
+    assert not list(out.rglob('summary.json'))
+    assert not list(out.rglob('summary.md'))
 
 
 def test_health_rules_metadata_logs_policy_code(tmp_path, monkeypatch, capsys):
@@ -413,3 +417,56 @@ def test_runner_listing_logs_policy_code_and_keeps_empty_snapshots(tmp_path, mon
     captured = capsys.readouterr()
     assert 'api_failure code=observation_precision_invalid runner=pipeline stage=snapshots' in captured.err
     assert 'synthetic private message' not in captured.err + captured.out
+
+
+@pytest.mark.parametrize(('code', 'expected'), [
+    ('replay_assumption_not_allowed', 'replay_assumption_not_allowed'),
+    ('observed_knowledge_cannot_be_promoted', 'observed_knowledge_cannot_be_promoted'),
+    ('observation_precision_invalid', 'observation_precision_invalid'),
+    ('synthetic_unknown', 'knowledge_policy_refused'),
+])
+def test_notion_trace_records_policy_failure(cli_inputs, tmp_path, monkeypatch, capsys, code, expected):
+    import json
+    from eval.equivalence_trace import Receiver
+    from scripts import run_notion_freshness
+    _, root, _, _ = cli_inputs
+    receiver = Receiver()
+    def deny(*args, **kwargs):
+        raise knowledge.KnowledgePolicyError(code, 'SYNTHETIC PRIVATE BODY /private/location')
+    monkeypatch.setattr(run_notion_freshness, 'run_live', deny)
+    output = tmp_path / 'live-results'
+    result = run_notion_freshness.main(
+        ['--mock', str(root / 'data' / 'mock'), '--runs', str(output), '--drafter', 'none', '--trace', 'langsmith'],
+        client_factory=lambda **kwargs: receiver,
+        tracing_env={'LANGSMITH_API_KEY': 'synthetic-private-key'},
+    )
+    assert result == 1
+    captured = capsys.readouterr()
+    assert captured.err == expected + '\n'
+    assert not output.exists()
+    assert {record['name'] for record in receiver.runs} == {'run', 'freshness'}
+    for record in receiver.runs:
+        assert record['error'] == expected
+        assert record['outputs']['error_code'] == expected
+    payload = json.dumps(receiver.runs, default=str) + captured.out + captured.err
+    for secret in ('SYNTHETIC PRIVATE BODY', '/private/location', 'synthetic-private-key'):
+        assert secret not in payload
+
+
+def test_mapper_policy_keeps_nonempty_execution_directory(tmp_path, monkeypatch, capsys):
+    from eval import mapper_eval
+    from test_snapshot_time import document
+    monkeypatch.setattr(mapper_eval, '_inside', lambda path, root: path)
+    monkeypatch.setattr(mapper_eval, 'load_inputs', lambda **kwargs: (object(), {}, knowledge.KnowledgeBase((document(),)), []))
+    monkeypatch.setattr(mapper_eval, '_rules_version', lambda rules: 'synthetic')
+    monkeypatch.setattr(mapper_eval, '_knowledge_version', lambda kb: 'synthetic')
+    out = tmp_path / 'results'
+    def deny(*args, **kwargs):
+        folder, = (out / 'fake').iterdir()
+        (folder / 'retained.txt').write_text('synthetic', encoding='utf-8', newline='\n')
+        raise knowledge.KnowledgePolicyError('observation_precision_invalid', 'secret')
+    monkeypatch.setattr(mapper_eval, 'run_eval', deny)
+    assert mapper_eval.main(['--out', str(out)]) == 1
+    assert capsys.readouterr().err == 'observation_precision_invalid\n'
+    assert len(list(out.rglob('retained.txt'))) == 1
+    assert not list(out.rglob('rows.jsonl'))
