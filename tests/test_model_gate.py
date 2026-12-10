@@ -784,26 +784,30 @@ def test_r22_many_instructions_keep_linear_tail_checks():
     code = """
 from recon import access
 
-text = 'token: 발급 절차 ' * 100000
+unit = 'token: 발급 절차 '
+label_count = 100000
+text = unit * label_count
 original = access._CREDENTIAL_END
+seen = bytearray(label_count)
 
 class CountingEnd:
-    calls = 0
-
     def match(self, value, pos=0):
-        if len(value) != len(text) or value != text or pos <= 0:
+        if len(value) != len(text) or value != text or not 0 < pos < len(text):
             raise AssertionError('tail check copied or replaced the input')
-        self.calls += 1
+        seen[pos // len(unit)] = 1
         return original.match(value, pos)
 
 counter = CountingEnd()
 access._CREDENTIAL_END = counter
 if access.check_model_input('', text) is not None:
     raise AssertionError('unexpected blocked input')
-if counter.calls <= 0:
-    raise AssertionError('tail check was not called')
+missing = seen.count(0)
+if missing:
+    raise AssertionError(f'missing labels: first={seen.index(0)}, count={missing}')
 print('LINEAR_GATE_OK')
 """
+    # Each unquoted colon value needs an end check before it can be cleared.
+    # Independent fixed-width label ranges permit duplicate checks without a cap.
     # This depends on the module-global _CREDENTIAL_END reference; renaming or
     # changing its call form fails closed even if the replacement is linear.
     _run_linear_gate_child(code)
