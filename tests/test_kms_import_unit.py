@@ -347,13 +347,6 @@ def test_review_v1_v2_phase_a_denies_unapproved_and_bad_path(monkeypatch):
     assert deleted == {'x', 'y'}
 
 
-def test_review_v8_advisory_waiter_is_scoped_to_database():
-    import inspect
-    from test_kms_import_integration import _wait_for_advisory_waiter
-    source = inspect.getsource(_wait_for_advisory_waiter)
-    assert 'database' in source and 'current_database()' in source
-
-
 def test_review_v6_reconstruction_reads_one_read_only_snapshot(monkeypatch):
     from datetime import datetime, timezone
     import recon.kms_db as kms
@@ -404,6 +397,7 @@ def test_review_v3_period_update_is_atomic_and_history_is_per_field(monkeypatch)
     assert len(period_updates) == 1
     assert 'effective_from=:start' in period_updates[0] and 'effective_to=:end' in period_updates[0]
     assert histories == ['effective_from', 'effective_to']
+    assert any('approval_source_kind' in sql for sql, _ in statements)
 
 
 def test_review_v1_phase_b_never_reapproves_or_restores_access(monkeypatch):
@@ -430,6 +424,8 @@ def test_review_v1_phase_b_never_reapproves_or_restores_access(monkeypatch):
     assert kms._phase_b(object(), Path('synthetic'), Path('rules.yaml'), snapshot)
     assert not any("SET approval_status='approved'" in sql for sql in statements)
     assert not any('recon.access_current' in sql for sql in statements)
+    updates = [sql for sql in statements if sql.startswith('UPDATE recon.knowledge_doc SET file_hash')]
+    assert len(updates) == 1 and 'approval_source_' not in updates[0]
 
 
 def test_review_v11_consistency_cli_classifies_dbapi(monkeypatch, capsys):

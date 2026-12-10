@@ -348,3 +348,21 @@ def test_review_v6_reconstruction_snapshot_is_stable(kms, monkeypatch):
     state = module.reconstruct_at(engine, datetime.now(timezone.utc))
     assert changed and state['editions'][('synthetic', 'v1')]['access_scope'] == 'llm_allowed'
     assert _rows(engine, 'SELECT access_scope FROM recon.access_current') == [('code_only',)]
+
+
+def test_review_w1_revoked_approval_source_survives_import(kms):
+    from recon.kms_db import file_hash, import_knowledge
+    engine, root, rules = kms
+    assert import_knowledge(engine, root, rules)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("""UPDATE recon.knowledge_doc SET approval_status='revoked',
+            approval_source_kind='repo_rules_file',approval_source_path='synthetic/approval',
+            approval_source_hash=%s""", ('d' * 64,))
+    path = root / 'first.md'
+    new_bytes = path.read_bytes().replace(b'kind: template\n', b'kind: template # cosmetic\n')
+    path.write_bytes(new_bytes)
+    assert import_knowledge(engine, root, rules)
+    assert _rows(engine, '''SELECT approval_status,approval_source_kind,approval_source_path,
+        approval_source_hash,file_hash FROM recon.knowledge_doc''') == [
+            ('revoked', 'repo_rules_file', 'synthetic/approval', 'd' * 64, file_hash(new_bytes))]
+    assert _rows(engine, 'SELECT * FROM recon.access_current') == []

@@ -241,8 +241,12 @@ def _phase_b(conn, root, rules_path, snapshot, before_commit=None):
             if old['kms_path'] != rel:
                 _query(conn, 'UPDATE recon.knowledge_doc SET kms_path=:path WHERE doc_id=:id AND version=:version', path=rel, id=key[0], version=key[1])
                 _history(conn, 'edition', 'kms_path', old['kms_path'], rel, doc_id=key[0], version=key[1], basis=digest, index_version_id=index_id)
-            _query(conn, '''UPDATE recon.knowledge_doc SET file_hash=:hash,approval_source_kind='kms_file_policy',approval_source_path=:path,
-                approval_source_hash=:hash WHERE doc_id=:id AND version=:version''', hash=digest, path=approval_path, id=key[0], version=key[1])
+            if old['approval_status'] == 'approved':
+                _query(conn, '''UPDATE recon.knowledge_doc SET file_hash=:hash,approval_source_kind='kms_file_policy',approval_source_path=:path,
+                    approval_source_hash=:hash WHERE doc_id=:id AND version=:version''', hash=digest, path=approval_path, id=key[0], version=key[1])
+            else:
+                _query(conn, 'UPDATE recon.knowledge_doc SET file_hash=:hash WHERE doc_id=:id AND version=:version',
+                       hash=digest, id=key[0], version=key[1])
         else:
             _query(conn, '''INSERT INTO recon.knowledge_doc
                 (doc_id,version,kind,title,source,kms_path,body,content_hash,file_hash,observed_at,

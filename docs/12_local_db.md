@@ -307,7 +307,7 @@ Phase B 가 실패해 롤백돼도 Phase A 에서 막은 권한은 되살아나�
 
 ### 12-3. #24 검색 · #27 승인이 지킬 계약
 
-- **#24 검색**은 다음 순서를 지킨다. ① `access_sync_state.status = 'verified'` 가 아니면 검색하지 않는다(fail-closed) ② `access_current` 와 inner join 한다. 행이 없는 판은 결과에 넣지 않는다 ③ `observed_at <= as_of` ④ 판정용 질의에서만 `effective_from/to` 를 적용한다. `llm_allowed` 가 아닌 판은 LLM 입력에 넣지 않는다
+- **#24 검색**은 다음 순서를 지킨다. ① `access_sync_state.status = 'verified'` 가 아니면 검색하지 않는다(fail-closed) ② `access_current` 와 inner join 한다. 행이 없는 판은 결과에 넣지 않는다 ③ `observed_at <= as_of` ④ 판정용 질의에서만 `effective_from/to` 를 적용한다. 색인 판 구성(`index_version_doc`)에는 승인되지 않은 판도 들어 있으므로, 구성원이라는 사실만으로 검색 대상으로 보지 않는다. `llm_allowed` 가 아닌 판은 LLM 입력에 넣지 않는다
 - #24 는 ① 을 빼먹으면 권한 확인에 실패한 상태에서도 `access_current` 를 쓰게 된다. 이 확인이 없으면 검색이 거부되는지를 #24 의 테스트로 둔다 (이번 PR 에는 `access_sync_state` 를 읽는 소비자가 없다)
 - 과거 시점을 재구성해도 권한은 **항상 현재 값**을 쓴다(`recon.kms_db.reconstruct_at`). `as_of` 는 시간대가 있는 시각만 받고, `recorded_at <= as_of` 인 이력을 `(recorded_at, history_id)` 순으로 적용한다. 첫 기록 전 시점은 「기록 없음」이다. DB 기록 시각 이전 상태를 추정하지 않는다. `recorded_at` 은 그 import 트랜잭션의 **시작 시각**이라, import 가 도는 동안의 시각으로 재구성하면 커밋 뒤에 결과가 달라질 수 있다. 결과가 고정되는 것은 현재 활성 판의 `activated_at` 이전 시각뿐이다
 - **#27 승인**: `approval_status` 의 `pending` · `rejected` · `revoked` 값과 사람 승인 기록은 #27 이 쓴다. 지금 import 는 파일 KMS 판(`kms_file_policy`, ADR-007 결정 3)과 저장소 규칙 파일 관계(`repo_rules_file`)만 `approved` 로 넣는다. 형식 검증 통과는 승인 근거가 아니다. 승인 상태 · `access_scope` · `observed_kind` 는 서로에서 파생하지 않는다
