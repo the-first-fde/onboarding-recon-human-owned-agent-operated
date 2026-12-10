@@ -111,7 +111,7 @@ def test_mock_main_keeps_links_on_normalization_failure(tmp_path, monkeypatch, c
     elif broken == 'source':
         body += '\n<!-- unsupported -->'
     elif broken == 'out_of_contract':
-        body = body.replace('ON-30', 'ON-57')
+        body = body.replace('ON-30', 'ON-10000')
     raw = {entry.doc_id: b.mcp_fixture(checklist.model_copy(update={'body': body})
            if entry.kind == 'template' else knowledge().docs[0], entry) for entry in entries.entries}
     if broken == 'target':

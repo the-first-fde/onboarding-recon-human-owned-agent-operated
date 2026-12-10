@@ -12,6 +12,7 @@ from difflib import SequenceMatcher
 from functools import lru_cache
 from typing import Literal
 
+from recon.item_ids import ITEM_ID_EXTRACT, item_id_sort_key
 from recon.answer_markers import DOC_ANSWER_MARKERS as ANSWER_MARKERS, has_doc_answer_marker  # noqa: F401
 from recon.deadlines import applies
 from recon.drafter import TITLE_FIELD, row_cells, template_sections
@@ -27,7 +28,7 @@ from recon.retriever import KIND_PRIORITY
 
 SIGNAL_CHANNEL_KINDS = frozenset({("gmail", "received"), ("chat", "space_post")})
 SIGNAL_KNOWLEDGE_KINDS = frozenset({"policy", "procedure"})
-_ITEM_ROW = re.compile(r"^\| (ON-\d{2}) \|")
+_ITEM_ROW = re.compile(rf"^\| ({ITEM_ID_EXTRACT.pattern}) \|")
 Judgement = Literal["확정", "확인 필요"]
 Operation = Literal["add", "modify", "remove"]
 RetroStatus = Literal["반영됨", "남음", "확인 필요"]
@@ -263,7 +264,7 @@ def _pair_changes(old: KnowledgeDoc, current: KnowledgeDoc) -> tuple[TemplateCha
     old_items, new_items = set(old.item_ids), set(current.item_ids)
     old_rows, new_rows = _rows(old), _rows(current)
     changes = []
-    for item in sorted(old_items | new_items):
+    for item in sorted(old_items | new_items, key=item_id_sort_key):
         if item not in old_items:
             op = "add"
         elif item not in new_items:

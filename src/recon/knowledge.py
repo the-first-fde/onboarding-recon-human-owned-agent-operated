@@ -10,6 +10,7 @@ from typing import Literal, get_args
 import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError, ValidationInfo, field_validator
 
+from recon.item_ids import is_item_id
 from recon.answer_markers import has_doc_answer_marker
 from recon.clock import template_version_on, KST, kst_date, aware
 from recon.access import KnowledgePolicyError
@@ -21,7 +22,6 @@ KnowledgeKind = Literal["policy", "procedure", "rule", "template", "history", "g
 AccessScope = Literal["llm_allowed", "code_only"]
 KIND_VALUES = get_args(KnowledgeKind)
 ACCESS_SCOPES = get_args(AccessScope)
-ITEM_ID_RANGE = tuple(f"ON-{number:02d}" for number in range(1, 57))
 CHECKLIST_DOC_ID = "onboarding-checklist"
 DATE_PATTERN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
@@ -124,8 +124,8 @@ class KnowledgeContent(BaseModel):
     @field_validator("item_ids")
     @classmethod
     def _known_items(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        if any(item not in ITEM_ID_RANGE for item in value):
-            raise ValueError("item_ids must be ON-01 through ON-56")
+        if any(not is_item_id(item) for item in value):
+            raise ValueError("item_ids must be ON-01 through ON-9999")
         return value
 
 

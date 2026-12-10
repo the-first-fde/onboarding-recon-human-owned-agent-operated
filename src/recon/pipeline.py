@@ -12,6 +12,7 @@ import json
 from datetime import date, datetime, timedelta, timezone
 from types import MappingProxyType
 
+from recon.item_ids import item_id_sort_key
 from recon.access import AccessPolicy, ModelInputBlocked, default_access_policy
 from recon.answer_markers import has_event_answer_marker
 from recon.collectors import Collector, PolicyCollector, is_collectable, template_version_on
@@ -72,7 +73,7 @@ def candidates_for(event: Event, case: Case, rules: dict, events: Sequence[Event
     pool = [e for e in events if is_collectable(e, policy) and not _answer_marker(e)
             and (e.case_hint is None or e.case_hint == case.name)]
     candidates, signals = [], {}
-    for rule in sorted(rules["items"], key=lambda r: r["id"]):
+    for rule in sorted(rules["items"], key=lambda r: item_id_sort_key(r["id"])):
         if rule["id"] not in active:
             continue
         match = evaluate_rule(rule, rules["roles"], case, pool, as_of)
@@ -142,7 +143,7 @@ def _judge_case(case: Case, rules: dict, events: list[Event],
     today = as_of.astimezone(KST).date()
     active = active_items(knowledge, case, today) if knowledge is not None else None
     items = []
-    for rule in sorted(rules["items"], key=lambda r: r["id"]):
+    for rule in sorted(rules["items"], key=lambda r: item_id_sort_key(r["id"])):
         if active is not None and rule["id"] not in active:
             continue
         retroactive = (knowledge is None

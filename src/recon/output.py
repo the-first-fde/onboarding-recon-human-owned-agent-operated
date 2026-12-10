@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from recon.item_ids import ITEM_ID_PATTERN, item_id_sort_key
 from recon.clock import kst_date
 from recon.models import Mismatch, Status
 
@@ -87,7 +88,7 @@ class Suggestion(_Strict):
 
 
 class ItemStatus(_Strict):
-    item_id: str = Field(pattern=r"^ON-\d{2}$")
+    item_id: str = Field(pattern=ITEM_ID_PATTERN)
     title: str
     phase: Phase
     owner: Party
@@ -160,7 +161,7 @@ class CaseStatus(_Strict):
     @model_validator(mode="after")
     def _summary_matches_items(self) -> "CaseStatus":
         ids = [i.item_id for i in self.items]
-        if ids != sorted(ids) or len(ids) != len(set(ids)):
+        if ids != sorted(ids, key=item_id_sort_key) or len(ids) != len(set(ids)):
             raise ValueError("items 는 item_id 순서, 겹치지 않게")
         for s in OUT_STATUSES:
             if self.summary.status[s] != sum(i.status == s for i in self.items):
@@ -288,8 +289,8 @@ REFLECTION_STATUSES: tuple[str, ...] = ReflectionStatus.__args__  # type: ignore
 RETRO_STATUSES: tuple[str, ...] = RetroStatus.__args__  # type: ignore[attr-defined]
 CHECK_METHODS: tuple[str, ...] = CheckMethod.__args__  # type: ignore[attr-defined]
 PROPOSAL_ID = r"^[A-Za-z0-9][A-Za-z0-9._@/-]*$"
-ITEM_ID = r"^ON-\d{2}$"
-ANCHOR = re.compile(r"^(ON-\d{2}|new-\d+|part-\d+)$")
+ITEM_ID = ITEM_ID_PATTERN
+ANCHOR = re.compile(rf"^(?:{ITEM_ID_PATTERN[1:-1]}|new-\d+|part-\d+)$")
 VERSION_TAG = re.compile(r"\(\s*v\d+(?:\.\d+)*\s*\)")
 
 

@@ -238,7 +238,7 @@ def test_answer_markers_fail_even_in_excluded_inputs(inputs, location, field, ma
 
 
 @pytest.mark.parametrize("ids", [[], [f"ON-{i:02d}" for i in range(1, 17)],
-                                 ["ON-00"], ["ON-57"], ["ON-1"], ["ON-01", "ON-01"]])
+                                 ["ON-00"], ["ON-057"], ["ON-1"], ["ON-01", "ON-01"]])
 def test_invalid_candidates(inputs, ids):
     with pytest.raises(ContextError):
         build_context(**(inputs | {"candidates": [
@@ -269,7 +269,7 @@ def test_only_local_dependencies():
             imports.add(node.module)
     assert imports <= {"__future__", "collections.abc", "datetime", "json", "typing",
                        "pydantic", "recon.models", "recon.mapper", "recon.knowledge",
-                       "recon.retriever", "recon.answer_markers"}
+                       "recon.retriever", "recon.item_ids", "recon.answer_markers"}
 
 
 def test_original_refs_are_rendered_even_with_at_sign(inputs):
@@ -354,3 +354,11 @@ def test_kms_refs_preserved_in_s3_and_current_event_ref_unchanged(inputs):
     assert all(ref in bundle.render()[1] for ref in expected)
     assert slot(bundle, "S5").refs == (inputs["event"].ref,)
     assert json.loads(slot(bundle, "S5").text)["ref"] == inputs["event"].ref
+
+
+def test_extended_candidates_order(inputs):
+    candidates = [CandidateItem(item_id=item_id, name="합성 항목", owner="총무")
+                  for item_id in ("ON-100", "ON-57")]
+    bundle = build_context(**(inputs | {"candidates": candidates}))
+    text = slot(bundle, "S2").text
+    assert text.index("ON-57") < text.index("ON-100")

@@ -16,6 +16,7 @@ import tempfile
 from eval import equivalence
 from eval.equivalence import _atomic_text, _observed_versions, build_synthetic_snapshots, mcp_fixture, output_path
 from eval.retrieval_eval import KS, RetrievedRun, audit_candidates, score_recall
+from recon.item_ids import ITEM_ID_PATTERN, is_item_id
 from recon.judge import KST
 from recon.clock import daily_cutoff
 from recon.access import FailClosedError
@@ -134,7 +135,7 @@ def doc_view(doc: KnowledgeDoc) -> dict:
             while i < len(lines) and lines[i].strip().startswith('|'):
                 values = _cells(lines[i])
                 # Preserve malformed/extra cells and duplicate rows rather than losing them.
-                row_id = next((v for v in values if re.fullmatch(r'ON-\d+', v)), f'table{len(column_order)}-row{len(table_rows)}')
+                row_id = next((v for v in values if is_item_id(v)), f'table{len(column_order)}-row{len(table_rows)}')
                 cells = {column: _hash(values[j]) if j < len(values) else None for j, column in enumerate(names)}
                 if len(values) > len(columns):
                     cells['$extra'] = [_hash(v) for v in values[len(columns):]]
@@ -468,7 +469,7 @@ def validate_labels(labels) -> None:
             if (not isinstance(values, list) or any(not isinstance(v, str) or not v.strip() for v in values)
                     or len(values) != len(set(values))):
                 raise ValueError('invalid_labels')
-            pattern = r'[a-z0-9]+(?:-[a-z0-9]+)*@[^\s@]+' if field != 'rows' else r'ON-\d+'
+            pattern = r'[a-z0-9]+(?:-[a-z0-9]+)*@[^\s@]+' if field != 'rows' else ITEM_ID_PATTERN
             if any(not re.fullmatch(pattern, v) for v in values):
                 raise ValueError('invalid_labels')
 

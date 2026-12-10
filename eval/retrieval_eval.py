@@ -1,5 +1,6 @@
 """E4-07: 검색·컨텍스트 경계의 오프라인 평가. 본문은 보고서에 저장하지 않는다."""
 from __future__ import annotations
+from recon.item_ids import item_id_sort_key
 from recon.clock import KST, daily_cutoff
 
 import argparse
@@ -738,7 +739,7 @@ def run_local(data_root: Path, start: date, end: date, *, allow_replay: bool = F
                 paragraph_stats.append(audit_paragraph_source(kb, source, day, cache=paragraph_cache))
         cutoff = daily_cutoff(day)
         for case in collector.cases(cutoff):
-            items = tuple(sorted(active_items(kb, case, day)))
+            items = tuple(sorted(active_items(kb, case, day), key=item_id_sort_key))
             events = collector.events(case, datetime.min.replace(tzinfo=KST), cutoff)
             for index, event in enumerate(events):
                 query = RetrievalQuery(item_ids=items, keywords=tuple((event.title or '').split()))

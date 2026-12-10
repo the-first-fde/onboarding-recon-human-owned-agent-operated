@@ -8,6 +8,7 @@ from datetime import date
 from pathlib import Path
 from string import Formatter
 
+from recon.item_ids import ITEM_ID_EXTRACT, is_item_id, item_id_sort_key
 from recon.output import CaseStatus, StatusFile
 
 TEMPLATES_PATH = Path(__file__).resolve().parents[2] / "prompts" / "ask_templates.md"
@@ -26,10 +27,12 @@ def _parse_template(heading: str, body: str) -> AskTemplate:
         raise ValueError("확인 문구 템플릿 형식 오류")
     template_id, description = match.groups()
     if template_id == "ask_self":
-        ids = re.search(r"\(ON-(\d{2}(?: · \d{2})*)\)", description)
+        ids = re.search(r"\(ON-([0-9]{2,4}(?: · [0-9]{2,4})*)\)", description)
         item_ids = tuple(f"ON-{n}" for n in ids[1].split(" · ")) if ids else ()
+        if any(not is_item_id(item) for item in item_ids):
+            raise ValueError("확인 문구 항목 ID 오류")
     else:
-        item_ids = tuple(re.findall(r"ON-\d{2}", description))
+        item_ids = tuple(ITEM_ID_EXTRACT.findall(description))
         allowed = {"name", "start", "due", "leader", "buddy"}
         for _, field, spec, conversion in Formatter().parse(body):
             if field is not None and (field not in allowed or spec or conversion):
@@ -68,7 +71,7 @@ def _checked(checked: bool, checked_on: date | None = None) -> str:
 def status_table(case: CaseStatus) -> str:
     rows = ["| 항목 ID | 이름 | 단계 | 담당 | 기한 | 상태 | 체크박스(체크일) | 불일치 | 누적 불일치 일수 |",
             "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
-    for item in sorted(case.items, key=lambda x: x.item_id):
+    for item in sorted(case.items, key=lambda x: item_id_sort_key(x.item_id)):
         values = (item.item_id, item.title, item.phase, item.owner, item.due, item.status,
                   _checked(item.checkbox.checked, item.checkbox.checked_on),
                   ", ".join(item.mismatch) or "없음", item.days_wrong)
@@ -80,7 +83,7 @@ def _drafts(case: CaseStatus, templates: Mapping[str, AskTemplate] | None) -> li
     if templates is None:
         return ["템플릿을 읽지 못함"]
     drafts, self_ids = [], []
-    for item in sorted(case.items, key=lambda x: x.item_id):
+    for item in sorted(case.items, key=lambda x: item_id_sort_key(x.item_id)):
         if item.tier != "manual" or not item.applies or item.status != "지연":
             continue
         template = templates.get(item.item_id)
@@ -107,7 +110,7 @@ def digest(case: CaseStatus, templates: Mapping[str, AskTemplate] | None) -> str
     groups: dict[str, list[str]] = {key: [] for key in
                                  ("체크 제안", "막힘 신호", "지연", "근거 확인", "날짜 차이", "확인 문구 초안")}
     actions = {"check": "체크 제안", "ask": "막힘 신호", "review": "근거 확인", "fix_date": "날짜 차이"}
-    for item in sorted(case.items, key=lambda x: x.item_id):
+    for item in sorted(case.items, key=lambda x: item_id_sort_key(x.item_id)):
         for suggestion in item.suggestions:
             groups[actions[suggestion.action]].append(_single_line(f"{item.item_id} · {suggestion.text}"))
         if item.status == "지연":
@@ -127,7 +130,7 @@ def timeline(case: CaseStatus) -> str:
                     f"{', '.join(history.mismatch) or '없음'} · {_checked(history.checked)}")
             if restored:
                 line += " · 다시 확인 후 완료"
-            rows.append((history.date, item.item_id, line))
+            rows.append((history.date, item_id_sort_key(item.item_id), line))
             suggested = suggested or "체크 제안" in history.mismatch
             checked = history.checked
     return "\n".join(f"- {line}" for _, _, line in sorted(rows)) or "없음"

@@ -19,7 +19,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 OUT_BASE = ROOT / 'data'
 sys.path.insert(0, str(ROOT / 'src'))
-from recon.knowledge import ITEM_ID_RANGE, KnowledgeError, KnowledgePolicyError, load_knowledge  # noqa: E402
+from recon.item_ids import is_item_id
+from recon.knowledge import KnowledgeError, KnowledgePolicyError, load_knowledge  # noqa: E402
 
 VERSIONS = ('v3', 'v3.1', 'v3.2')
 DOCUMENT_NAMES = frozenset({
@@ -172,7 +173,7 @@ def read_template_rows(csv_path: Path) -> tuple[TemplateRow, ...]:
             item_id = required(record, '항목ID', csv_path, 'CSV')
             if not item_id:
                 continue
-            if item_id not in ITEM_ID_RANGE:
+            if not is_item_id(item_id):
                 fail(csv_path, 'CSV', '항목ID')
             stage = record.get('단계', record.get('구분', ''))
             cells = tuple(required(record, field, csv_path, 'CSV') for field in FIELDS)
@@ -223,7 +224,7 @@ def read_changes(changelog: Path) -> tuple[Change, ...]:
         if version not in VERSIONS or operation not in ('추가', '수정'):
             fail(changelog, '2', '판/추가/수정')
         item_ids = [token for token in re.split(r'[\s·,`*]+', items) if token.startswith('ON-')]
-        if not item_ids or any(item not in ITEM_ID_RANGE for item in item_ids):
+        if not item_ids or any(not is_item_id(item) for item in item_ids):
             fail(changelog, '2', '항목 ID')
         for item_id in item_ids:
             changes.append(Change(parse_date(day, changelog, '2', '날짜'), version,

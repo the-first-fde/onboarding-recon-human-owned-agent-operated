@@ -247,7 +247,7 @@ def test_module_has_only_local_dependencies():
             imports.add(node.module)
     assert imports <= {
         "__future__", "datetime", "typing", "pydantic",
-        "recon.knowledge", "recon.mapper", "recon.models", "recon.answer_markers",
+        "recon.knowledge", "recon.mapper", "recon.models", "recon.answer_markers", "recon.item_ids",
     }
 
 

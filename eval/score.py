@@ -28,7 +28,9 @@ from pathlib import Path
 
 import yaml
 
+from eval.item_ids import DATAPACK_ITEM_IDS
 from eval.freshness_score import FULL_TO, _inside, replay_conditions
+from recon.item_ids import item_id_sort_key
 from recon.clock import KST, DAILY_AT, daily_cutoff
 from recon.output import M1, CaseStatus, Count, ItemStatus, ScoreFile, StatusFile, WrongItem, status_path, write_json
 
@@ -64,7 +66,7 @@ class Result:
 
 def read_truth(path: Path) -> dict[str, dict]:
     rows = list(csv.DictReader(path.open(encoding="utf-8", newline="")))
-    if len(rows) != 56 or len({r["item_id"] for r in rows}) != 56:
+    if len(rows) != len(DATAPACK_ITEM_IDS) or {r["item_id"] for r in rows} != DATAPACK_ITEM_IDS:
         raise ValueError(f"정답 CSV 는 56개 항목이어야 합니다: {len(rows)}행")
     return {r["item_id"]: r for r in rows}
 
@@ -96,7 +98,7 @@ def lead_days(item: ItemStatus | None) -> int | None:
 def auto_items(path: Path = RULES) -> tuple[str, ...]:
     """자동 판정 항목 = 증거 규칙의 tier: auto. 판정 파일의 tier 를 쓰면 빠지거나 잘못 적힌 항목이 분모에서 사라진다."""
     rules = yaml.safe_load(path.read_text(encoding="utf-8"))["items"]
-    return tuple(sorted(r["id"] for r in rules if r["tier"] == "auto"))
+    return tuple(sorted((r["id"] for r in rules if r["tier"] == "auto" and r["id"] in DATAPACK_ITEM_IDS), key=item_id_sort_key))
 
 
 def score(status: StatusFile, truth: dict[str, dict], labels: dict[str, set[str]],
@@ -105,11 +107,11 @@ def score(status: StatusFile, truth: dict[str, dict], labels: dict[str, set[str]
         raise ValueError(f"케이스가 하나인 리플레이만 채점합니다: {len(status.cases)}개")
     case = status.cases[0]
     items = {i.item_id: i for i in case.items}
-    auto_ids = auto_items() if auto_ids is None else tuple(sorted(auto_ids))
+    auto_ids = auto_items() if auto_ids is None else tuple(sorted(auto_ids, key=item_id_sort_key))
     if not set(auto_ids) <= set(truth):
         raise ValueError("자동 항목이 정답 CSV 에 없습니다")
     wrong, m1_all, m1_auto, m2, date_misses = [], 0, 0, Count(match=0, total=0), []
-    for item_id, row in sorted(truth.items()):
+    for item_id, row in sorted(truth.items(), key=lambda pair: item_id_sort_key(pair[0])):
         expected, item = truth_status(row), items.get(item_id)
         judged = item.status if item else "없음"
         if judged == expected:

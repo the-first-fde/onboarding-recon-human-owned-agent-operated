@@ -12,6 +12,7 @@ from typing import Annotated
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, model_validator
 
+from recon.item_ids import ITEM_ID_PATTERN, item_id_sort_key
 from recon.access import AccessPolicy, default_access_policy
 from recon.answer_markers import has_doc_answer_marker
 from recon.collectors import PolicyCollector, is_collectable
@@ -46,7 +47,7 @@ DIFF_ADD_ANCHOR_BASE = 1000
 MIN_DUPLICATE_ADD_KEYWORD_LENGTH = 4
 DERIVED_DOCS_PATH = Path(__file__).resolve().parents[2] / 'rules' / 'derived_docs.yaml'
 _Nonblank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
-_ItemId = Annotated[str, StringConstraints(pattern=r'^ON-\d{2}$')]
+_ItemId = Annotated[str, StringConstraints(pattern=ITEM_ID_PATTERN)]
 
 
 class DerivedDoc(BaseModel):
@@ -99,7 +100,7 @@ def _derived_proposals(proposals, registry):
         for key in sorted(groups):
             parents = groups[key]
             source = parents[0].source
-            items = ' · '.join(sorted(set(doc.items)))
+            items = ' · '.join(sorted(set(doc.items), key=item_id_sort_key))
             current = f'체크리스트 연결 항목 {items}을 담는 파생 문서이며 원본 본문은 제공되지 않음.'
             proposed = f'체크리스트 연결 항목 {items}의 변경 사항을 확인하고 {doc.owner}가 문서 반영 여부를 확인하세요.'
             yield ChangeProposal(
@@ -532,7 +533,7 @@ def _co_cited_proposals(proposals, kb, day):
         source = KnowledgeRef.of(source_doc)
         context = (f'{title} ({baseline.version}), 원본 {source_doc.title} '
                    f'적용일 {source_doc.effective_from.isoformat()}, '
-                   f'근거 체크리스트 항목 {" · ".join(sorted(items))}')
+                   f'근거 체크리스트 항목 {" · ".join(sorted(items, key=item_id_sort_key))}')
         proposed = f'{context}: 함께 안내된 규정 페이지의 변경 사항을 담당자가 확인하고 반영하세요.'
         yield ChangeProposal(
             proposal_id=make_proposal_id(baseline.id, source, 'part-1', 'modify'),
