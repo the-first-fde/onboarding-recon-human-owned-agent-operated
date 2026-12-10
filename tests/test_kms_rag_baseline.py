@@ -1028,3 +1028,27 @@ def test_e1509_live_option_does_not_promote_live_observations(out, tmp_path, mon
     assert any(not allow and all(kind == 'observed' and observed == datetime(2026, 11, 23, 9, tzinfo=KST)
                                  for kind, observed in docs) for allow, docs in seen if docs)
     assert before == {p.name: p.read_bytes() for p in folder.iterdir()}
+
+
+def test_pr_r3_cli_fails_on_filtered_only_violation(out, tmp_path, monkeypatch):
+    from recon.retriever import Candidate
+    knowledge, labels = inputs(out, tmp_path)
+    source = doc(observed_at='2026-11-24T00:00:00+09:00')
+    meta = source.model_dump(mode='json', exclude={'body', 'path'})
+    (knowledge / 'doc.md').write_text('---\n' + yaml.safe_dump(meta, allow_unicode=True) + '---\n' + source.body,
+                                      encoding='utf-8', newline='\n')
+    candidate = Candidate(doc_id=source.id, kind=source.kind, title=source.title, source=source.source,
+                          version=source.version, effective_from=source.effective_from, effective_to=None,
+                          matched_item_ids=(), score=1, ref=f'kms:{source.id}@{source.version}', quote='synthetic')
+    monkeypatch.setattr(b, '_synthetic', lambda knowledge, work: (knowledge, (), [], [], {}))
+    monkeypatch.setattr(b, 'compare_kms', lambda *args, **kwargs: {'status': 'equal'})
+    monkeypatch.setattr(b, 'classify_first_difference', lambda *args, **kwargs: None)
+    monkeypatch.setattr(b, 'source_divergence', lambda *args, **kwargs: {})
+    monkeypatch.setattr(b, 'run_scenario', lambda knowledge, scenario: b.SearchResult(scenario, (), (), (candidate,)))
+    destination = out / 'filtered-only'
+    assert b.main(['--side', 'syn', '--knowledge', str(knowledge), '--labels', str(labels),
+                   '--out', str(destination)]) == 1
+    report = json.loads((destination / 'report.json').read_text(encoding='utf-8'))
+    assert report['boundary']['D']['total'] == 0
+    assert report['boundary']['D']['filtered_documents_only']['invalid_version'] == len(b.SCENARIOS)
+    assert report['exit_code'] == 1

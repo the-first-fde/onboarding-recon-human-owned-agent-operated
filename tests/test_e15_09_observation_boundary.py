@@ -176,3 +176,85 @@ def test_month_precision_before_and_after_month_and_naive_rejected():
     assert kb.observable(daily_cutoff(date(2026, 2, 1))).docs
     with pytest.raises(ValueError):
         kb.observable(datetime(2026, 2, 1, 18))
+
+
+def _injected_candidate(doc, *, paragraph=False):
+    from recon.retriever import Candidate, ParagraphCandidate
+    values = dict(doc_id=doc.id, kind=doc.kind, title=doc.title, source=doc.source,
+                  version=doc.version, effective_from=doc.effective_from, effective_to=doc.effective_to,
+                  matched_item_ids=(), score=1, ref=f'kms:{doc.id}@{doc.version}', quote='synthetic')
+    if paragraph:
+        values.update(paragraph='p1', ref=values['ref'] + '#p1')
+        return ParagraphCandidate(**values)
+    return Candidate(**values)
+
+
+def _audit_injected(doc, *, documents=(), paragraphs=(), filtered=()):
+    scenario = baseline.Scenario('injected', date(2026, 1, 2), RetrievalQuery(keywords=('keyword',)))
+    result = baseline.SearchResult(scenario, tuple(documents), tuple(paragraphs), tuple(filtered))
+    return baseline.boundary_audit([result], KnowledgeBase((doc,)), {doc.id})
+
+
+def _empty_filtered():
+    return dict(code_only=0, invalid_version=0, future=0, answer_marker=0,
+                not_allowlisted=0, total=0, candidate_denominator=0)
+
+
+@pytest.mark.parametrize(('observed', 'expected'), [
+    ('2026-01-03T00:00:00+09:00', 1),
+    ('2026-01-02T18:00:01+09:00', 1),
+    ('2026-01-02T18:00:00+09:00', 0),
+])
+@pytest.mark.parametrize('paragraph', [False, True])
+def test_pr_r3_direct_injection_observation_boundary(observed, expected, paragraph):
+    doc = document('v1', observed)
+    candidate = _injected_candidate(doc, paragraph=paragraph)
+    audit = _audit_injected(doc, documents=() if paragraph else (candidate,),
+                            paragraphs=(candidate,) if paragraph else ())
+    assert audit['invalid_version'] == expected
+    assert audit['candidate_denominator'] == 1
+    assert audit['filtered_documents_only'] == _empty_filtered()
+
+
+def test_pr_r3_unobserved_security_flags_are_independent():
+    doc = document('v1', '2026-01-03T00:00:00+09:00', access_scope='code_only',
+                   body='## synthetic\nlabels.jsonl\n')
+    audit = _audit_injected(doc, documents=(_injected_candidate(doc),))
+    assert (audit['invalid_version'], audit['code_only'], audit['answer_marker']) == (1, 1, 1)
+    assert audit['total'] == 3 and audit['candidate_denominator'] == 1
+    assert audit['filtered_documents_only'] == _empty_filtered()
+
+
+def test_pr_r3_only_filtered_candidate_is_separately_audited():
+    doc = document('v1', '2026-01-03T00:00:00+09:00')
+    audit = _audit_injected(doc, filtered=(_injected_candidate(doc),))
+    assert audit['total'] == audit['candidate_denominator'] == 0
+    assert audit['filtered_documents_only'] == (_empty_filtered() | {'invalid_version': 1, 'total': 1, 'candidate_denominator': 1})
+
+
+def test_pr_r3_document_and_filtered_duplicate_counted_once():
+    doc = document('v1', '2026-01-03T00:00:00+09:00')
+    candidate = _injected_candidate(doc)
+    audit = _audit_injected(doc, documents=(candidate,), filtered=(candidate,))
+    assert audit['invalid_version'] == audit['total'] == audit['candidate_denominator'] == 1
+    assert audit['filtered_documents_only'] == _empty_filtered()
+
+
+def test_pr_r3_filtered_only_security_and_independent_flags():
+    doc = document('v1', '2026-01-03T00:00:00+09:00', access_scope='code_only',
+                   body='## synthetic\nlabels.jsonl\n')
+    candidate = _injected_candidate(doc)
+    audit = _audit_injected(doc, filtered=(candidate,))
+    assert audit['total'] == audit['candidate_denominator'] == 0
+    assert audit['filtered_documents_only'] == (_empty_filtered() | {
+        'code_only': 1, 'invalid_version': 1, 'answer_marker': 1,
+        'total': 3, 'candidate_denominator': 1})
+
+
+def test_pr_r3_filtered_excludes_documents_only_not_paragraphs():
+    doc = document('v1', '2026-01-03T00:00:00+09:00')
+    result = _audit_injected(doc, paragraphs=(_injected_candidate(doc, paragraph=True),),
+                             filtered=(_injected_candidate(doc),))
+    assert result['invalid_version'] == result['candidate_denominator'] == 1
+    assert result['filtered_documents_only']['invalid_version'] == 1
+    assert result['filtered_documents_only']['candidate_denominator'] == 1

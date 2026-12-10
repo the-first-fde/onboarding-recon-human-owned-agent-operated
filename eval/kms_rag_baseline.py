@@ -285,20 +285,40 @@ def score(results, labels) -> dict:
 
 def boundary_audit(results, reference_kb: KnowledgeBase, allow) -> dict:
     counts = dict(code_only=0, invalid_version=0, future=0, answer_marker=0, not_allowlisted=0)
+    filtered_counts = dict.fromkeys(counts, 0)
     details = []
     reference = {(d.id, d.version): d for d in reference_kb.docs}
+    filtered_denominator = 0
     for result in results:
         candidates = (*result.documents, *(result.paragraphs or ()))
         visible = reference_kb.observable(daily_cutoff(result.scenario.as_of))
-        shared = audit_candidates(candidates, visible, result.scenario.as_of)
-        row = {k: getattr(shared, k) for k in ('code_only', 'invalid_version', 'answer_marker')}
-        row['future'] = sum((d := reference.get((c.doc_id, c.version))) is not None and d.effective_from > result.scenario.as_of for c in candidates)
-        row['not_allowlisted'] = sum(c.doc_id not in allow for c in candidates)
+
+        def audit(candidates):
+            observed = audit_candidates(candidates, visible, result.scenario.as_of)
+            security = audit_candidates(candidates, reference_kb, result.scenario.as_of)
+            return {
+                'code_only': security.code_only,
+                'invalid_version': observed.invalid_version,
+                'future': sum((d := reference.get((c.doc_id, c.version))) is not None
+                              and d.effective_from > result.scenario.as_of for c in candidates),
+                'answer_marker': security.answer_marker,
+                'not_allowlisted': sum(c.doc_id not in allow for c in candidates),
+            }
+
+        row = audit(candidates)
         for key, value in row.items():
             counts[key] += value
         details.append({'scenario': result.scenario.id, **row})
+        document_keys = {(c.doc_id, c.version) for c in result.documents}
+        filtered = tuple(c for c in result.filtered_documents if (c.doc_id, c.version) not in document_keys)
+        filtered_denominator += len(filtered)
+        for key, value in audit(filtered).items():
+            filtered_counts[key] += value
+    filtered_summary = filtered_counts | {'total': sum(filtered_counts.values()),
+                                          'candidate_denominator': filtered_denominator}
     return counts | {'total': sum(counts.values()), 'scenarios': details,
-                     'candidate_denominator': sum(len(r.documents) + len(r.paragraphs or ()) for r in results)}
+                     'candidate_denominator': sum(len(r.documents) + len(r.paragraphs or ()) for r in results),
+                     'filtered_documents_only': filtered_summary}
 
 
 def source_divergence(data: KnowledgeBase, notion: KnowledgeBase, *, notion_results, allow) -> dict:
@@ -617,7 +637,8 @@ def main(argv=None) -> int:
                            scenario=s, link_losses=link_losses) for s in scenarios}
             verify_labels(labels_path, digest)
             failed = bool(invalid or any(r['status'] == 'invalid_knowledge' for r in raw)
-                          or kms['status'] != 'equal' or any(differences.values()) or any(v['total'] for v in boundary.values()))
+                          or kms['status'] != 'equal' or any(differences.values())
+                          or any(v['total'] or v['filtered_documents_only']['total'] for v in boundary.values()))
             payload = {'header': report_header(knowledge=data, labels_hash=digest, observations=observations,
                                                live_checkout=live_checkout),
                        'side': args.side, 'via': args.via if args.side == 'syn' else None,
