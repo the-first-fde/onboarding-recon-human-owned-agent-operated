@@ -134,19 +134,59 @@ docker compose down -v        # 이 테스트 전용 프로젝트(e11test)만 �
 
 ### 5-1. 백업 · 복구
 
-백업 파일은 저장소 루트의 `backups/` 에만 둔다. 이 폴더는 Git 에서 제외되고, 커밋 전 검사(`scripts/pii_scan.py`, pre-commit · CI)가 같은 규칙으로 막는다. 저장소는 public 이고 DB 에는 지식 · 검토 결정 · 실행 기록이 들어간다.
+백업 파일은 저장소 루트의 `backups/` 에만 둔다. 이 폴더는 Git 에서 제외되고, 커밋 전 검사(`scripts/pii_scan.py`, pre-commit · CI)가 같은 규칙으로 막는다. 저장소는 public 이고 DB 에는 지식 · 검토 결정 · 실행 기록이 들어간다. 자동 복구 스크립트는 두지 않는다 — 복구는 아래 절차대로 사람이 실행한다.
+
+**백업은 두 종류만 만든다.** 종류에 따라 복구 대상의 상태와 절차가 다르다.
+
+| 종류 | 만드는 명령 (관리 역할) | 이름 | 담는 것 | 복구 대상 |
+|---|---|---|---|---|
+| 전체 DB | `pg_dump -Fc` (사용자 정의 형식) | `<DB>-<YYYY-MM-DD>.dump` | 스키마 · 확장 · 테이블 · 데이터 · 소유자 · 객체 권한 | 새 볼륨에서 `bootstrap` 만 끝난, 업무 데이터가 없는 DB |
+| 데이터 전용 | `pg_dump --data-only` (일반 SQL 또는 `-Fc`) | `<DB>-<YYYY-MM-DD>.data.dump.sql` · `.data.dump` | 행 데이터만 | 같은 스키마 리비전(#18 마이그레이션)까지 올린, 대상 테이블이 비어 있는 DB |
 
 ```bash
 mkdir -p backups
-docker compose exec -T db pg_dump -U postgres recon > backups/recon-2026-12-10.dump.sql   # 일반 SQL 형식
-docker compose exec -T db pg_dump -U postgres -Fc recon > backups/recon-2026-12-10.dump   # 사용자 정의 형식
+docker compose exec -T db pg_dump -U postgres -d recon -Fc > backups/recon-2026-12-10.dump                    # 전체 DB
+docker compose exec -T db pg_dump -U postgres -d recon --data-only > backups/recon-2026-12-10.data.dump.sql   # 데이터 전용
 ```
 
-- 이름 규칙: `<DB>-<YYYY-MM-DD>.dump.sql`(일반 SQL) · `<DB>-<YYYY-MM-DD>.dump`(사용자 정의 형식). 압축은 `.sql.gz` 등 그대로
+- 전체 DB 백업을 **일반 SQL 로 만들지 않는다.** 일반 SQL 전체 덤프는 `CREATE SCHEMA recon` 을 담고 있어 `bootstrap` 이 만든 스키마와 충돌한다(`schema "recon" already exists`). 아래 오류 중단 옵션을 쓰면 아무것도 적용되지 않고 멈추지만, 복구 수단이 되지 못한다
+- 두 백업 모두 역할 · DB 자체 · DB 권한은 담지 않는다. 이것은 `bootstrap` 이 만들고 검사한다
+
+**전체 DB 복구**
+
+1. 새 볼륨(또는 새 compose 프로젝트)에서 `docker compose up -d --wait` → `python scripts/db_env.py bootstrap`. 역할 `recon_app` · DB · 권한 · 스키마 · 확장이 생긴다
+2. 그 DB 에 업무 데이터가 없는지 확인한다. 아래 `--clean` 은 덤프에 든 객체를 지우고 다시 만들기 때문에 **데이터가 있는 DB 에 쓰지 않는다**
+3. 관리 역할로 한 트랜잭션 · 첫 오류에서 중단하도록 복구한다
+
+   ```bash
+   docker compose exec -T db pg_restore -U postgres -d recon --clean --if-exists --single-transaction --exit-on-error < backups/recon-2026-12-10.dump
+   ```
+
+   `--single-transaction` 이라 도중에 오류가 나면 전부 롤백되고 일부만 복구된 상태가 남지 않는다. 확장을 지우고 다시 만들고 소유자를 `recon_app` 으로 돌려야 하므로 관리 역할(superuser)로 실행한다
+4. `python scripts/db_env.py bootstrap` → `python scripts/db_env.py check`. 복구된 소유자 · 권한 · 확장 버전이 기대와 다르면 여기서 `DbConfigError` · `DbExtensionError` 로 멈춘다(고치지 않는다, 6절)
+
+**데이터 전용 복구**
+
+1. 새 볼륨에서 `up` → `bootstrap` → 백업 당시와 같은 리비전까지 스키마 마이그레이션(#18 이후). 대상 테이블이 비어 있어야 한다
+2. 관리 역할로 한 트랜잭션 · 첫 오류에서 중단
+
+   ```bash
+   # 일반 SQL
+   docker compose exec -T db psql -U postgres -d recon -v ON_ERROR_STOP=1 --single-transaction < backups/recon-2026-12-10.data.dump.sql
+   # 사용자 정의 형식
+   docker compose exec -T db pg_restore -U postgres -d recon --data-only --single-transaction --exit-on-error < backups/recon-2026-12-10.data.dump
+   ```
+
+   이미 행이 있어 키가 겹치는 등 오류가 나면 전부 롤백된다. `ON_ERROR_STOP=1` 이 없으면 `psql` 은 오류 뒤에도 다음 문장을 실행해 일부만 들어간 상태가 남을 수 있다
+3. `bootstrap` → `check` 로 상태를 확인한다
+
+- 위 절차는 2026-12-10 PG 18.7 에서 시험했다(전체 복구 · 데이터 전용 복구 · 일반 SQL 전체 덤프의 충돌 중단 · 중복 키 롤백 · 복구 뒤 `bootstrap` · `check` 통과). 실제 업무 테이블의 복구 검증은 #18 에서 스키마가 생긴 뒤 한다
+
+**커밋 방지 규칙**
+
 - 커밋이 막히는 것: `backups/` 아래 전부, 어디서든 `*.dump` · `*.backup` · `*.dump.sql` · `*.backup.sql` · `*.pgdump` · `*.sql.gz` · `*.sql.bz2` · `*.sql.xz` · `*.sql.zst`, 디렉터리 형식 데이터 파일 `<숫자>.dat`(+ `.gz` · `.lz4` · `.zst`) · 대형 객체 파일 `blob_<숫자>.dat` · `blobs_<숫자>.toc`, 그리고 이름과 관계없이 **파일 맨 앞**이 백업 형식인 파일 — `pg_dump` · `pg_dumpall` 일반 SQL 헤더(`-- PostgreSQL database dump`, `-- PostgreSQL database cluster dump`, UTF-8 · UTF-16 BOM 포함), 사용자 정의 형식 매직 `PGDMP`(디렉터리 형식 `toc.dat` 포함), tar 형식(첫 멤버 `toc.dat`)
 - 막지 않는 것: 맨 앞이 백업 헤더가 아닌 일반 `.sql` (마이그레이션 · 테스트 fixture, 본문 중간에 같은 문구가 있어도 허용)
 - 한계: `pg_dump --no-comments` 로 만든 일반 SQL 은 헤더가 없어 내용으로는 구분되지 않는다(일반 SQL fixture 와 같다). 그래서 백업은 반드시 `backups/` 에 위 이름으로 만든다
-- 복구는 새 볼륨에서 `up` → `bootstrap` 뒤 관리 역할로 `psql` · `pg_restore` 를 사람이 실행한다. 스크립트에는 복구 · 삭제 명령을 두지 않는다
 
 ## 6. 문제 진단 · 복구
 
@@ -160,7 +200,7 @@ docker compose exec -T db pg_dump -U postgres -Fc recon > backups/recon-2026-12-
 | `DbAuthError` (3) | 비밀번호 틀림. 기존 볼륨에서 `.env` 만 바꾼 경우가 흔하다. 판별은 libpq 영어 메시지(`password authentication failed`)에 기댄다 — 서버 · 클라이언트 메시지 언어를 바꾸면 `DbConnectionError` 로 보일 수 있다 | 원래 비밀번호로 되돌리거나, 관리 역할로 `ALTER ROLE … PASSWORD` 를 사람이 실행 |
 | `DbConnectionError` (4) | 컨테이너 꺼짐 · 포트 다름 · 아직 healthy 아님 | `docker compose ps` · `logs`, `up -d --wait` |
 | `DbExtensionError` (5) | 서버 주 버전 · `vector` 확장 없음 · 확장 버전 불일치 · 벡터 검사 실패 (메시지에 어느 것인지 나온다) | 없으면 `bootstrap` 재실행. 버전이 다르면 이미지 태그 확인 (docs/10) |
-| 컨테이너가 바로 죽고 로그에 데이터 디렉토리 · 버전 오류 | 17 이하로 만든 볼륨 · 구 마운트 경로 | 데이터가 필요하면 이전 이미지로 띄워 dump 한 뒤 새 볼륨에 복원. 필요 없으면 7절 |
+| 컨테이너가 바로 죽고 로그에 데이터 디렉토리 · 버전 오류 | 17 이하로 만든 볼륨 · 구 마운트 경로 | 데이터가 필요하면 이전 이미지로 띄워 5-1 의 전체 DB 백업(`-Fc`)을 만든 뒤 새 볼륨에 5-1 절차로 복구. 필요 없으면 7절 |
 
 ## 7. 데이터 삭제가 따르는 초기화 (위험)
 
