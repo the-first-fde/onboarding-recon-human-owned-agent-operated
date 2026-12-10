@@ -484,7 +484,7 @@ def test_s3_approval_mismatch_marks_edition_for_phase_a_restriction(monkeypatch)
     doc = parse_knowledge_bytes(Path('synthetic.md'), knowledge_bytes())
     snapshot = ({('synthetic', 'v1'): (doc, 'synthetic.md', 'a'*64)}, {}, set(), (), 'b'*64, 'c'*64, None, {})
     monkeypatch.setattr(kms, '_snapshot', lambda *args: snapshot)
-    monkeypatch.setattr(kms, '_read_approval_list', lambda *args: ({('synthetic', 'v1'): 'f'*64}, 'd'*64))
+    monkeypatch.setattr(kms, '_read_approval_list', lambda *args: ({('synthetic', 'v1'): {'content_hash': 'f'*64, 'edition_hash': kms.edition_hash(doc), 'access_scope': 'llm_allowed'}}, 'd'*64))
     phase_a = []
     def restrict(conn, value, *, root_failed=False):
         phase_a.append((value, root_failed))

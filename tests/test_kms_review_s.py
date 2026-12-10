@@ -83,9 +83,10 @@ def test_s3_approval_malformed_duplicate_keys_and_valid_hash():
     from recon.kms_db import _parse_approval_list
     with pytest.raises(KmsImportError, match='kms_approval_list_invalid'):
         _parse_approval_list(b'editions: []\neditions: []\n')
-    data = ('editions:\n  - doc_id: synthetic\n    version: v1\n    content_hash: ' + 'a'*64 + '\n').encode('utf-8')
-    assert _parse_approval_list(data) == {('synthetic', 'v1'): 'a'*64}
-    assert _parse_approval_list(data.replace(b'a' * 64, b'A' * 64)) == {('synthetic', 'v1'): 'a'*64}
+    data = ('editions:\n  - doc_id: synthetic\n    version: v1\n    content_hash: ' + 'a'*64 + '\n    edition_hash: ' + 'b'*64 + '\n    access_scope: code_only\n').encode('utf-8')
+    expected = {('synthetic', 'v1'): {'content_hash': 'a'*64, 'edition_hash': 'b'*64, 'access_scope': 'code_only'}}
+    assert _parse_approval_list(data) == expected
+    assert _parse_approval_list(data.replace(b'a' * 64, b'A' * 64)) == expected
 
 
 @pytest.mark.parametrize('status,wanted,expected', [

@@ -32,11 +32,11 @@ def kms(isolated_objects, monkeypatch, tmp_path):
     rules = tmp_path / 'rules' / 'derived.yaml'
     rules.write_text('docs: []\n', encoding='utf-8', newline='\n')
     (root / 'first.md').write_bytes(knowledge_bytes())
-    from recon.kms_db import content_hash
+    from recon.kms_db import content_hash, edition_hash
     from recon.knowledge import parse_knowledge_bytes
     import yaml
     doc = parse_knowledge_bytes(root / 'first.md', knowledge_bytes())
-    approvals = {'editions': [{'doc_id': doc.id, 'version': doc.version, 'content_hash': content_hash(doc)}]}
+    approvals = {'editions': [{'doc_id': doc.id, 'version': doc.version, 'content_hash': content_hash(doc), 'edition_hash': edition_hash(doc), 'access_scope': doc.access_scope}]}
     (tmp_path / 'rules' / 'kms_approved_editions.yaml').write_text(yaml.safe_dump(approvals), encoding='utf-8', newline='\n')
     yield engine, root, rules
     engine.dispose()
@@ -324,8 +324,10 @@ def test_review_v3_move_whole_effective_interval(kms):
     engine, root, rules = kms
     path = root / 'first.md'
     path.write_bytes(knowledge_bytes().replace(b'effective_from: 2026-01-01', b'effective_from: 2026-01-01\neffective_to: 2026-02-01'))
+    _set_approved(root, [_approved_entry(path)])
     assert _import_knowledge(engine, root, rules)
     path.write_bytes(path.read_bytes().replace(b'2026-01-01\neffective_to: 2026-02-01', b'2026-03-01\neffective_to: 2026-04-01'))
+    _set_approved(root, [_approved_entry(path)])
     assert _import_knowledge(engine, root, rules)
     assert _rows(engine, 'SELECT effective_from,effective_to FROM recon.knowledge_doc') == [(date(2026,3,1), date(2026,4,1))]
     assert _rows(engine, "SELECT count(*) FROM recon.knowledge_history WHERE field IN ('effective_from','effective_to')") == [(4,)]
@@ -394,10 +396,10 @@ def _set_approved(root, entries):
 
 
 def _approved_entry(path):
-    from recon.kms_db import content_hash
+    from recon.kms_db import content_hash, edition_hash
     from recon.knowledge import parse_knowledge_bytes
     doc = parse_knowledge_bytes(path, path.read_bytes())
-    return dict(doc_id=doc.id, version=doc.version, content_hash=content_hash(doc))
+    return dict(doc_id=doc.id, version=doc.version, content_hash=content_hash(doc), edition_hash=edition_hash(doc), access_scope=doc.access_scope)
 
 
 def test_s1_input_change_disables_reconstruction_until_success(kms):
@@ -557,3 +559,106 @@ def test_s3_missing_approval_list_sets_failed_state(kms):
     with pytest.raises(KmsImportError, match='kms_approval_list_invalid'):
         _import_knowledge(engine, root, rules)
     assert _rows(engine, 'SELECT status,manifest_digest FROM recon.access_sync_state') == [('failed', None)]
+
+
+@pytest.mark.parametrize('old,new', [
+    (b'2026-01-01T00:00:00+09:00', b'2026-01-02T00:00:00+09:00'),
+    (b'effective_from: 2026-01-01', b'effective_from: 2026-02-01'),
+])
+def test_t_first_import_rejects_metadata_tampering(kms, old, new):
+    from recon.kms_db import KmsImportError
+    engine, root, rules = kms
+    path = root / 'first.md'
+    path.write_bytes(path.read_bytes().replace(old, new))
+    with pytest.raises(KmsImportError, match='^kms_approval_mismatch$'):
+        _import_knowledge(engine, root, rules)
+    assert _rows(engine, 'SELECT count(*) FROM recon.knowledge_doc') == [(0,)]
+    assert _rows(engine, 'SELECT status FROM recon.access_sync_state') == [('failed',)]
+
+
+def test_t_scope_ceiling_and_restriction_survives_failure(kms):
+    from recon.kms_db import KmsImportError
+    engine, root, rules = kms
+    path = root / 'first.md'
+    assert _import_knowledge(engine, root, rules)
+    path.write_bytes(path.read_bytes().replace(b'llm_allowed', b'code_only'))
+    def fail():
+        raise RuntimeError('injected')
+    with pytest.raises(KmsImportError, match='^kms_import_failed$'):
+        _import_knowledge(engine, root, rules, before_commit=fail)
+    assert _rows(engine, 'SELECT access_scope FROM recon.access_current') == [('code_only',)]
+    assert _rows(engine, 'SELECT status FROM recon.access_sync_state') == [('failed',)]
+    _set_approved(root, [_approved_entry(path)])
+    assert _import_knowledge(engine, root, rules)
+    path.write_bytes(path.read_bytes().replace(b'code_only', b'llm_allowed'))
+    with pytest.raises(KmsImportError, match='^kms_approval_mismatch$'):
+        _import_knowledge(engine, root, rules)
+    assert _rows(engine, 'SELECT * FROM recon.access_current') == []
+    assert _rows(engine, 'SELECT status FROM recon.access_sync_state') == [('failed',)]
+
+
+def test_t_observation_remains_immutable_with_or_without_list_update(kms):
+    from recon.kms_db import KmsImportError
+    engine, root, rules = kms
+    path = root / 'first.md'
+    assert _import_knowledge(engine, root, rules)
+    path.write_bytes(path.read_bytes().replace(b'2026-01-01T00:00:00+09:00', b'2026-01-02T00:00:00+09:00'))
+    with pytest.raises(KmsImportError, match='^kms_observation_immutable$'):
+        _import_knowledge(engine, root, rules)
+    _set_approved(root, [_approved_entry(path)])
+    with pytest.raises(KmsImportError, match='^kms_observation_immutable$'):
+        _import_knowledge(engine, root, rules)
+    assert _rows(engine, 'SELECT * FROM recon.access_current') == []
+
+
+def test_t_successor_requires_reapproved_previous_period(kms):
+    from recon.kms_db import KmsImportError
+    engine, root, rules = kms
+    first = root / 'first.md'
+    assert _import_knowledge(engine, root, rules)
+    first.write_bytes(first.read_bytes().replace(b'effective_from: 2026-01-01', b'effective_from: 2026-01-01\neffective_to: 2026-02-01'))
+    second = root / 'second.md'
+    second.write_bytes(knowledge_bytes().replace(b'version: v1', b'version: v2').replace(b'effective_from: 2026-01-01', b'effective_from: 2026-02-01'))
+    with pytest.raises(KmsImportError, match='^kms_approval_mismatch$'):
+        _import_knowledge(engine, root, rules)
+    _set_approved(root, [_approved_entry(first), _approved_entry(second)])
+    assert _import_knowledge(engine, root, rules)
+    assert _rows(engine, 'SELECT version FROM recon.knowledge_doc ORDER BY version') == [('v1',), ('v2',)]
+    assert not _import_knowledge(engine, root, rules)
+
+
+def test_t_removed_approval_remains_withdrawn_after_phase_b_failure(kms):
+    from recon.kms_db import KmsImportError
+    engine, root, rules = kms
+    assert _import_knowledge(engine, root, rules)
+    _set_approved(root, [])
+    def fail():
+        raise RuntimeError('injected')
+    with pytest.raises(KmsImportError, match='^kms_import_failed$'):
+        _import_knowledge(engine, root, rules, before_commit=fail)
+    assert _rows(engine, 'SELECT approval_status FROM recon.knowledge_doc') == [('withdrawn',)]
+    assert _rows(engine, 'SELECT * FROM recon.access_current') == []
+    assert _rows(engine, 'SELECT status FROM recon.access_sync_state') == [('failed',)]
+
+
+def test_t_parent_data_link_fails_and_marks_state(kms, monkeypatch):
+    from recon.kms_db import KmsImportError
+    engine, root, rules = kms
+    assert _import_knowledge(engine, root, rules)
+    original = Path.is_symlink
+    monkeypatch.setattr(Path, 'is_symlink', lambda path: path == root.parent or original(path))
+    with pytest.raises(KmsImportError, match='^kms_invalid_knowledge$'):
+        _import_knowledge(engine, root, rules)
+    assert _rows(engine, 'SELECT status FROM recon.access_sync_state') == [('failed',)]
+
+
+def test_t_approval_file_hash_changes_manifest(kms):
+    engine, root, rules = kms
+    assert _import_knowledge(engine, root, rules)
+    before = _rows(engine, "SELECT manifest_digest FROM recon.index_version WHERE status='active'")[0][0]
+    approval = _approval_file(root)
+    approval.write_bytes(approval.read_bytes() + b'\n# synthetic approval change\n')
+    assert _import_knowledge(engine, root, rules)
+    after = _rows(engine, "SELECT manifest_digest FROM recon.index_version WHERE status='active'")[0][0]
+    assert before != after
+    assert not _import_knowledge(engine, root, rules)

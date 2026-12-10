@@ -6,7 +6,7 @@ import json
 import os
 import re
 import math
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import yaml
@@ -38,6 +38,24 @@ def content_hash(doc: KnowledgeDoc) -> str:
     values = {key: getattr(doc, key) for key in ('id', 'kind', 'title', 'source', 'version', 'item_ids')}
     values['body'] = body
     return file_hash(json.dumps(values, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8'))
+
+
+_SCOPE_RANK = {'code_only': 0, 'llm_allowed': 1}
+
+
+def edition_hash(doc: KnowledgeDoc) -> str:
+    values = {name: getattr(doc, name) for name in ('version', 'observed_basis', 'observed_precision', 'observed_kind')}
+    values.update(doc_id=doc.id, content_hash=content_hash(doc),
+                  effective_from=doc.effective_from.isoformat(),
+                  effective_to=doc.effective_to.isoformat() if doc.effective_to else None,
+                  observed_at=doc.observed_at.astimezone(timezone.utc).isoformat())
+    return file_hash(json.dumps(values, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8'))
+
+
+def _approval_matches(doc, approval):
+    return (approval['content_hash'] == content_hash(doc)
+            and approval['edition_hash'] == edition_hash(doc)
+            and _SCOPE_RANK[doc.access_scope] <= _SCOPE_RANK[approval['access_scope']])
 
 
 _LOCK_ID = 0x45313130324B4D53
@@ -113,21 +131,25 @@ class _ApprovalLoader(yaml.SafeLoader):
         return super().construct_mapping(node, deep=deep)
 
 
-def _parse_approval_list(data: bytes) -> dict[tuple[str, str], str]:
+def _parse_approval_list(data: bytes) -> dict[tuple[str, str], dict[str, str]]:
     try:
         value = yaml.load(data.decode('utf-8'), Loader=_ApprovalLoader)
         if not isinstance(value, dict) or set(value) != {'editions'} or not isinstance(value['editions'], list):
             raise ValueError
         approved = {}
         for row in value['editions']:
-            if not isinstance(row, dict) or set(row) != {'doc_id', 'version', 'content_hash'}:
+            if not isinstance(row, dict) or set(row) != {'doc_id', 'version', 'content_hash', 'edition_hash', 'access_scope'}:
                 raise ValueError
             doc_id, version, digest = row['doc_id'], row['version'], row['content_hash']
             if not all(isinstance(v, str) and v.strip() for v in (doc_id, version, digest)):
                 raise ValueError
-            if re.fullmatch(r'[0-9a-fA-F]{64}', digest) is None or (doc_id, version) in approved:
+            edition = row['edition_hash']
+            if (not isinstance(edition, str) or re.fullmatch(r'[0-9a-fA-F]{64}', edition) is None
+                    or re.fullmatch(r'[0-9a-fA-F]{64}', digest) is None
+                    or row['access_scope'] not in _SCOPE_RANK or (doc_id, version) in approved):
                 raise ValueError
-            approved[(doc_id, version)] = digest.lower()
+            approved[(doc_id, version)] = {'content_hash': digest.lower(), 'edition_hash': edition.lower(),
+                                           'access_scope': row['access_scope']}
         return approved
     except (ValueError, TypeError, UnicodeError, yaml.YAMLError):
         raise KmsImportError('kms_approval_list_invalid') from None
@@ -274,6 +296,12 @@ def _phase_b(conn, root, rules_path, snapshot, before_commit=None):
     docs, _, _, derived, rules_hash, manifest, error, _ = snapshot[:8]
     approved, approval_hash = snapshot[8:10]
     if error:
+        if isinstance(error, KmsImportError) and error.code == 'kms_approval_mismatch':
+            for key, (doc, _, _) in sorted(docs.items()):
+                if key in approved and not _approval_matches(doc, approved[key]):
+                    old = _query(conn, 'SELECT observed_at,observed_basis,observed_precision,observed_kind FROM recon.knowledge_doc WHERE doc_id=:id AND version=:version', id=key[0], version=key[1]).mappings().first()
+                    if old and any(old[name] != getattr(doc, name) for name in ('observed_at', 'observed_basis', 'observed_precision', 'observed_kind')):
+                        raise KmsImportError('kms_observation_immutable')
         raise error
     active = _query(conn, "SELECT index_version_id,manifest_digest FROM recon.index_version WHERE status='active'").mappings().first()
     if active and active['manifest_digest'] == manifest:
@@ -389,7 +417,7 @@ def _sync_relations(conn, derived, rules_path, digest, index_id):
                 doc=key[0], item=key[1], path=(Path('rules') / rules_path.name).as_posix(), hash=digest).scalar_one()
             _history(conn, 'relation', 'approval_status', None, status, relation_id=relation_id, basis=digest, index_version_id=index_id)
         else:
-            if row['approval_status'] not in ('approved', 'withdrawn'):
+            if row['approval_source_kind'] != 'repo_rules_file' or row['approval_status'] not in ('approved', 'withdrawn'):
                 continue
             if row['approval_status'] == status and row['origin_hash'] == digest and row['approval_source_hash'] == digest:
                 continue
@@ -451,7 +479,7 @@ def import_knowledge(engine, root: Path, rules_path: Path, *, trusted_root: Path
                 snapshot = _snapshot(root, rules_path, allow_replay)
                 docs, failures, duplicates, derived, rules_hash, _, error, hashes = snapshot
                 mismatches = {key for key, entry in docs.items()
-                              if key in approved and approved[key] != content_hash(entry[0])}
+                              if key in approved and not _approval_matches(entry[0], approved[key])}
                 if mismatches:
                     duplicates.update(mismatches)
                     error = KmsImportError('kms_approval_mismatch')
@@ -460,10 +488,16 @@ def import_knowledge(engine, root: Path, rules_path: Path, *, trusted_root: Path
                                                 ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
                 snapshot = (docs, failures, duplicates, derived, rules_hash, manifest, error, hashes,
                             approved, approval_hash, approval_path, trusted_root)
-            except (OSError, RuntimeError, ValueError, KnowledgeError, KmsImportError) as error:
-                if not (isinstance(error, KmsImportError) and error.code in (
-                        'kms_unapproved_source', 'kms_invalid_knowledge', 'kms_approval_list_invalid')):
+            except Exception as error:
+                if isinstance(error, (KnowledgePolicyError, ObservationAmbiguous)):
+                    pass
+                elif isinstance(error, KmsImportError) and error.code in (
+                        'kms_unapproved_source', 'kms_invalid_knowledge', 'kms_approval_list_invalid'):
+                    pass
+                elif isinstance(error, (OSError, RuntimeError, ValueError, KnowledgeError)):
                     error = KmsImportError('kms_access_unverifiable')
+                else:
+                    error = KmsImportError('kms_import_failed')
                 _mark_failed(conn, error)
                 raise error from None
             try:

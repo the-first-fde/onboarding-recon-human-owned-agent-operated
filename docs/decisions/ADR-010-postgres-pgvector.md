@@ -75,6 +75,18 @@ v1 KMS 는 Markdown + YAML front matter 파일이고, 검색은 메타데이터 
 - 전환: E11-01 환경 → E11-02 스키마 · 마이그레이션 · KMS import → E11-03 임베딩 비교 · 색인 → E11-04 검색 · Context Builder 연동.
 - 롤백: 저장소 선택을 `file` 로 돌리면 v1 경로로 돈다. 스키마는 Alembic 으로 한 단계씩 내린다. 지식 · 관계는 파일이 원본이라 DB 를 지우고 다시 가져와도 사라지지 않는다. DB 가 원본인 검토 결정은 `decisions.jsonl` 로 내보낸 뒤 내리고, 실행 · 체크포인트 기록은 버려도 출력 계약 파일은 남는다.
 
+## 보완: 색인 적재의 승인 근거 (2026-12-11, E11-02 #18 · PR #69 리뷰)
+
+결정 2(파일 KMS 가 원본, DB 는 색인)를 유지하면서, 파일이 있다는 사실이나 형식 검증 통과를 승인으로 보지 않는다. 사람이 결정했다(2026-12-11).
+
+1. **승인 근거는 저장소 승인 목록이다.** `rules/kms_approved_editions.yaml` 의 항목 `(doc_id, version, content_hash, access_scope, edition_hash)` 이 그 판의 승인 근거이고, 목록 변경은 PR 리뷰로 승인한다. 지식 생성 도구와 import 는 목록을 고치지 않는다. 목록에는 본문 · 개인정보 · 로컬 경로를 넣지 않는다
+2. **해시 계약.** `content_hash` 는 DB 불변 비교용 정의(식별 · 제목 · 출처 · 항목 · 정규화 본문) 그대로 둔다. `edition_hash` 는 `doc_id` · `version` · `content_hash` · 적용 기간 두 칸 · 관측 4칸을 정규 JSON(키 정렬, 구분자 `,` `:`, UTF-8, 날짜 ISO, `observed_at` 은 UTC ISO 8601)으로 직렬화한 sha256 이다. 두 해시 중 하나라도 파일과 다르면 `kms_approval_mismatch`
+3. **권한은 상한으로 승인한다.** 목록의 `access_scope` 는 허용 상한이다. 명시 순위(`code_only` < `llm_allowed`)로 비교하고, 파일이 더 넓으면 거부, 같거나 좁으면 파일 값을 쓴다. 하향은 추가 승인 없이 권한 제한 단계(Phase A)에서 먼저 적용해 뒤의 실패로 취소되지 않는다
+4. **허용되는 메타데이터 변경.** 새 판이 나와 이전 판의 `effective_to` 가 바뀌면 같은 PR 에서 이전 판의 `edition_hash` 를 갱신한다. 이미 적재된 판의 관측 4칸은 목록을 바꿔도 바꿀 수 없다(결정 5, `kms_observation_immutable`). `replay_assumption` 은 명시 허용일 때만, observed 승격은 금지(#56)
+5. **목록 밖 판.** 목록에 없는 판은 승인 판 표에 넣지 않고 최소 메타데이터만 보류 표에 둔다(본문 · 제목 없음). 승인됐다가 목록에서 빠진 판 · 규칙 파일에서 빠진 관계는 `withdrawn` 으로 바꾸고 권한을 뺀다. `pending` · `rejected` · `revoked` 는 사람 승인 흐름(#27) 전용이다
+
+절차 · 오류 코드 · 후속 이슈 계약은 `docs/12_local_db.md` 12절.
+
 ## 버린 대안
 
 - 파일 + 메모리 유지(ADR-008 결정 7): 판 이력 · 검토 기록 · 체크포인트의 재시작 내구성과 의미 검색을 함께 풀지 못한다.
