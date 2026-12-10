@@ -89,7 +89,7 @@ jobs:
           python scripts/db_env.py check
       - name: DB 통합 테스트와 실행 수 검증
         run: |
-          python -m pytest -q -p no:cacheprovider tests/test_db_integration.py --junitxml=/tmp/e11-db-results.xml
+          python -m pytest -q -p no:cacheprovider tests/test_db_integration.py tests/test_kms_schema_integration.py --junitxml=/tmp/e11-db-results.xml
           python -c "import xml.etree.ElementTree as E; r=E.parse('/tmp/e11-db-results.xml').getroot(); suites=list(r.iter('testsuite')); assert sum(int(s.get('tests', 0)) for s in suites)>0 and sum(int(s.get('skipped', 0)) for s in suites)==0"
       - name: 재시작 지속성 검증
         env:
