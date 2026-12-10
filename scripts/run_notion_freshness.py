@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 sys.path.insert(0, str(ROOT))
 
+from recon.access import KnowledgePolicyError
 from recon.collectors import MockCollector
 from recon.drafter import AnthropicDraftClient, CachedClient, Drafter
 from recon.notion_live import LiveRunError, run_live
@@ -49,12 +50,19 @@ def main(argv: Sequence[str] | None = None, *, client_factory: Callable | None =
                                   args.decisions if args.decisions is not None
                                   else args.mock / DEFAULT_DECISIONS.name,
                                   rules_version=f"evidence_rules v{rules['version']} · template {rules['template']}")
+            except KnowledgePolicyError as error:
+                tracer.fail(error.code)
+                raise
             except LiveRunError as error:
                 tracer.fail(error.code)
                 raise
             except Exception:
                 tracer.fail('engine_failed')
                 raise
+    except KnowledgePolicyError as error:
+        tracer.fail(error.code)
+        print(error.code, file=sys.stderr)
+        return 1
     except LiveRunError as error:
         tracer.fail(error.code)
         print(str(error), file=sys.stderr)

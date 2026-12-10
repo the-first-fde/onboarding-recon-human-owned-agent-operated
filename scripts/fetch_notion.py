@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from recon.access import KnowledgePolicyError
 from recon.notion import fetch_pages, load_allowlist
 from recon.notion_normalize import NotionFetch, NotionReadError, to_knowledge_text, write_snapshot
 
@@ -27,6 +28,9 @@ def main(argv=None) -> int:
         write_snapshot(texts, args.out, observed_at)
     except NotionReadError as error:
         print(str(error), file=sys.stderr)
+        return 1
+    except KnowledgePolicyError as error:
+        print(error.code, file=sys.stderr)
         return 1
     except Exception:
         print("notion: unexpected_error", file=sys.stderr)

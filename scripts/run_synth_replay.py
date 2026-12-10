@@ -14,7 +14,7 @@ from eval import replay as rp
 from recon.access import FailClosedError
 from recon.collectors import MockCollector
 from recon.drafter import CachedClient, Drafter
-from recon.knowledge import load_knowledge
+from recon.knowledge import KnowledgePolicyError, load_knowledge
 from scripts.build_corpus_manifest import (
     require_mapping, safe_path, validate_output, walk_files, write_json, file_sha256,
 )
@@ -246,6 +246,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         report = run_synth_replay(**vars(args))
+    except KnowledgePolicyError as error:
+        parser.exit(2, error.code + "\n")
     except FailClosedError as error:
         parser.exit(2, str(error) + "\n")
     except (OSError, ValueError, RuntimeError, yaml.YAMLError):

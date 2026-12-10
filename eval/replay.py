@@ -41,7 +41,7 @@ from recon.collectors import Collector, MockCollector, PolicyCollector
 from recon.snapshot import require_collection
 from recon.drafter import PROMPT_VERSION, CachedClient, Drafter
 from recon.drafter import AnthropicDraftClient as AnthropicClient
-from recon.knowledge import KnowledgeBase, KnowledgeError, load_knowledge
+from recon.knowledge import KnowledgeBase, KnowledgeError, KnowledgePolicyError, load_knowledge
 from recon.mapper import LlmClient, Mapper, MappingOutcome
 from recon.mapper import PROMPT_VERSION as MAP_PROMPT_VERSION
 from recon.proposals import build_freshness
@@ -329,9 +329,9 @@ def replay(collector: Collector, rules: dict, start: date, end: date, *, at: str
             return None
         assumed = any(doc.observed_kind == 'replay_assumption' for doc in value.docs)
         if assumed and not allow_replay:
-            raise KnowledgeError('replay_assumption_not_allowed')
+            raise KnowledgePolicyError('replay_assumption_not_allowed')
         if allow_replay and any(doc.observed_kind == 'observed' for doc in value.docs):
-            raise KnowledgeError('observed_knowledge_cannot_be_promoted')
+            raise KnowledgePolicyError('observed_knowledge_cannot_be_promoted')
         return replace(value, allow_replay=allow_replay)
     knowledge, kb = replay_view(knowledge), replay_view(kb)
     collector = PolicyCollector(collector, policy)
@@ -453,9 +453,8 @@ def _load_freshness_knowledge(path: Path, *, allow_replay: bool = False) -> Know
         raise KnowledgeError("knowledge_unavailable")
     try:
         return load_knowledge(path, allow_replay=allow_replay)
-    except (KnowledgeError, ValueError) as error:
-        code = str(error) if str(error) in {"replay_assumption_not_allowed", "observed_knowledge_cannot_be_promoted"} else "knowledge_unavailable"
-        raise KnowledgeError(code) from None
+    except (KnowledgeError, ValueError):
+        raise KnowledgeError("knowledge_unavailable") from None
 
 
 def _inside_out(path: Path) -> Path:
@@ -508,6 +507,9 @@ def main(argv: list[str] | None = None) -> int:
         collector = MockCollector(mock, policy=policy)
         rules = yaml.safe_load(RULES_PATH.read_text(encoding="utf-8"))
         mapper = _make_mapper(args.mapper, kb, args.max_calls, rules=rules, policy=policy)
+    except KnowledgePolicyError as error:
+        print(error.code, file=sys.stderr)
+        return 1
     except FailClosedError as error:
         print(str(error), file=sys.stderr)
         return 1
@@ -535,12 +537,14 @@ def main(argv: list[str] | None = None) -> int:
                   file=sys.stderr)
             return 2
         raise   # 엔진 안쪽의 다른 미구현은 숨기지 않는다
+    except KnowledgePolicyError as error:
+        print(error.code, file=sys.stderr)
+        return 1
     except (ModelInputBlocked, FailClosedError) as error:
         print(f"{error}", file=sys.stderr)
         return 1
-    except KnowledgeError as error:
-        code = str(error) if str(error) in {"replay_assumption_not_allowed", "observed_knowledge_cannot_be_promoted"} else "knowledge_unavailable"
-        print(code, file=sys.stderr)
+    except KnowledgeError:
+        print("knowledge_unavailable", file=sys.stderr)
         return 1
     except MapperCacheMiss:
         print("mapper_cache_miss: 저장된 매퍼 응답이 없습니다 → 먼저 --mapper anthropic 으로 채웁니다 "

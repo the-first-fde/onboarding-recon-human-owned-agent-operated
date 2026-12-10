@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from recon.knowledge import KnowledgeBase, KnowledgeDoc, KnowledgeError, load_knowledge
+from recon.knowledge import KnowledgeBase, KnowledgeDoc, KnowledgeError, KnowledgePolicyError, load_knowledge
 
 
 def instant(value='2026-11-18T18:00:00+09:00'):
@@ -50,8 +50,9 @@ def test_replay_opt_in_and_month_ambiguity():
     from recon.snapshot import ObservationAmbiguous
     doc = document(observed_at=instant('2026-07-01T00:00:00+09:00'),
                    observed_kind='replay_assumption', observed_precision='month')
-    with pytest.raises(KnowledgeError):
+    with pytest.raises(KnowledgePolicyError) as caught:
         KnowledgeBase((doc,)).observable(synthetic_cutoff(instant()))
+    assert caught.value.code == 'replay_assumption_not_allowed'
     kb = KnowledgeBase((doc,), allow_replay=True)
     assert kb.observable(synthetic_cutoff(instant('2026-06-30T18:00:00+09:00'))).docs == ()
     with pytest.raises(ObservationAmbiguous, match='observation_ambiguous'):
@@ -162,8 +163,9 @@ def test_loader_precision_and_mode_boundary(tmp_path, kind, precision, opt_in, a
     if allowed:
         assert len(load_knowledge(tmp_path, allow_replay=opt_in).docs) == 1
     else:
-        with pytest.raises(KnowledgeError):
+        with pytest.raises(KnowledgePolicyError) as caught:
             load_knowledge(tmp_path, allow_replay=opt_in)
+        assert caught.value.code == ('observation_precision_invalid' if kind == 'observed' else 'replay_assumption_not_allowed')
 
 
 def test_related_source_uses_same_exact_cutoff_as_candidates():
@@ -298,5 +300,10 @@ def test_link_probe_never_invents_or_accepts_assumed_live_capture(metadata):
     values = document().model_dump(mode='json', exclude={
         'body', 'path', 'observed_at', 'observed_basis', 'observed_precision', 'observed_kind'}) | metadata
     text = '---\n' + yaml.safe_dump(values) + '---\nSynthetic'
-    with pytest.raises((KnowledgeError, ValidationError)):
-        knowledge_from_texts({'synthetic': text})
+    if metadata:
+        with pytest.raises(KnowledgePolicyError) as caught:
+            knowledge_from_texts({'synthetic': text})
+        assert caught.value.code == 'replay_assumption_not_allowed'
+    else:
+        with pytest.raises((KnowledgeError, ValidationError)):
+            knowledge_from_texts({'synthetic': text})

@@ -108,12 +108,13 @@ def test_h3_health_uses_default_to_18kst(tmp_path, monkeypatch):
 
 def test_h4_synthetic_eval_declares_replay_and_optin(tmp_path):
     from eval.retrieval_eval import synthetic_fixture, synthetic_paragraph_fixture, run_queries
-    from recon.knowledge import KnowledgeError
+    from recon.knowledge import KnowledgePolicyError
     for kb in (synthetic_fixture(tmp_path/'docs')[0], synthetic_paragraph_fixture(tmp_path)[0]):
         assert kb.allow_replay
         assert all(d.observed_kind == 'replay_assumption' and d.observed_basis and d.observed_precision for d in kb.docs)
-        with pytest.raises(KnowledgeError):
+        with pytest.raises(KnowledgePolicyError) as caught:
             KnowledgeBase(kb.docs).observable(instant())
+        assert caught.value.code == 'replay_assumption_not_allowed'
     kb, queries, _ = synthetic_fixture(tmp_path/'queries')
     assert run_queries(kb, queries)
 

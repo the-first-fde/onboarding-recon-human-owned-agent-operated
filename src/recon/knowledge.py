@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError, ValidationInfo, fie
 
 from recon.answer_markers import has_doc_answer_marker
 from recon.clock import template_version_on, KST, kst_date, aware
+from recon.access import KnowledgePolicyError
 from recon.snapshot import ObservationAmbiguous
 from recon.models import Case
 
@@ -41,9 +42,9 @@ class KnowledgeError(ValueError):
 def validate_observation(doc: KnowledgeDoc, *, allow_replay: bool) -> None:
     if doc.observed_kind == 'observed':
         if doc.observed_precision != 'second':
-            raise KnowledgeError('observation_precision_invalid')
+            raise KnowledgePolicyError('observation_precision_invalid')
     elif not allow_replay:
-        raise KnowledgeError('replay_assumption_not_allowed')
+        raise KnowledgePolicyError('replay_assumption_not_allowed')
 
 
 def is_observable(doc: KnowledgeDoc, as_of: datetime | date, *, allow_replay: bool = False) -> bool:

@@ -18,7 +18,7 @@ from recon.snapshot import CollectionFailed, ObservationAmbiguous, require_colle
 from recon.drafter import Drafter
 from recon.freshness import detect_signals, unlinked_knowledge
 from recon.judge import KST
-from recon.knowledge import KnowledgeBase, KnowledgeDoc, with_capture, _check_versions, load_knowledge
+from recon.knowledge import KnowledgeBase, KnowledgeDoc, KnowledgePolicyError, with_capture, _check_versions, load_knowledge
 from recon.notion_normalize import DOC_ID, NotionReadError, checked_path
 from recon.output import Decision, FreshnessFile, freshness_path, read_freshness, write_json
 from recon.proposals import TARGET_DOCS, build_freshness
@@ -94,6 +94,8 @@ def load_observations(root: Path) -> tuple[Observation, ...]:
             raise ValueError
         return tuple(sorted(observations, key=lambda o: (o.observed_at, o.folder.name)))
     except LiveRunError:
+        raise
+    except KnowledgePolicyError:
         raise
     except Exception as error:
         _LOG.debug('%s', type(error).__name__)
@@ -274,6 +276,8 @@ def run_live(snapshots_root: Path, runs_root: Path, collector: Collector, rules:
         raise
     except (CollectionFailed, ObservationAmbiguous) as error:
         raise LiveRunError(error.code) from None
+    except KnowledgePolicyError:
+        raise
     except Exception as error:
         _LOG.debug('%s', type(error).__name__)
         raise LiveRunError('engine_failed') from None

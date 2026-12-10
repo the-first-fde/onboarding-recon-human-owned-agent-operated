@@ -11,6 +11,8 @@ from time import perf_counter
 from typing import ContextManager, Protocol
 from uuid import uuid4
 
+from recon.access import KNOWLEDGE_POLICY_DEFAULT, POLICY_CODES
+
 _LOG = logging.getLogger(__name__)
 PROJECT_NAME = 'e825'
 STEPS = frozenset({'run', 'freshness'})
@@ -90,7 +92,7 @@ class LangSmithTracer:
         self.anthropic_requests += 1
 
     def fail(self, code: str) -> None:
-        if code in ERRORS:
+        if code in ERRORS or code in POLICY_CODES or code == KNOWLEDGE_POLICY_DEFAULT:
             for span in self.stack:
                 span.error_code = code
 
