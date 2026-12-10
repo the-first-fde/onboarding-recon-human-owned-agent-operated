@@ -65,6 +65,7 @@ def test_s1_reconstruction_with_failed_state_hides_access(monkeypatch):
 
 
 def test_s3_pending_schema_never_stores_content(monkeypatch):
+    pytest.importorskip('alembic')
     import importlib.util
     path = Path(__file__).resolve().parents[1] / 'migrations' / 'versions' / '0001_kms_schema.py'
     spec = importlib.util.spec_from_file_location('s3_revision', path)
