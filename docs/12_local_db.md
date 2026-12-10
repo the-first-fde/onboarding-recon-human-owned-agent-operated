@@ -294,20 +294,22 @@ python scripts/kms_consistency.py                          # 표별 행 수 · d
 | `kms_unapproved_source` | 승인 출처(파일 KMS · 저장소 규칙 파일) 밖 | 승인 출처로만 넣는다 |
 | `kms_schema_not_ready` | 마이그레이션 안 됨 · 리비전 다름 | 12-1 |
 | `kms_input_changed` | 실행 중 입력 파일이 바뀜 | 다시 실행 |
+| `kms_lock_timeout` | 다른 import 가 잠금을 오래 잡고 있음 (대기 상한 초과) | 다른 실행이 끝났는지 확인하고 다시 실행 |
 | `kms_access_unverifiable` | KMS 폴더를 읽을 수 없어 권한을 확인하지 못함. `access_sync_state=failed` | 폴더 · 권한 확인 뒤 다시 실행 |
 | `kms_import_failed` | 그 밖의 실패 | 다시 실행. 반복되면 사람이 확인 |
 
 **두 단계 실행 (권한 제한 먼저)**
 
-1. Phase A — 권한 제한만 따로 커밋한다: 사라졌거나 읽을 수 없는 판은 `access_current` 에서 빼고, `llm_allowed` → `code_only` 로 낮아진 판은 낮춘다. 이어서 `access_sync_state` 를 `verified` 로 쓴다
+1. Phase A — 권한 제한만 따로 커밋한다: 사라졌거나 읽을 수 없는 판(읽지 못한 파일은 DB 에 기록된 위치 `kms_path` 로 판을 찾는다)과 승인 상태가 `approved` 가 아닌 판은 `access_current` 에서 빼고, `llm_allowed` → `code_only` 로 낮아진 판은 낮춘다. 이어서 `access_sync_state` 를 `verified` 로 쓴다
 2. Phase B — 색인 · 권한 확대 · 관계 · 활성 판 교체를 한 트랜잭션으로 커밋한다
 
-Phase B 가 실패해 롤백돼도 Phase A 에서 막은 권한은 되살아나지 않는다. 파일 위치만 바뀐 판(`kms_path`)은 같은 판으로 보고 위치와 이력만 갱신한다.
+Phase B 가 실패해 롤백돼도 Phase A 에서 막은 권한은 되살아나지 않는다. import 는 이미 들어간 판의 승인 상태를 바꾸지 않고, `approved` 가 아닌 판에는 권한을 주지 않는다(승인 · 재승인은 #27). 파일 위치만 바뀐 판(`kms_path`)은 같은 판으로 보고 위치와 이력만 갱신한다.
 
 ### 12-3. #24 검색 · #27 승인이 지킬 계약
 
 - **#24 검색**은 다음 순서를 지킨다. ① `access_sync_state.status = 'verified'` 가 아니면 검색하지 않는다(fail-closed) ② `access_current` 와 inner join 한다. 행이 없는 판은 결과에 넣지 않는다 ③ `observed_at <= as_of` ④ 판정용 질의에서만 `effective_from/to` 를 적용한다. `llm_allowed` 가 아닌 판은 LLM 입력에 넣지 않는다
-- 과거 시점을 재구성해도 권한은 **항상 현재 값**을 쓴다(`recon.kms_db.reconstruct_at`). `as_of` 는 시간대가 있는 시각만 받고, `recorded_at <= as_of` 인 이력을 `(recorded_at, history_id)` 순으로 적용한다. 첫 기록 전 시점은 「기록 없음」이다. DB 기록 시각 이전 상태를 추정하지 않는다
+- #24 는 ① 을 빼먹으면 권한 확인에 실패한 상태에서도 `access_current` 를 쓰게 된다. 이 확인이 없으면 검색이 거부되는지를 #24 의 테스트로 둔다 (이번 PR 에는 `access_sync_state` 를 읽는 소비자가 없다)
+- 과거 시점을 재구성해도 권한은 **항상 현재 값**을 쓴다(`recon.kms_db.reconstruct_at`). `as_of` 는 시간대가 있는 시각만 받고, `recorded_at <= as_of` 인 이력을 `(recorded_at, history_id)` 순으로 적용한다. 첫 기록 전 시점은 「기록 없음」이다. DB 기록 시각 이전 상태를 추정하지 않는다. `recorded_at` 은 그 import 트랜잭션의 **시작 시각**이라, import 가 도는 동안의 시각으로 재구성하면 커밋 뒤에 결과가 달라질 수 있다. 결과가 고정되는 것은 현재 활성 판의 `activated_at` 이전 시각뿐이다
 - **#27 승인**: `approval_status` 의 `pending` · `rejected` · `revoked` 값과 사람 승인 기록은 #27 이 쓴다. 지금 import 는 파일 KMS 판(`kms_file_policy`, ADR-007 결정 3)과 저장소 규칙 파일 관계(`repo_rules_file`)만 `approved` 로 넣는다. 형식 검증 통과는 승인 근거가 아니다. 승인 상태 · `access_scope` · `observed_kind` 는 서로에서 파생하지 않는다
 
 ### 12-4. 이력 보호와 복구
@@ -317,9 +319,10 @@ Phase B 가 실패해 롤백돼도 Phase A 에서 막은 권한은 되살아나�
 - **복구는 관리 역할만 한다.** 5-1 절차를 따른다
   - 전체 DB 복구(`pg_restore --clean`)는 트리거를 데이터 뒤에 다시 만들므로 그대로 된다
   - 데이터 전용 복구는 이력 표 트리거가 `recorded_at` 을 덮어쓰므로 **`--disable-triggers` 를 반드시 붙인다** (`pg_restore --data-only --disable-triggers --single-transaction --exit-on-error`, 일반 SQL 은 `pg_dump --data-only --disable-triggers` 로 만든 것만). 이 옵션은 superuser 가 필요하다
-- 복구 뒤 `python scripts/kms_consistency.py` 출력이 백업 직전 출력과 같은지 본다(표별 행 수 · digest, 활성 판, 권한 동기화 상태, identity 시퀀스)
+- 복구 뒤 `python scripts/kms_consistency.py` 출력이 백업 직전 출력과 같은지 본다. 시퀀스 값은 트랜잭션 스냅샷을 따르지 않으므로 두 출력 모두 import 가 돌지 않을 때 만든다(표별 행 수 · digest, 활성 판, 권한 동기화 상태, identity 시퀀스)
 
 ### 12-5. 남은 위험
 
 - Phase A 뒤 `access_sync_state='failed'` 기록마저 실패하면(DB 연결 끊김 등) 이전 `verified` 가 남는다. 이때 CLI 는 실패 코드로 끝나므로, 실패한 import 뒤에는 성공할 때까지 #24 검색을 쓰지 않는다
-- 앱 역할이 테이블 소유자라 SQL 을 직접 실행하면 트리거를 지울 수 있다. 역할 분리(#68) 전까지는 운영 데이터에 쓰지 않는다
+- Phase A 커밋 뒤 Phase B 사이에 파일 권한이 다시 낮아지면 Phase B 는 `kms_input_changed` 로 멈추고, 낮아진 권한은 다음 import 에서 반영된다. 실패한 import 뒤에는 다시 실행한다
+- 앱 역할이 테이블 소유자라 SQL 을 직접 실행하면 트리거를 지우거나 끌 수 있고, `alembic downgrade` 는 추가 전용 이력까지 표째로 지운다. 역할 분리(#68) 전까지는 운영 데이터에 쓰지 않는다

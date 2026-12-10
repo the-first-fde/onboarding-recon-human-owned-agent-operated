@@ -6,8 +6,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 sys.path.insert(0, str(ROOT))
-from recon.db import DbError, create_engine, load_settings
-from recon.kms_db import consistency
+from recon.db import DbError, DbConfigError, DbAuthError, DbConnectionError, DbExtensionError, classify_error, create_engine, load_settings
+from recon.kms_db import consistency, is_dbapi_error
 
 
 def main():
@@ -18,9 +18,13 @@ def main():
         return 0
     except DbError as error:
         print(type(error).__name__, file=sys.stderr)
-        return 2
-    except Exception:
-        print('kms_import_failed', file=sys.stderr)
+        return {DbConfigError: 2, DbAuthError: 3, DbConnectionError: 4, DbExtensionError: 5}.get(type(error), 4)
+    except Exception as error:
+        if is_dbapi_error(error):
+            failure = classify_error(error)
+            print(type(failure).__name__, file=sys.stderr)
+            return {DbAuthError: 3, DbConnectionError: 4}.get(type(failure), 4)
+        print('kms_consistency_failed', file=sys.stderr)
         return 2
     finally:
         if engine is not None:

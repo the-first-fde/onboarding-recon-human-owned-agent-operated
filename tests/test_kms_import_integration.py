@@ -47,6 +47,7 @@ def _wait_for_advisory_waiter(engine, timeout=10):
         while time.monotonic() < deadline:
             waiting = conn.exec_driver_sql("""SELECT EXISTS (SELECT 1 FROM pg_locks
                 WHERE locktype='advisory' AND NOT granted AND objsubid=1
+                  AND database = (SELECT oid FROM pg_database WHERE datname=current_database())
                   AND classid::bigint=%s AND objid::bigint=%s)""",
                 (_LOCK_ID >> 32, _LOCK_ID & 0xffffffff)).scalar_one()
             if waiting:
@@ -183,7 +184,7 @@ def test_phase_b_rollback_preserves_rows_after_phase_a(kms):
     assert after['access_sync_state'] == phase_a_state[0]['access_sync_state']
 
 
-def test_valid_identity_takes_precedence_over_unreadable_old_path(kms):
+def test_unreadable_old_path_revokes_even_when_moved_file_is_valid(kms):
     from recon.kms_db import import_knowledge, KmsImportError
     engine, root, rules = kms
     assert import_knowledge(engine, root, rules)
@@ -191,7 +192,7 @@ def test_valid_identity_takes_precedence_over_unreadable_old_path(kms):
     (root / 'first.md').write_bytes(b'invalid')
     with pytest.raises(KmsImportError, match='kms_invalid_knowledge'):
         import_knowledge(engine, root, rules)
-    assert _rows(engine, 'SELECT access_scope FROM recon.access_current') == [('llm_allowed',)]
+    assert _rows(engine, 'SELECT * FROM recon.access_current') == []
     assert _rows(engine, 'SELECT kms_path FROM recon.knowledge_doc') == [('first.md',)]
 
 
@@ -273,3 +274,77 @@ def test_derived_relations_revoke_and_history(kms):
     assert import_knowledge(engine, root, rules)
     assert _rows(engine, 'SELECT approval_status FROM recon.doc_relation ORDER BY relation_id') == [('revoked',),('revoked',)]
     assert all(fields['approval_status'] == 'revoked' for fields in reconstruct_at(engine, datetime.now(timezone.utc))['relations'].values())
+
+
+@pytest.mark.parametrize('status', ['revoked', 'rejected', 'pending'])
+def test_review_v1_unapproved_edition_never_regains_access(kms, status):
+    from recon.kms_db import import_knowledge
+    engine, root, rules = kms
+    assert import_knowledge(engine, root, rules)
+    with engine.begin() as conn:
+        conn.exec_driver_sql('UPDATE recon.knowledge_doc SET approval_status=%s', (status,))
+    rules.write_text('docs: []\n# changed\n', encoding='utf-8', newline='\n')
+    import_knowledge(engine, root, rules)
+    assert _rows(engine, 'SELECT approval_status FROM recon.knowledge_doc') == [(status,)]
+    assert _rows(engine, 'SELECT * FROM recon.access_current') == []
+    assert not import_knowledge(engine, root, rules)
+    assert _rows(engine, 'SELECT * FROM recon.access_current') == []
+
+
+def test_review_v2_invalid_previous_path_revokes_even_if_moved_file_valid(kms):
+    from recon.kms_db import import_knowledge, KmsImportError
+    engine, root, rules = kms
+    assert import_knowledge(engine, root, rules)
+    (root / 'first.md').rename(root / 'moved.md')
+    (root / 'first.md').write_bytes(knowledge_bytes().replace(b'llm_allowed', b'code_only') + b'\xff')
+    with pytest.raises(KmsImportError, match='kms_invalid_knowledge'):
+        import_knowledge(engine, root, rules)
+    assert _rows(engine, 'SELECT * FROM recon.access_current') == []
+
+
+def test_review_v3_move_whole_effective_interval(kms):
+    from recon.kms_db import import_knowledge
+    from datetime import date
+    engine, root, rules = kms
+    path = root / 'first.md'
+    path.write_bytes(knowledge_bytes().replace(b'effective_from: 2026-01-01', b'effective_from: 2026-01-01\neffective_to: 2026-02-01'))
+    assert import_knowledge(engine, root, rules)
+    path.write_bytes(path.read_bytes().replace(b'2026-01-01\neffective_to: 2026-02-01', b'2026-03-01\neffective_to: 2026-04-01'))
+    assert import_knowledge(engine, root, rules)
+    assert _rows(engine, 'SELECT effective_from,effective_to FROM recon.knowledge_doc') == [(date(2026,3,1), date(2026,4,1))]
+    assert _rows(engine, "SELECT count(*) FROM recon.knowledge_history WHERE field IN ('effective_from','effective_to')") == [(4,)]
+
+
+def test_review_v5_lock_wait_times_out_with_fixed_code(kms):
+    from recon.kms_db import _LOCK_ID, KmsImportError, import_knowledge
+    engine, root, rules = kms
+    with engine.connect() as blocker:
+        blocker.exec_driver_sql('SELECT pg_advisory_lock(%s)', (_LOCK_ID,))
+        blocker.commit()
+        try:
+            with pytest.raises(KmsImportError, match='^kms_lock_timeout$') as caught:
+                import_knowledge(engine, root, rules, lock_timeout=0.1)
+            assert caught.value.code == 'kms_lock_timeout'
+        finally:
+            blocker.exec_driver_sql('SELECT pg_advisory_unlock(%s)', (_LOCK_ID,))
+            blocker.commit()
+    assert _rows(engine, 'SELECT count(*) FROM recon.index_version') == [(0,)]
+
+
+def test_review_v6_reconstruction_snapshot_is_stable(kms, monkeypatch):
+    import recon.kms_db as module
+    engine, root, rules = kms
+    assert module.import_knowledge(engine, root, rules)
+    original = module._query
+    changed = []
+    def query(conn, sql, **params):
+        result = original(conn, sql, **params)
+        if 'FROM recon.knowledge_history WHERE recorded_at' in sql:
+            with engine.begin() as writer:
+                writer.exec_driver_sql("UPDATE recon.access_current SET access_scope='code_only'")
+            changed.append(True)
+        return result
+    monkeypatch.setattr(module, '_query', query)
+    state = module.reconstruct_at(engine, datetime.now(timezone.utc))
+    assert changed and state['editions'][('synthetic', 'v1')]['access_scope'] == 'llm_allowed'
+    assert _rows(engine, 'SELECT access_scope FROM recon.access_current') == [('code_only',)]

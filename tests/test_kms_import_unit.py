@@ -255,3 +255,191 @@ def test_unapproved_rules_source_preserves_code(tmp_path):
     root.mkdir()
     result = _snapshot(root, Path('data') / 'ground_truth' / 'synthetic.yaml', False)
     assert result[6].code == 'kms_unapproved_source'
+
+
+def test_review_v5_lock_timeout_is_fixed(monkeypatch):
+    import recon.kms_db as kms
+    assert kms.KmsImportError('kms_lock_timeout').code == 'kms_lock_timeout'
+    calls = []
+    class DbTimeout(Exception):
+        sqlstate = '55P03'
+    def query(conn, sql, **params):
+        calls.append((sql, params))
+        if 'pg_advisory_lock' in sql:
+            raise DbTimeout('private')
+    monkeypatch.setattr(kms, '_query', query)
+    with pytest.raises(kms.KmsImportError, match='^kms_lock_timeout$'):
+        kms._acquire_lock(object(), timeout=0.01)
+    assert any('lock_timeout' in sql for sql, _ in calls)
+
+
+def test_review_v10_does_not_use_sys_exc_info():
+    import inspect
+    from recon.kms_db import import_knowledge
+    assert 'sys.exc_info' not in inspect.getsource(import_knowledge)
+
+
+@pytest.mark.parametrize('error,code,name', [
+    ('auth', 3, 'DbAuthError'), ('connection', 4, 'DbConnectionError'),
+    ('extension', 5, 'DbExtensionError'), ('unexpected', 2, 'kms_consistency_failed')])
+def test_review_v11_consistency_cli_errors(monkeypatch, capsys, error, code, name):
+    from scripts import kms_consistency as cli
+    from recon.db import DbAuthError, DbConnectionError, DbExtensionError
+    types = {'auth': DbAuthError, 'connection': DbConnectionError, 'extension': DbExtensionError, 'unexpected': RuntimeError}
+    def fail():
+        raise types[error]('PRIVATE SECRET')
+    monkeypatch.setattr(cli, 'load_settings', fail)
+    assert cli.main() == code
+    captured = capsys.readouterr()
+    assert captured.out == '' and captured.err == name + '\n'
+
+
+def test_review_v9_junction_rejected(monkeypatch, tmp_path):
+    from recon.kms_db import _safe_path
+    target = tmp_path / 'junction'
+    target.mkdir()
+    monkeypatch.setattr(Path, 'is_junction', lambda self: self == target)
+    with pytest.raises(KmsImportError, match='kms_invalid_knowledge'):
+        _safe_path(target)
+
+
+@pytest.mark.parametrize('kind', ['root', 'nested', 'file'])
+def test_review_v9_rejects_links(tmp_path, kind):
+    from recon.kms_db import _walk
+    root = tmp_path / 'root'
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    (outside / 'outside.md').write_text('secret', encoding='utf-8', newline='\n')
+    if kind == 'root':
+        link, destination = root, outside
+    else:
+        root.mkdir()
+        link = root / ('nested' if kind == 'nested' else 'outside.md')
+        destination = outside if kind == 'nested' else outside / 'outside.md'
+    try:
+        link.symlink_to(destination, target_is_directory=kind != 'file')
+    except (OSError, NotImplementedError):
+        pytest.skip('symbolic link creation unavailable')
+    with pytest.raises(KmsImportError):
+        _walk(root)
+
+
+def test_review_v1_v2_phase_a_denies_unapproved_and_bad_path(monkeypatch):
+    import recon.kms_db as kms
+    from types import SimpleNamespace
+    rows = [dict(doc_id='x', version='v1', kms_path='old.md', approval_status='revoked',
+                 access_scope='llm_allowed', source_file_hash='a'*64),
+            dict(doc_id='y', version='v1', kms_path='bad.md', approval_status='approved',
+                 access_scope='llm_allowed', source_file_hash='a'*64)]
+    class Result:
+        def mappings(self): return self
+        def all(self): return rows
+    calls = []
+    def query(conn, sql, **params):
+        calls.append((sql, params))
+        return Result()
+    monkeypatch.setattr(kms, '_query', query)
+    monkeypatch.setattr(kms, '_history', lambda *args, **kwargs: None)
+    entry = (SimpleNamespace(access_scope='llm_allowed'), 'moved.md', 'b'*64)
+    snapshot = ({('x','v1'):entry, ('y','v1'):entry}, {'bad.md':True}, set(), (), '', 'a'*64, None, {})
+    kms._phase_a(object(), snapshot)
+    deleted = {params['id'] for sql, params in calls if sql.startswith('DELETE FROM recon.access_current')}
+    assert deleted == {'x', 'y'}
+
+
+def test_review_v8_advisory_waiter_is_scoped_to_database():
+    import inspect
+    from test_kms_import_integration import _wait_for_advisory_waiter
+    source = inspect.getsource(_wait_for_advisory_waiter)
+    assert 'database' in source and 'current_database()' in source
+
+
+def test_review_v6_reconstruction_reads_one_read_only_snapshot(monkeypatch):
+    from datetime import datetime, timezone
+    import recon.kms_db as kms
+    calls = []
+    class Result:
+        def mappings(self): return []
+    class Connection:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+        def execution_options(self, **options):
+            calls.append(('options', options))
+            return self
+        def begin(self): return _FakeTransaction()
+    monkeypatch.setattr(kms, '_query', lambda conn, sql, **kwargs: calls.append(('sql', sql)) or Result())
+    kms.reconstruct_at(_FakeEngine(Connection()), datetime.now(timezone.utc))
+    assert ('options', {'isolation_level': 'REPEATABLE READ'}) in calls
+    assert any('READ ONLY' in value for kind, value in calls if kind == 'sql')
+
+
+def test_review_v3_period_update_is_atomic_and_history_is_per_field(monkeypatch):
+    from datetime import date
+    import recon.kms_db as kms
+    doc = parse_knowledge_bytes(Path('synthetic.md'), knowledge_bytes()).model_copy(update={
+        'effective_from': date(2026, 3, 1), 'effective_to': date(2026, 4, 1)})
+    old = dict(content_hash=kms.content_hash(doc), observed_at=doc.observed_at,
+               observed_basis=doc.observed_basis, observed_precision=doc.observed_precision,
+               observed_kind=doc.observed_kind, effective_from=date(2026,1,1),
+               effective_to=date(2026,2,1), kms_path='synthetic.md', approval_status='approved')
+    statements, histories = [], []
+    class Result:
+        def __init__(self, value=None): self.value = value
+        def mappings(self): return self
+        def first(self): return self.value
+        def scalar_one(self): return 1
+        def scalar_one_or_none(self): return 'llm_allowed'
+    def query(conn, sql, **params):
+        statements.append((sql, params))
+        if sql.startswith('SELECT * FROM recon.knowledge_doc'):
+            return Result(old)
+        return Result()
+    monkeypatch.setattr(kms, '_query', query)
+    monkeypatch.setattr(kms, '_history', lambda conn, subject, field, *args, **kwargs: histories.append(field))
+    monkeypatch.setattr(kms, '_sync_relations', lambda *args: None)
+    monkeypatch.setattr(kms, '_verify_snapshot', lambda *args: None)
+    snapshot = ({('synthetic','v1'):(doc, 'synthetic.md', 'a'*64)}, {}, set(), (), 'b'*64, 'c'*64, None, {})
+    assert kms._phase_b(object(), Path('synthetic'), Path('rules.yaml'), snapshot)
+    period_updates = [sql for sql, _ in statements if sql.startswith('UPDATE recon.knowledge_doc SET effective_')]
+    assert len(period_updates) == 1
+    assert 'effective_from=:start' in period_updates[0] and 'effective_to=:end' in period_updates[0]
+    assert histories == ['effective_from', 'effective_to']
+
+
+def test_review_v1_phase_b_never_reapproves_or_restores_access(monkeypatch):
+    import recon.kms_db as kms
+    doc = parse_knowledge_bytes(Path('synthetic.md'), knowledge_bytes())
+    old = dict(content_hash=kms.content_hash(doc), observed_at=doc.observed_at,
+               observed_basis=doc.observed_basis, observed_precision=doc.observed_precision,
+               observed_kind=doc.observed_kind, effective_from=doc.effective_from,
+               effective_to=doc.effective_to, kms_path='synthetic.md', approval_status='revoked')
+    statements = []
+    class Result:
+        def __init__(self, value=None): self.value = value
+        def mappings(self): return self
+        def first(self): return self.value
+        def scalar_one(self): return 1
+    def query(conn, sql, **params):
+        statements.append(sql)
+        return Result(old if sql.startswith('SELECT * FROM recon.knowledge_doc') else None)
+    monkeypatch.setattr(kms, '_query', query)
+    monkeypatch.setattr(kms, '_history', lambda *args, **kwargs: None)
+    monkeypatch.setattr(kms, '_sync_relations', lambda *args: None)
+    monkeypatch.setattr(kms, '_verify_snapshot', lambda *args: None)
+    snapshot = ({('synthetic','v1'):(doc, 'synthetic.md', 'a'*64)}, {}, set(), (), 'b'*64, 'c'*64, None, {})
+    assert kms._phase_b(object(), Path('synthetic'), Path('rules.yaml'), snapshot)
+    assert not any("SET approval_status='approved'" in sql for sql in statements)
+    assert not any('recon.access_current' in sql for sql in statements)
+
+
+def test_review_v11_consistency_cli_classifies_dbapi(monkeypatch, capsys):
+    from scripts import kms_consistency as cli
+    from recon.db import DbAuthError
+    def fail():
+        raise RuntimeError('PRIVATE SECRET')
+    monkeypatch.setattr(cli, 'load_settings', fail)
+    monkeypatch.setattr(cli, 'is_dbapi_error', lambda _: True)
+    monkeypatch.setattr(cli, 'classify_error', lambda _: DbAuthError('PRIVATE SECRET'))
+    assert cli.main() == 3
+    captured = capsys.readouterr()
+    assert captured.out == '' and captured.err == 'DbAuthError\n'

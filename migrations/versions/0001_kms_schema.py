@@ -79,7 +79,10 @@ def upgrade():
         FOREIGN KEY (doc_id, version) REFERENCES recon.knowledge_doc(doc_id, version),
         CHECK ((subject IN ('edition','access') AND doc_id IS NOT NULL
                 AND version IS NOT NULL AND relation_id IS NULL)
-               OR (subject = 'relation' AND relation_id IS NOT NULL)))""")
+               OR (subject = 'relation' AND relation_id IS NOT NULL AND doc_id IS NULL AND version IS NULL)),
+        CHECK ((subject = 'edition' AND field IN ('effective_from','effective_to','approval_status','kms_path'))
+               OR (subject = 'access' AND field IN ('access_scope','present'))
+               OR (subject = 'relation' AND field = 'approval_status')))""")
     op.execute('CREATE INDEX knowledge_history_lookup ON recon.knowledge_history (doc_id, version, field, recorded_at, history_id)')
     op.execute(f"""CREATE TABLE recon.access_sync_state (
         id integer PRIMARY KEY CHECK (id = 1),
@@ -106,6 +109,8 @@ def upgrade():
     op.execute('CREATE TRIGGER knowledge_history_immutable BEFORE UPDATE OR DELETE ON recon.knowledge_history FOR EACH ROW EXECUTE FUNCTION recon.reject_immutable()')
     op.execute('CREATE TRIGGER knowledge_history_no_truncate BEFORE TRUNCATE ON recon.knowledge_history FOR EACH STATEMENT EXECUTE FUNCTION recon.reject_immutable()')
     op.execute('CREATE TRIGGER knowledge_doc_immutable BEFORE UPDATE OR DELETE ON recon.knowledge_doc FOR EACH ROW EXECUTE FUNCTION recon.protect_knowledge_doc()')
+    op.execute('CREATE TRIGGER knowledge_doc_no_truncate BEFORE TRUNCATE ON recon.knowledge_doc FOR EACH STATEMENT EXECUTE FUNCTION recon.reject_immutable()')
+    op.execute('CREATE TRIGGER knowledge_doc_item_no_truncate BEFORE TRUNCATE ON recon.knowledge_doc_item FOR EACH STATEMENT EXECUTE FUNCTION recon.reject_immutable()')
     op.execute('CREATE TRIGGER knowledge_doc_item_immutable BEFORE UPDATE OR DELETE ON recon.knowledge_doc_item FOR EACH ROW EXECUTE FUNCTION recon.reject_immutable()')
 
 

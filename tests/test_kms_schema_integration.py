@@ -105,12 +105,12 @@ def test_migration_lifecycle_and_constraints(isolated_objects, monkeypatch):
             rejected("INSERT INTO recon.access_sync_state(id,status,checked_at) VALUES (2,'verified',now())")
             rejected("INSERT INTO recon.doc_relation(from_doc_id,to_doc_id,to_item_id,relation_kind,approval_status,approval_source_kind,approval_source_path,approval_source_hash,origin_path,origin_hash) VALUES ('x','y','ON-01','derived_from','approved','repo_rules_file','x',%s,'x',%s)", (digest,digest))
             row = conn.exec_driver_sql("""INSERT INTO recon.knowledge_history(subject,doc_id,version,field,recorded_at,changed_by,basis)
-                VALUES ('edition','synthetic','v1','present','2000-01-01 00:00:00+00','test','test')
+                VALUES ('edition','synthetic','v1','approval_status','2000-01-01 00:00:00+00','test','test')
                 RETURNING history_id, recorded_at=now()""").one()
             assert row[1]
             second = conn.exec_driver_sql("""INSERT INTO recon.knowledge_history(subject,doc_id,version,field,changed_by,basis)
-                VALUES ('edition','synthetic','v1','present','test','test') RETURNING history_id""").scalar_one()
-            assert [x[0] for x in conn.exec_driver_sql("SELECT history_id FROM recon.knowledge_history WHERE field='present' ORDER BY recorded_at, history_id")] == [row[0], second]
+                VALUES ('edition','synthetic','v1','approval_status','test','test') RETURNING history_id""").scalar_one()
+            assert [x[0] for x in conn.exec_driver_sql("SELECT history_id FROM recon.knowledge_history WHERE field='approval_status' ORDER BY recorded_at, history_id")] == [row[0], second]
             rejected("INSERT INTO recon.knowledge_history(history_id,subject,field,changed_by,basis) VALUES (900,'edition','present','test','test')")
             relation_id = conn.exec_driver_sql("""INSERT INTO recon.doc_relation
                 (from_doc_id,to_doc_id,relation_kind,approval_status,approval_source_kind,
@@ -119,14 +119,19 @@ def test_migration_lifecycle_and_constraints(isolated_objects, monkeypatch):
                 RETURNING relation_id""", (digest, digest)).scalar_one()
             history_sql = """INSERT INTO recon.knowledge_history
                 (subject,doc_id,version,relation_id,field,changed_by,basis)
-                VALUES (%s,%s,%s,%s,'present','test','test')"""
+                VALUES (%s,%s,%s,%s,%s,'test','test')"""
             for subject in ('edition', 'access'):
-                conn.exec_driver_sql(history_sql, (subject, 'synthetic', 'v1', None))
+                field = 'approval_status' if subject == 'edition' else 'present'
+                conn.exec_driver_sql(history_sql, (subject, 'synthetic', 'v1', None, field))
                 for doc, version, relation in ((None, None, None), ('synthetic', None, None),
                                                (None, 'v1', None), ('synthetic', 'v1', relation_id)):
-                    rejected(history_sql, (subject, doc, version, relation))
-            conn.exec_driver_sql(history_sql, ('relation', None, None, relation_id))
-            rejected(history_sql, ('relation', None, None, None))
+                    rejected(history_sql, (subject, doc, version, relation, field))
+            conn.exec_driver_sql(history_sql, ('relation', None, None, relation_id, 'approval_status'))
+            rejected(history_sql, ('relation', None, None, None, 'approval_status'))
+            rejected(history_sql, ('relation', 'synthetic', 'v1', relation_id, 'approval_status'))
+            rejected(history_sql, ('relation', None, None, relation_id, 'present'))
+            rejected(history_sql, ('edition', 'synthetic', 'v1', None, 'present'))
+            rejected(history_sql, ('access', 'synthetic', 'v1', None, 'kms_path'))
             rejected("UPDATE recon.knowledge_history SET basis='other'")
             rejected('DELETE FROM recon.knowledge_history')
             rejected('TRUNCATE recon.knowledge_history')
@@ -136,5 +141,32 @@ def test_migration_lifecycle_and_constraints(isolated_objects, monkeypatch):
         command.upgrade(config, 'head')
         with engine.connect() as conn:
             assert _catalog(conn) == first
+    finally:
+        engine.dispose()
+
+
+def test_review_v4_v7_integrity_in_real_postgres(isolated_objects, monkeypatch):
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy.exc import DBAPIError
+    from recon.db import create_engine, load_settings
+    from scripts.db_env import bootstrap
+    ctx = isolated_objects
+    ctx['created_dbs'].update((ctx['db'], ctx['staging']))
+    bootstrap(ctx['env'])
+    monkeypatch.setenv('RECON_DATABASE_URL', ctx['env']['RECON_DATABASE_URL'])
+    command.upgrade(Config(str(ROOT / 'alembic.ini')), 'head')
+    engine = create_engine(load_settings())
+    try:
+        with engine.begin() as conn:
+            def rejected(sql):
+                with pytest.raises(DBAPIError):
+                    with conn.begin_nested():
+                        conn.exec_driver_sql(sql)
+            rejected('TRUNCATE recon.knowledge_doc_item')
+            rejected('TRUNCATE recon.knowledge_doc CASCADE')
+            rejected("INSERT INTO recon.knowledge_history(subject,doc_id,version,field,changed_by,basis) VALUES ('edition','x','v1','present','test','test')")
+            rejected("INSERT INTO recon.knowledge_history(subject,doc_id,version,field,changed_by,basis) VALUES ('access','x','v1','kms_path','test','test')")
+            rejected("INSERT INTO recon.knowledge_history(subject,field,changed_by,basis) VALUES ('relation','present','test','test')")
     finally:
         engine.dispose()

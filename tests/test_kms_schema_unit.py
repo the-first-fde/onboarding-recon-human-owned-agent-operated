@@ -90,3 +90,17 @@ def test_kms_path_is_mutable_and_historical(monkeypatch):
     guard = next(sql for sql in statements if 'CREATE FUNCTION recon.protect_knowledge_doc' in sql)
     assert "'kms_path'" in history
     assert 'NEW.kms_path' not in guard and 'OLD.kms_path' not in guard
+
+
+def test_review_v4_v7_history_shape_and_truncate_guards(monkeypatch):
+    revision = load_revision()
+    statements = []
+    monkeypatch.setattr(revision.op, 'execute', lambda sql: statements.append(str(sql)))
+    revision.upgrade()
+    sql = ' '.join(' '.join(statements).lower().split())
+    assert 'before truncate on recon.knowledge_doc ' in sql
+    assert 'before truncate on recon.knowledge_doc_item ' in sql
+    assert "subject = 'relation' and relation_id is not null and doc_id is null and version is null" in sql
+    assert "subject = 'edition' and field in ('effective_from','effective_to','approval_status','kms_path')" in sql
+    assert "subject = 'access' and field in ('access_scope','present')" in sql
+    assert "subject = 'relation' and field = 'approval_status'" in sql
