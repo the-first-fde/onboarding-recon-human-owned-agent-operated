@@ -1,3 +1,17 @@
+# PostgreSQL 디렉터리 백업 데이터 파일
+[0-9]*.dat
+![0-9]*[!0-9]*.dat
+[0-9]*.dat.gz
+![0-9]*[!0-9]*.dat.gz
+[0-9]*.dat.lz4
+![0-9]*[!0-9]*.dat.lz4
+[0-9]*.dat.zst
+![0-9]*[!0-9]*.dat.zst
+blob_[0-9]*.dat
+!blob_[0-9]*[!0-9]*.dat
+blobs_[0-9]*.toc
+!blobs_[0-9]*[!0-9]*.toc
+
 # 데이터: public 레포라 커밋하지 않는다 (docs/04_security.md S9)
 data/raw/*
 data/mock/*
@@ -19,8 +33,22 @@ legacy/
 
 # 비밀
 .env
+.env.*
+!.env.example
 *.key
 credentials*.json
+
+# PostgreSQL 백업
+/backups/
+*.dump
+*.backup
+*.dump.sql
+*.backup.sql
+*.pgdump
+*.sql.gz
+*.sql.bz2
+*.sql.xz
+*.sql.zst
 
 # Python
 __pycache__/

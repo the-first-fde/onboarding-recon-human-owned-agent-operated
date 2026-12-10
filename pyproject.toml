@@ -13,6 +13,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+db = ["SQLAlchemy==2.1.10", "alembic==1.20.1", "psycopg[binary]==3.3.9", "pgvector==0.5.1"]
 api = ["fastapi>=0.165", "uvicorn>=0.55"]
 observe = ["langsmith==0.16.5"]
 langchain = ["langchain-anthropic==1.7.13"]
