@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import math
 from datetime import date, datetime
 from pathlib import Path
@@ -18,7 +19,8 @@ from recon.proposals import _DerivedDocs
 
 _CODES = frozenset({'kms_import_failed', 'kms_edition_conflict', 'kms_observation_immutable',
                     'kms_invalid_knowledge', 'kms_unapproved_source', 'kms_schema_not_ready',
-                    'kms_input_changed', 'kms_access_unverifiable', 'kms_lock_timeout'})
+                    'kms_input_changed', 'kms_access_unverifiable', 'kms_lock_timeout',
+                    'kms_approval_list_invalid', 'kms_approval_mismatch'})
 
 
 class KmsImportError(FailClosedError):
@@ -42,6 +44,7 @@ _LOCK_ID = 0x45313130324B4D53
 _TABLE_KEYS = {
     'index_version': ('index_version_id',),
     'knowledge_doc': ('doc_id', 'version'),
+    'knowledge_pending': ('doc_id', 'version'),
     'knowledge_doc_item': ('doc_id', 'version', 'item_id'),
     'index_version_doc': ('index_version_id', 'doc_id', 'version'),
     'access_current': ('doc_id', 'version'),
@@ -81,6 +84,61 @@ def _safe_path(path: Path, root: Path | None = None) -> None:
         if not path.resolve().is_relative_to(root.resolve()):
             raise KmsImportError('kms_invalid_knowledge')
 
+
+
+def _check_trusted_path(path: Path, trusted_root: Path) -> None:
+    base, target = trusted_root.absolute(), path.absolute()
+    try:
+        relative = target.relative_to(base)
+        if '..' in relative.parts:
+            raise ValueError
+        _safe_path(base)
+        for index in range(1, len(relative.parts) + 1):
+            part = base.joinpath(*relative.parts[:index])
+            if part.is_symlink() or part.is_junction():
+                raise ValueError
+        resolved_base = base.resolve()
+        resolved_target = target.resolve()
+        if resolved_target != resolved_base.joinpath(relative) or not resolved_target.is_relative_to(resolved_base):
+            raise ValueError
+    except (OSError, RuntimeError, ValueError, KnowledgeError, KmsImportError):
+        raise KmsImportError('kms_invalid_knowledge') from None
+
+
+class _ApprovalLoader(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        keys = [self.construct_object(key, deep=deep) for key, _ in node.value]
+        if len(keys) != len(set(keys)):
+            raise ValueError('duplicate key')
+        return super().construct_mapping(node, deep=deep)
+
+
+def _parse_approval_list(data: bytes) -> dict[tuple[str, str], str]:
+    try:
+        value = yaml.load(data.decode('utf-8'), Loader=_ApprovalLoader)
+        if not isinstance(value, dict) or set(value) != {'editions'} or not isinstance(value['editions'], list):
+            raise ValueError
+        approved = {}
+        for row in value['editions']:
+            if not isinstance(row, dict) or set(row) != {'doc_id', 'version', 'content_hash'}:
+                raise ValueError
+            doc_id, version, digest = row['doc_id'], row['version'], row['content_hash']
+            if not all(isinstance(v, str) and v.strip() for v in (doc_id, version, digest)):
+                raise ValueError
+            if re.fullmatch(r'[0-9a-fA-F]{64}', digest) is None or (doc_id, version) in approved:
+                raise ValueError
+            approved[(doc_id, version)] = digest.lower()
+        return approved
+    except (ValueError, TypeError, UnicodeError, yaml.YAMLError):
+        raise KmsImportError('kms_approval_list_invalid') from None
+
+
+def _read_approval_list(path: Path):
+    try:
+        data = path.read_bytes()
+    except (OSError, UnicodeError):
+        raise KmsImportError('kms_approval_list_invalid') from None
+    return _parse_approval_list(data), file_hash(data)
 
 def _walk(root: Path) -> list[Path]:
     _safe_path(root)
@@ -173,19 +231,23 @@ def _phase_a(conn, snapshot, *, root_failed=False):
             VALUES (1,'failed',now(),NULL) ON CONFLICT (id) DO UPDATE SET
             status='failed',checked_at=now(),manifest_digest=NULL''')
         return
-    docs, failures, duplicates, _, _, manifest, _, _ = snapshot
+    docs, failures, duplicates, _, _, manifest, _, _ = snapshot[:8]
+    approved, approval_hash = snapshot[8:10]
     rows = _query(conn, '''SELECT d.doc_id,d.version,d.kms_path,d.approval_status,a.access_scope,a.source_file_hash
-        FROM recon.knowledge_doc d JOIN recon.access_current a USING(doc_id,version)''').mappings().all()
+        FROM recon.knowledge_doc d LEFT JOIN recon.access_current a USING(doc_id,version)''').mappings().all()
     for row in rows:
         key = (row['doc_id'], row['version'])
         entry = docs.get(key)
-        invalid = (key in duplicates or entry is None or row['kms_path'] in failures
+        if key not in approved and row['approval_status'] == 'approved':
+            _query(conn, "UPDATE recon.knowledge_doc SET approval_status='withdrawn' WHERE doc_id=:id AND version=:version", id=key[0], version=key[1])
+            _history(conn, 'edition', 'approval_status', 'approved', 'withdrawn', doc_id=key[0], version=key[1], basis=approval_hash)
+        invalid = (key not in approved or key in duplicates or entry is None or row['kms_path'] in failures
                    or row['approval_status'] != 'approved')
         new_scope = None if invalid else entry[0].access_scope
-        if invalid:
+        if invalid and row['access_scope'] is not None:
             _query(conn, 'DELETE FROM recon.access_current WHERE doc_id=:id AND version=:version', id=key[0], version=key[1])
             _history(conn, 'access', 'present', True, False, doc_id=key[0], version=key[1], basis=row['source_file_hash'])
-        elif row['access_scope'] == 'llm_allowed' and new_scope == 'code_only':
+        elif not invalid and row['access_scope'] == 'llm_allowed' and new_scope == 'code_only':
             _query(conn, "UPDATE recon.access_current SET access_scope='code_only', source_file_hash=:hash,updated_at=now() WHERE doc_id=:id AND version=:version", id=key[0], version=key[1], hash=entry[2])
             _history(conn, 'access', 'access_scope', 'llm_allowed', 'code_only', doc_id=key[0], version=key[1], basis=entry[2])
     _query(conn, '''INSERT INTO recon.access_sync_state(id,status,checked_at,manifest_digest)
@@ -199,12 +261,18 @@ def _verify_snapshot(root, rules_path, snapshot):
     current = {p.relative_to(root).as_posix(): file_hash(p.read_bytes()) for p in paths}
     _safe_path(rules_path)
     _safe_path(rules_path.parent)
-    if current != hashes or file_hash(rules_path.read_bytes()) != snapshot[4]:
+    approval_path, trusted_root = snapshot[10:12]
+    for path in (root, rules_path, approval_path):
+        _check_trusted_path(path, trusted_root)
+    _safe_path(approval_path)
+    if (current != hashes or file_hash(rules_path.read_bytes()) != snapshot[4]
+            or file_hash(approval_path.read_bytes()) != snapshot[9]):
         raise KmsImportError('kms_input_changed')
 
 
 def _phase_b(conn, root, rules_path, snapshot, before_commit=None):
-    docs, _, _, derived, rules_hash, manifest, error, _ = snapshot
+    docs, _, _, derived, rules_hash, manifest, error, _ = snapshot[:8]
+    approved, approval_hash = snapshot[8:10]
     if error:
         raise error
     active = _query(conn, "SELECT index_version_id,manifest_digest FROM recon.index_version WHERE status='active'").mappings().first()
@@ -213,7 +281,8 @@ def _phase_b(conn, root, rules_path, snapshot, before_commit=None):
                      _query(conn, 'SELECT doc_id,version,approval_status FROM recon.knowledge_doc').mappings()}
         existing_access = {(r['doc_id'], r['version']): r['access_scope'] for r in
                            _query(conn, 'SELECT doc_id,version,access_scope FROM recon.access_current').mappings()}
-        if all(approvals.get(key, 'approved') != 'approved' or existing_access.get(key) == entry[0].access_scope
+        if all(key not in approved or (approvals.get(key) not in ('approved', 'withdrawn') and key in approvals)
+               or (approvals.get(key) == 'approved' and existing_access.get(key) == entry[0].access_scope)
                for key, entry in docs.items()):
             try:
                 _verify_snapshot(root, rules_path, snapshot)
@@ -221,8 +290,22 @@ def _phase_b(conn, root, rules_path, snapshot, before_commit=None):
                 raise KmsImportError('kms_input_changed') from None
             return False
     index_id = _query(conn, "INSERT INTO recon.index_version(status,manifest_digest) VALUES ('building',:manifest) RETURNING index_version_id", manifest=manifest).scalar_one()
+    pending_keys = set(docs) - set(approved)
+    for row in _query(conn, 'SELECT doc_id,version FROM recon.knowledge_pending').mappings():
+        key = (row['doc_id'], row['version'])
+        if key not in pending_keys:
+            _query(conn, 'DELETE FROM recon.knowledge_pending WHERE doc_id=:id AND version=:version', id=key[0], version=key[1])
+    for key in sorted(pending_keys):
+        doc, rel, digest = docs[key]
+        _query(conn, '''INSERT INTO recon.knowledge_pending(doc_id,version,content_hash,file_hash,kms_path,last_seen_index_version_id)
+            VALUES (:id,:version,:content_hash,:hash,:path,:index_id) ON CONFLICT (doc_id,version)
+            DO UPDATE SET content_hash=excluded.content_hash,file_hash=excluded.file_hash,kms_path=excluded.kms_path,
+                last_seen_index_version_id=excluded.last_seen_index_version_id''', id=key[0], version=key[1],
+            content_hash=content_hash(doc), hash=digest, path=rel, index_id=index_id)
     for key, (doc, rel, digest) in sorted(docs.items()):
-        approval_path = (Path('data') / 'knowledge' / rel).as_posix()
+        if key not in approved:
+            continue
+        approval_path = 'rules/kms_approved_editions.yaml'
         old = _query(conn, 'SELECT * FROM recon.knowledge_doc WHERE doc_id=:id AND version=:version', id=key[0], version=key[1]).mappings().first()
         new_hash = content_hash(doc)
         if old:
@@ -241,9 +324,12 @@ def _phase_b(conn, root, rules_path, snapshot, before_commit=None):
             if old['kms_path'] != rel:
                 _query(conn, 'UPDATE recon.knowledge_doc SET kms_path=:path WHERE doc_id=:id AND version=:version', path=rel, id=key[0], version=key[1])
                 _history(conn, 'edition', 'kms_path', old['kms_path'], rel, doc_id=key[0], version=key[1], basis=digest, index_version_id=index_id)
-            if old['approval_status'] == 'approved':
-                _query(conn, '''UPDATE recon.knowledge_doc SET file_hash=:hash,approval_source_kind='kms_file_policy',approval_source_path=:path,
-                    approval_source_hash=:hash WHERE doc_id=:id AND version=:version''', hash=digest, path=approval_path, id=key[0], version=key[1])
+            if old['approval_status'] == 'withdrawn':
+                _query(conn, "UPDATE recon.knowledge_doc SET approval_status='approved' WHERE doc_id=:id AND version=:version", id=key[0], version=key[1])
+                _history(conn, 'edition', 'approval_status', 'withdrawn', 'approved', doc_id=key[0], version=key[1], basis=approval_hash, index_version_id=index_id)
+            if old['approval_status'] in ('approved', 'withdrawn'):
+                _query(conn, '''UPDATE recon.knowledge_doc SET file_hash=:hash,approval_source_kind='repo_approval_list',approval_source_path=:path,
+                    approval_source_hash=:approval_hash WHERE doc_id=:id AND version=:version''', approval_hash=approval_hash, hash=digest, path=approval_path, id=key[0], version=key[1])
             else:
                 _query(conn, 'UPDATE recon.knowledge_doc SET file_hash=:hash WHERE doc_id=:id AND version=:version',
                        hash=digest, id=key[0], version=key[1])
@@ -254,16 +340,17 @@ def _phase_b(conn, root, rules_path, snapshot, before_commit=None):
                 approval_status,approval_source_kind,approval_source_path,approval_source_hash)
                 VALUES (:id,:version,:kind,:title,:source,:path,:body,:content_hash,:hash,:observed_at,
                 :observed_basis,:observed_precision,:observed_kind,:index_id,:effective_from,:effective_to,
-                'approved','kms_file_policy',:approval_path,:hash)''', approval_path=approval_path, id=doc.id, version=doc.version, kind=doc.kind,
+                'approved','repo_approval_list',:approval_path,:approval_hash)''', approval_hash=approval_hash, approval_path=approval_path, id=doc.id, version=doc.version, kind=doc.kind,
                 title=doc.title, source=doc.source, path=rel, body=doc.body, content_hash=new_hash, hash=digest,
                 observed_at=doc.observed_at, observed_basis=doc.observed_basis, observed_precision=doc.observed_precision,
                 observed_kind=doc.observed_kind, index_id=index_id, effective_from=doc.effective_from, effective_to=doc.effective_to)
             for item in doc.item_ids:
                 _query(conn, 'INSERT INTO recon.knowledge_doc_item(doc_id,version,item_id) VALUES (:id,:version,:item)', id=doc.id, version=doc.version, item=item)
             for field, value in (('effective_from', doc.effective_from), ('effective_to', doc.effective_to), ('approval_status','approved'), ('kms_path',rel)):
-                _history(conn, 'edition', field, None, value, doc_id=doc.id, version=doc.version, basis=digest, index_version_id=index_id)
+                basis = approval_hash if field == 'approval_status' else digest
+                _history(conn, 'edition', field, None, value, doc_id=doc.id, version=doc.version, basis=basis, index_version_id=index_id)
         _query(conn, 'INSERT INTO recon.index_version_doc(index_version_id,doc_id,version,file_hash) VALUES (:index_id,:id,:version,:hash)', index_id=index_id, id=doc.id, version=doc.version, hash=digest)
-        if old and old['approval_status'] != 'approved':
+        if old and old['approval_status'] not in ('approved', 'withdrawn'):
             continue
         access = _query(conn, 'SELECT access_scope FROM recon.access_current WHERE doc_id=:id AND version=:version', id=doc.id, version=doc.version).scalar_one_or_none()
         if access is None:
@@ -290,11 +377,11 @@ def _phase_b(conn, root, rules_path, snapshot, before_commit=None):
 
 def _sync_relations(conn, derived, rules_path, digest, index_id):
     wanted = {(doc.doc_id, item) for doc in derived for item in doc.items}
-    existing = _query(conn, "SELECT * FROM recon.doc_relation WHERE relation_kind='derived_from' AND approval_source_kind='repo_rules_file'").mappings().all()
+    existing = _query(conn, "SELECT * FROM recon.doc_relation WHERE relation_kind='derived_from' AND to_item_id IS NOT NULL").mappings().all()
     existing_map = {(row['from_doc_id'], row['to_item_id']): row for row in existing}
     for key in sorted(wanted | set(existing_map)):
         row = existing_map.get(key)
-        status = 'approved' if key in wanted else 'revoked'
+        status = 'approved' if key in wanted else 'withdrawn'
         if row is None:
             relation_id = _query(conn, '''INSERT INTO recon.doc_relation
                 (from_doc_id,to_item_id,relation_kind,approval_status,approval_source_kind,approval_source_path,approval_source_hash,origin_path,origin_hash)
@@ -302,6 +389,10 @@ def _sync_relations(conn, derived, rules_path, digest, index_id):
                 doc=key[0], item=key[1], path=(Path('rules') / rules_path.name).as_posix(), hash=digest).scalar_one()
             _history(conn, 'relation', 'approval_status', None, status, relation_id=relation_id, basis=digest, index_version_id=index_id)
         else:
+            if row['approval_status'] not in ('approved', 'withdrawn'):
+                continue
+            if row['approval_status'] == status and row['origin_hash'] == digest and row['approval_source_hash'] == digest:
+                continue
             _query(conn, '''UPDATE recon.doc_relation SET approval_status=:status,origin_hash=:hash,
                 approval_source_hash=:hash WHERE relation_id=:id''', status=status, hash=digest, id=row['relation_id'])
             if row['approval_status'] != status:
@@ -322,9 +413,24 @@ def _acquire_lock(conn, timeout=60):
         raise
 
 
-def import_knowledge(engine, root: Path, rules_path: Path, *, allow_replay: bool = False, before_commit=None, lock_timeout=60):
+
+def _mark_failed(conn, error):
+    try:
+        with conn.begin():
+            _phase_a(conn, None, root_failed=True)
+    except Exception as sync_error:
+        if isinstance(error, (KmsImportError, KnowledgePolicyError, ObservationAmbiguous, DbError)):
+            failure = error
+        elif is_dbapi_error(error):
+            failure = classify_error(error)
+        else:
+            failure = KmsImportError('kms_import_failed')
+        raise failure from sync_error
+
+def import_knowledge(engine, root: Path, rules_path: Path, *, trusted_root: Path, allow_replay: bool = False, before_commit=None, lock_timeout=60):
     """Serialize one import; Phase A commits restrictions before Phase B can expand access."""
-    root, rules_path = Path(root).absolute(), Path(rules_path).absolute()
+    root, rules_path, trusted_root = Path(root).absolute(), Path(rules_path).absolute(), Path(trusted_root).absolute()
+    approval_path = trusted_root / 'rules' / 'kms_approved_editions.yaml'
     with engine.connect() as conn:
         _acquire_lock(conn, timeout=lock_timeout)
         failed = True
@@ -339,31 +445,39 @@ def import_knowledge(engine, root: Path, rules_path: Path, *, allow_replay: bool
             if version != '0001_kms_schema':
                 raise KmsImportError('kms_schema_not_ready')
             try:
+                for path in (root, rules_path, approval_path):
+                    _check_trusted_path(path, trusted_root)
+                approved, approval_hash = _read_approval_list(approval_path)
                 snapshot = _snapshot(root, rules_path, allow_replay)
+                docs, failures, duplicates, derived, rules_hash, _, error, hashes = snapshot
+                mismatches = {key for key, entry in docs.items()
+                              if key in approved and approved[key] != content_hash(entry[0])}
+                if mismatches:
+                    duplicates.update(mismatches)
+                    error = KmsImportError('kms_approval_mismatch')
+                manifest = file_hash(json.dumps({'files': sorted(hashes.items()), 'rules_hash': rules_hash,
+                                                 'approval_hash': approval_hash}, sort_keys=True,
+                                                ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+                snapshot = (docs, failures, duplicates, derived, rules_hash, manifest, error, hashes,
+                            approved, approval_hash, approval_path, trusted_root)
             except (OSError, RuntimeError, ValueError, KnowledgeError, KmsImportError) as error:
-                with conn.begin():
-                    _phase_a(conn, None, root_failed=True)
-                if isinstance(error, KmsImportError) and error.code == 'kms_unapproved_source':
-                    raise
-                raise KmsImportError('kms_access_unverifiable') from None
+                if not (isinstance(error, KmsImportError) and error.code in (
+                        'kms_unapproved_source', 'kms_invalid_knowledge', 'kms_approval_list_invalid')):
+                    error = KmsImportError('kms_access_unverifiable')
+                _mark_failed(conn, error)
+                raise error from None
             try:
                 with conn.begin():
                     _phase_a(conn, snapshot)
             except Exception as phase_error:
-                try:
-                    with conn.begin():
-                        _phase_a(conn, None, root_failed=True)
-                except Exception as sync_error:
-                    if isinstance(phase_error, (KmsImportError, KnowledgePolicyError, ObservationAmbiguous, DbError)):
-                        failure = phase_error
-                    elif is_dbapi_error(phase_error):
-                        failure = classify_error(phase_error)
-                    else:
-                        failure = KmsImportError('kms_import_failed')
-                    raise failure from sync_error
+                _mark_failed(conn, phase_error)
                 raise
-            with conn.begin():
-                result = _phase_b(conn, root, rules_path, snapshot, before_commit)
+            try:
+                with conn.begin():
+                    result = _phase_b(conn, root, rules_path, snapshot, before_commit)
+            except Exception as phase_error:
+                _mark_failed(conn, phase_error)
+                raise
             failed = False
             return result
         except (KmsImportError, KnowledgePolicyError, ObservationAmbiguous, DbError):
@@ -409,11 +523,12 @@ def reconstruct_at(engine, as_of: datetime):
                     editions.setdefault(key, {})[row['field']] = value
                 elif row['subject'] == 'relation':
                     relations.setdefault(row['relation_id'], {})[row['field']] = row['new_value']
+            verified = _query(conn, 'SELECT status FROM recon.access_sync_state WHERE id=1').scalar_one_or_none() == 'verified'
             access = {(r['doc_id'],r['version']):r['access_scope'] for r in
-                      _query(conn, 'SELECT doc_id,version,access_scope FROM recon.access_current').mappings()}
+                      _query(conn, 'SELECT doc_id,version,access_scope FROM recon.access_current').mappings()} if verified else {}
             for key, fields in editions.items():
                 fields['access_scope'] = access.get(key)
-            return {'editions': editions, 'relations': relations}
+            return {'editions': editions, 'relations': relations, 'access_verified': verified}
 
 
 def consistency(engine):

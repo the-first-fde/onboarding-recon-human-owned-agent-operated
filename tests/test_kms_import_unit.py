@@ -170,7 +170,9 @@ def _patch_import(monkeypatch, *, phase_error=None, sync_error=None, unlock_erro
         if not root_failed and phase_error:
             raise phase_error
     monkeypatch.setattr(kms, '_query', query)
-    monkeypatch.setattr(kms, '_snapshot', lambda *args: object())
+    monkeypatch.setattr(kms, '_check_trusted_path', lambda *args: None)
+    monkeypatch.setattr(kms, '_read_approval_list', lambda *args: ({}, 'a'*64))
+    monkeypatch.setattr(kms, '_snapshot', lambda *args: ({}, {}, set(), (), 'a'*64, 'b'*64, None, {}))
     monkeypatch.setattr(kms, '_phase_a', phase_a)
     monkeypatch.setattr(kms, '_phase_b', lambda *args: True)
     return kms
@@ -183,7 +185,7 @@ def test_cleanup_failure_preserves_original_and_closes_connection(monkeypatch, c
     kms = _patch_import(monkeypatch, phase_error=failure,
                         unlock_error=RuntimeError('private unlock failure') if cleanup == 'unlock' else None)
     with pytest.raises(KmsImportError) as caught:
-        kms.import_knowledge(_FakeEngine(conn), Path('synthetic'), Path('rules.yaml'))
+        kms.import_knowledge(_FakeEngine(conn), Path('synthetic'), Path('rules.yaml'), trusted_root=Path('.'))
     assert caught.value is failure and caught.value.code == 'kms_input_changed'
     assert conn.invalidated
 
@@ -192,7 +194,7 @@ def test_cleanup_failure_without_original_is_fixed_code(monkeypatch):
     conn = _FakeConnection()
     kms = _patch_import(monkeypatch, unlock_error=RuntimeError('private unlock failure'))
     with pytest.raises(KmsImportError) as caught:
-        kms.import_knowledge(_FakeEngine(conn), Path('synthetic'), Path('rules.yaml'))
+        kms.import_knowledge(_FakeEngine(conn), Path('synthetic'), Path('rules.yaml'), trusted_root=Path('.'))
     assert caught.value.code == 'kms_import_failed' and conn.invalidated
 
 
@@ -201,7 +203,7 @@ def test_phase_a_failed_state_failure_is_chained(monkeypatch):
     failed_state = RuntimeError('failed state write')
     kms = _patch_import(monkeypatch, phase_error=original, sync_error=failed_state)
     with pytest.raises(KmsImportError) as caught:
-        kms.import_knowledge(_FakeEngine(_FakeConnection()), Path('synthetic'), Path('rules.yaml'))
+        kms.import_knowledge(_FakeEngine(_FakeConnection()), Path('synthetic'), Path('rules.yaml'), trusted_root=Path('.'))
     assert caught.value is original and caught.value.code == 'kms_input_changed'
     assert caught.value.__context__ is failed_state
 
@@ -211,7 +213,7 @@ def test_failed_state_failure_preserves_fixed_code_for_unexpected_phase_error(mo
     failed_state = RuntimeError('failed state write')
     kms = _patch_import(monkeypatch, phase_error=original, sync_error=failed_state)
     with pytest.raises(KmsImportError) as caught:
-        kms.import_knowledge(_FakeEngine(_FakeConnection()), Path('synthetic'), Path('rules.yaml'))
+        kms.import_knowledge(_FakeEngine(_FakeConnection()), Path('synthetic'), Path('rules.yaml'), trusted_root=Path('.'))
     assert caught.value.code == 'kms_import_failed'
     assert caught.value.__context__ is failed_state
     assert failed_state.__context__ is original
@@ -230,7 +232,7 @@ def test_unlock_returning_false_is_cleanup_failure(monkeypatch):
         return query(connection, statement, **kwargs)
     monkeypatch.setattr(kms, '_query', failed_unlock)
     with pytest.raises(KmsImportError, match='^kms_import_failed$'):
-        kms.import_knowledge(_FakeEngine(conn), Path('synthetic'), Path('rules.yaml'))
+        kms.import_knowledge(_FakeEngine(conn), Path('synthetic'), Path('rules.yaml'), trusted_root=Path('.'))
     assert conn.invalidated
 
 
@@ -244,7 +246,7 @@ def test_unapproved_root_preserves_code_and_marks_sync_failed(monkeypatch):
     monkeypatch.setattr(kms, '_snapshot', snapshot)
     monkeypatch.setattr(kms, '_phase_a', phase_a)
     with pytest.raises(KmsImportError) as caught:
-        kms.import_knowledge(_FakeEngine(_FakeConnection()), Path('data/ground_truth'), Path('rules.yaml'))
+        kms.import_knowledge(_FakeEngine(_FakeConnection()), Path('data/ground_truth'), Path('rules.yaml'), trusted_root=Path('.'))
     assert caught.value.code == 'kms_unapproved_source'
     assert failed_states == [True]
 
@@ -341,7 +343,7 @@ def test_review_v1_v2_phase_a_denies_unapproved_and_bad_path(monkeypatch):
     monkeypatch.setattr(kms, '_query', query)
     monkeypatch.setattr(kms, '_history', lambda *args, **kwargs: None)
     entry = (SimpleNamespace(access_scope='llm_allowed'), 'moved.md', 'b'*64)
-    snapshot = ({('x','v1'):entry, ('y','v1'):entry}, {'bad.md':True}, set(), (), '', 'a'*64, None, {})
+    snapshot = ({('x','v1'):entry, ('y','v1'):entry}, {'bad.md':True}, set(), (), '', 'a'*64, None, {}, {('x','v1'):'a'*64, ('y','v1'):'a'*64}, 'b'*64, Path('approved.yaml'))
     kms._phase_a(object(), snapshot)
     deleted = {params['id'] for sql, params in calls if sql.startswith('DELETE FROM recon.access_current')}
     assert deleted == {'x', 'y'}
@@ -353,6 +355,7 @@ def test_review_v6_reconstruction_reads_one_read_only_snapshot(monkeypatch):
     calls = []
     class Result:
         def mappings(self): return []
+        def scalar_one_or_none(self): return 'verified'
     class Connection:
         def __enter__(self): return self
         def __exit__(self, *args): pass
@@ -379,6 +382,7 @@ def test_review_v3_period_update_is_atomic_and_history_is_per_field(monkeypatch)
     class Result:
         def __init__(self, value=None): self.value = value
         def mappings(self): return self
+        def __iter__(self): return iter(())
         def first(self): return self.value
         def scalar_one(self): return 1
         def scalar_one_or_none(self): return 'llm_allowed'
@@ -391,7 +395,7 @@ def test_review_v3_period_update_is_atomic_and_history_is_per_field(monkeypatch)
     monkeypatch.setattr(kms, '_history', lambda conn, subject, field, *args, **kwargs: histories.append(field))
     monkeypatch.setattr(kms, '_sync_relations', lambda *args: None)
     monkeypatch.setattr(kms, '_verify_snapshot', lambda *args: None)
-    snapshot = ({('synthetic','v1'):(doc, 'synthetic.md', 'a'*64)}, {}, set(), (), 'b'*64, 'c'*64, None, {})
+    snapshot = ({('synthetic','v1'):(doc, 'synthetic.md', 'a'*64)}, {}, set(), (), 'b'*64, 'c'*64, None, {}, {('synthetic','v1'):kms.content_hash(doc)}, 'd'*64, Path('approved.yaml'))
     assert kms._phase_b(object(), Path('synthetic'), Path('rules.yaml'), snapshot)
     period_updates = [sql for sql, _ in statements if sql.startswith('UPDATE recon.knowledge_doc SET effective_')]
     assert len(period_updates) == 1
@@ -411,6 +415,7 @@ def test_review_v1_phase_b_never_reapproves_or_restores_access(monkeypatch):
     class Result:
         def __init__(self, value=None): self.value = value
         def mappings(self): return self
+        def __iter__(self): return iter(())
         def first(self): return self.value
         def scalar_one(self): return 1
     def query(conn, sql, **params):
@@ -420,7 +425,7 @@ def test_review_v1_phase_b_never_reapproves_or_restores_access(monkeypatch):
     monkeypatch.setattr(kms, '_history', lambda *args, **kwargs: None)
     monkeypatch.setattr(kms, '_sync_relations', lambda *args: None)
     monkeypatch.setattr(kms, '_verify_snapshot', lambda *args: None)
-    snapshot = ({('synthetic','v1'):(doc, 'synthetic.md', 'a'*64)}, {}, set(), (), 'b'*64, 'c'*64, None, {})
+    snapshot = ({('synthetic','v1'):(doc, 'synthetic.md', 'a'*64)}, {}, set(), (), 'b'*64, 'c'*64, None, {}, {('synthetic','v1'):kms.content_hash(doc)}, 'd'*64, Path('approved.yaml'))
     assert kms._phase_b(object(), Path('synthetic'), Path('rules.yaml'), snapshot)
     assert not any("SET approval_status='approved'" in sql for sql in statements)
     assert not any('recon.access_current' in sql for sql in statements)
@@ -439,3 +444,55 @@ def test_review_v11_consistency_cli_classifies_dbapi(monkeypatch, capsys):
     assert cli.main() == 3
     captured = capsys.readouterr()
     assert captured.out == '' and captured.err == 'DbAuthError\n'
+
+
+def test_s1_phase_b_failure_marks_sync_failed_and_keeps_code(monkeypatch):
+    original = KmsImportError('kms_input_changed')
+    kms = _patch_import(monkeypatch)
+    states = []
+    def phase_a(conn, snapshot, *, root_failed=False): states.append(root_failed)
+    def phase_b(*args): raise original
+    monkeypatch.setattr(kms, '_phase_a', phase_a)
+    monkeypatch.setattr(kms, '_phase_b', phase_b)
+    with pytest.raises(KmsImportError) as caught:
+        kms.import_knowledge(_FakeEngine(_FakeConnection()), Path('synthetic'), Path('rules.yaml'), trusted_root=Path('.'))
+    assert caught.value is original and states == [False, True]
+
+
+def test_s1_phase_b_failed_marker_failure_keeps_code_and_context(monkeypatch):
+    original = KmsImportError('kms_input_changed')
+    marker_error = RuntimeError('marker failure')
+    kms = _patch_import(monkeypatch, sync_error=marker_error)
+    monkeypatch.setattr(kms, '_phase_b', lambda *args: (_ for _ in ()).throw(original))
+    with pytest.raises(KmsImportError) as caught:
+        kms.import_knowledge(_FakeEngine(_FakeConnection()), Path('synthetic'), Path('rules.yaml'), trusted_root=Path('.'))
+    assert caught.value is original and caught.value.__context__ is marker_error
+
+
+def test_s3_invalid_approval_list_marker_failure_keeps_error(monkeypatch):
+    original = KmsImportError('kms_approval_list_invalid')
+    marker_error = RuntimeError('marker failure')
+    kms = _patch_import(monkeypatch, sync_error=marker_error)
+    monkeypatch.setattr(kms, '_read_approval_list', lambda *args: (_ for _ in ()).throw(original))
+    with pytest.raises(KmsImportError) as caught:
+        kms.import_knowledge(_FakeEngine(_FakeConnection()), Path('synthetic'), Path('rules.yaml'), trusted_root=Path('.'))
+    assert caught.value is original and caught.value.__context__ is marker_error
+
+
+def test_s3_approval_mismatch_marks_edition_for_phase_a_restriction(monkeypatch):
+    kms = _patch_import(monkeypatch)
+    doc = parse_knowledge_bytes(Path('synthetic.md'), knowledge_bytes())
+    snapshot = ({('synthetic', 'v1'): (doc, 'synthetic.md', 'a'*64)}, {}, set(), (), 'b'*64, 'c'*64, None, {})
+    monkeypatch.setattr(kms, '_snapshot', lambda *args: snapshot)
+    monkeypatch.setattr(kms, '_read_approval_list', lambda *args: ({('synthetic', 'v1'): 'f'*64}, 'd'*64))
+    phase_a = []
+    def restrict(conn, value, *, root_failed=False):
+        phase_a.append((value, root_failed))
+    def phase_b(conn, root, rules, value, hook):
+        raise value[6]
+    monkeypatch.setattr(kms, '_phase_a', restrict)
+    monkeypatch.setattr(kms, '_phase_b', phase_b)
+    with pytest.raises(KmsImportError, match='^kms_approval_mismatch$'):
+        kms.import_knowledge(_FakeEngine(_FakeConnection()), Path('synthetic'), Path('rules.yaml'), trusted_root=Path('.'))
+    assert ('synthetic', 'v1') in phase_a[0][0][2]
+    assert phase_a[1][1] is True

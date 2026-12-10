@@ -1,0 +1,21 @@
+# 파일 KMS 승인 판 목록 (E11-02 #18, docs/12 12-3).
+# 여기 든 (doc_id, version, content_hash) 판만 DB 색인에서 approved 로 적재된다. 목록 변경은 PR 리뷰로 승인한다.
+# content_hash 는 recon.kms_db.content_hash (id · kind · title · source · version · item_ids · 정규화 본문의 정규 JSON sha256).
+# 본문 · 개인정보 · 로컬 절대 경로는 넣지 않는다. 생성 스크립트가 자동으로 고치지 않는다.
+# 초기 목록: 2026-12-11 데이터팩 파일 KMS(data/knowledge) 5판.
+editions:
+  - doc_id: ai-security-guide
+    version: "2026-11-18"
+    content_hash: 2343f6bc05afe9dac1b077af31b7ca2b5b2de86aba557bda3d46964262ce6463
+  - doc_id: ga-procedure
+    version: "2026-08-27"
+    content_hash: 213e57e29c19e1f9adc0a760ebffc80a57b2571c51391b7a6f9c0d74393d6e51
+  - doc_id: onboarding-checklist
+    version: v3
+    content_hash: 756c969b0434b84e70dc9bebc8a3e4f741175e9b1fd8def8bc88af4f2a9ae275
+  - doc_id: onboarding-checklist
+    version: v3.1
+    content_hash: fdfce971a0a90731c3d68d96d171799f6bdc3d764a378bbcbacfeee7942a52ef
+  - doc_id: onboarding-checklist
+    version: v3.2
+    content_hash: cec58853eb32718a0887bfeac680b7bd16192ae7a8901f903d100d8356424e33

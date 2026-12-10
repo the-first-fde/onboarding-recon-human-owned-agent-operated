@@ -10,8 +10,8 @@ depends_on = None
 ITEM_ID_PATTERN = r"^ON-(0[1-9]|[1-9][0-9]{1,3})$"
 ITEM_ID_CHECK = f"item_id ~ '{ITEM_ID_PATTERN}'"
 _HASH = "'^[0-9a-f]{64}$'"
-_STATUS = "'approved','pending','rejected','revoked'"
-_SOURCE = "'kms_file_policy','repo_rules_file'"
+_STATUS = "'approved','pending','rejected','revoked','withdrawn'"
+_SOURCE = "'kms_file_policy','repo_rules_file','repo_approval_list'"
 
 
 def upgrade():
@@ -38,6 +38,13 @@ def upgrade():
         approval_source_hash text NOT NULL CHECK (approval_source_hash ~ {_HASH}),
         PRIMARY KEY (doc_id, version), CHECK (effective_to IS NULL OR effective_to > effective_from))""")
     op.execute('CREATE INDEX knowledge_doc_effective ON recon.knowledge_doc (doc_id, effective_from)')
+    op.execute(f"""CREATE TABLE recon.knowledge_pending (
+        doc_id text NOT NULL, version text NOT NULL,
+        content_hash text NOT NULL CHECK (content_hash ~ {_HASH}),
+        file_hash text NOT NULL CHECK (file_hash ~ {_HASH}), kms_path text NOT NULL,
+        first_seen_at timestamptz NOT NULL DEFAULT now(),
+        last_seen_index_version_id bigint REFERENCES recon.index_version(index_version_id),
+        PRIMARY KEY (doc_id, version))""")
     op.execute(f"""CREATE TABLE recon.knowledge_doc_item (
         doc_id text NOT NULL, version text NOT NULL, item_id text NOT NULL CHECK ({ITEM_ID_CHECK}),
         item_no integer GENERATED ALWAYS AS (substring(item_id FROM 4)::integer) STORED,
@@ -116,7 +123,7 @@ def upgrade():
 
 def downgrade():
     for table in ('access_sync_state', 'knowledge_history', 'doc_relation', 'access_current',
-                  'index_version_doc', 'knowledge_doc_item', 'knowledge_doc', 'index_version'):
+                  'index_version_doc', 'knowledge_doc_item', 'knowledge_pending', 'knowledge_doc', 'index_version'):
         op.execute(f'DROP TABLE recon.{table}')
     for function in ('protect_knowledge_doc', 'reject_immutable', 'history_recorded_at'):
         op.execute(f'DROP FUNCTION recon.{function}()')

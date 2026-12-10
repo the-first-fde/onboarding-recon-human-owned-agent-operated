@@ -270,14 +270,14 @@ alembic upgrade head        # 저장소 루트. 접속은 RECON_DATABASE_URL (re
 alembic current             # 버전 표 recon.alembic_version
 ```
 
-- 리비전 `0001_kms_schema` 은 `recon` 스키마에 다음 표를 만든다: `index_version` · `knowledge_doc` · `knowledge_doc_item` · `index_version_doc` · `access_current` · `doc_relation` · `knowledge_history` · `access_sync_state`
+- 리비전 `0001_kms_schema` 은 `recon` 스키마에 다음 표를 만든다: `index_version` · `knowledge_doc` · `knowledge_pending` · `knowledge_doc_item` · `index_version_doc` · `access_current` · `doc_relation` · `knowledge_history` · `access_sync_state`
 - 지금은 앱 역할이 마이그레이션도 실행한다. 소유 역할과 실행 역할을 나누는 일은 #68 이 맡고, **운영 DB 검색 · 쓰기와 외부 배포의 전제 조건**이다
 - `downgrade base` 는 이 리비전이 만든 표 · 함수만 지운다. 이력도 함께 사라지므로 개발 · 테스트 DB 에서만 쓴다
 
 ### 12-2. import
 
 ```bash
-python scripts/kms_import.py                               # data/knowledge · rules/derived_docs.yaml 고정
+python scripts/kms_import.py                               # data/knowledge · rules/derived_docs.yaml · rules/kms_approved_editions.yaml 고정, 신뢰 경계는 저장소 루트
 python scripts/kms_import.py --allow-replay-assumptions    # 리플레이 가정 판(observed_kind=replay_assumption)까지 허용
 python scripts/kms_consistency.py                          # 표별 행 수 · digest, 활성 색인 판, 권한 동기화 상태, 시퀀스 (원문 없음)
 ```
@@ -288,29 +288,42 @@ python scripts/kms_consistency.py                          # 표별 행 수 · d
 
 | 코드 | 뜻 | 조치 |
 |---|---|---|
-| `kms_invalid_knowledge` | 파일 형식 · 같은 판 중복 · 심링크 · 허용 경로 밖 | 파일을 고친다 (`scripts/build_knowledge.py` 검사) |
+| `kms_invalid_knowledge` | 파일 형식 · 같은 판 중복 · 저장소 루트부터 입력까지 경로 중 심링크 · junction · 저장소 밖 | 파일을 고친다 (`scripts/build_knowledge.py` 검사) |
 | `kms_edition_conflict` | 이미 들어간 판(`id` · `version`)의 내용이 다르다 | 판을 올린다. 기존 판 내용은 바꿀 수 없다 |
 | `kms_observation_immutable` | 이미 들어간 판의 관측 시각 · 근거가 다르다 | 관측 칸은 바꿀 수 없다. 원인을 확인한다 |
 | `kms_unapproved_source` | 승인 출처(파일 KMS · 저장소 규칙 파일) 밖 | 승인 출처로만 넣는다 |
 | `kms_schema_not_ready` | 마이그레이션 안 됨 · 리비전 다름 | 12-1 |
 | `kms_input_changed` | 실행 중 입력 파일이 바뀜 | 다시 실행 |
+| `kms_approval_list_invalid` | 승인 목록(`rules/kms_approved_editions.yaml`)이 없거나 형식 · 해시 · 중복 오류. `access_sync_state=failed` | 목록을 고친다 (PR 리뷰) |
+| `kms_approval_mismatch` | 목록에 있는 판의 파일 내용 해시가 목록과 다름. 그 판 권한 제외 | 판을 올리거나 목록을 고친다 (PR 리뷰) |
 | `kms_lock_timeout` | 다른 import 가 잠금을 오래 잡고 있음 (대기 상한 초과) | 다른 실행이 끝났는지 확인하고 다시 실행 |
 | `kms_access_unverifiable` | KMS 폴더를 읽을 수 없어 권한을 확인하지 못함. `access_sync_state=failed` | 폴더 · 권한 확인 뒤 다시 실행 |
 | `kms_import_failed` | 그 밖의 실패 | 다시 실행. 반복되면 사람이 확인 |
 
 **두 단계 실행 (권한 제한 먼저)**
 
-1. Phase A — 권한 제한만 따로 커밋한다: 사라졌거나 읽을 수 없는 판(읽지 못한 파일은 DB 에 기록된 위치 `kms_path` 로 판을 찾는다)과 승인 상태가 `approved` 가 아닌 판은 `access_current` 에서 빼고, `llm_allowed` → `code_only` 로 낮아진 판은 낮춘다. 이어서 `access_sync_state` 를 `verified` 로 쓴다
+1. Phase A — 권한 제한만 따로 커밋한다(목록에서 빠진 판의 `withdrawn` 전환 포함): 사라졌거나 읽을 수 없는 판(읽지 못한 파일은 DB 에 기록된 위치 `kms_path` 로 판을 찾는다)과 승인 상태가 `approved` 가 아닌 판은 `access_current` 에서 빼고, `llm_allowed` → `code_only` 로 낮아진 판은 낮춘다. 이어서 `access_sync_state` 를 `verified` 로 쓴다
 2. Phase B — 색인 · 권한 확대 · 관계 · 활성 판 교체를 한 트랜잭션으로 커밋한다
 
-Phase B 가 실패해 롤백돼도 Phase A 에서 막은 권한은 되살아나지 않는다. import 는 이미 들어간 판의 승인 상태를 바꾸지 않고, `approved` 가 아닌 판에는 권한을 주지 않는다(승인 · 재승인은 #27). 파일 위치만 바뀐 판(`kms_path`)은 같은 판으로 보고 위치와 이력만 갱신한다.
+Phase B 가 실패해 롤백돼도 Phase A 에서 막은 권한은 되살아나지 않는다. Phase A 를 커밋한 뒤 Phase B 가 실패하면(입력 변경 포함) `access_sync_state` 를 `failed` 로 바꿔 다음 성공 전까지 검색을 막는다. 재구성 함수도 이 상태에서는 권한을 돌려주지 않는다. import 는 이미 들어간 판의 승인 상태를 바꾸지 않고, `approved` 가 아닌 판에는 권한을 주지 않는다(승인 · 재승인은 #27). 파일 위치만 바뀐 판(`kms_path`)은 같은 판으로 보고 위치와 이력만 갱신한다.
 
 ### 12-3. #24 검색 · #27 승인이 지킬 계약
 
 - **#24 검색**은 다음 순서를 지킨다. ① `access_sync_state.status = 'verified'` 가 아니면 검색하지 않는다(fail-closed) ② `access_current` 와 inner join 한다. 행이 없는 판은 결과에 넣지 않는다 ③ `observed_at <= as_of` ④ 판정용 질의에서만 `effective_from/to` 를 적용한다. 색인 판 구성(`index_version_doc`)에는 승인되지 않은 판도 들어 있으므로, 구성원이라는 사실만으로 검색 대상으로 보지 않는다. `llm_allowed` 가 아닌 판은 LLM 입력에 넣지 않는다
+- **관측 판정은 SQL 시각 비교 하나로 끝나지 않는다.** DB 는 관측 4칸(`observed_at` · `observed_basis` · `observed_precision` · `observed_kind`)을 보존할 뿐이고, 판정 규칙은 런타임 `recon.knowledge.is_observable` · `KnowledgeBase.observable` 과 같아야 한다. #24 는 같은 규칙을 그대로 재사용하거나 같은 결과를 내는지 테스트로 묶는다:
+  - `observed_kind='replay_assumption'` 판은 호출자가 명시적으로 허용할 때만 쓴다(`allow_replay`, 기본 거부 `replay_assumption_not_allowed`). `observed` 판은 `observed_precision='second'` 만 유효하다
+  - 정밀도별 판정: `second` 는 `observed_at <= as_of`, `day` 는 KST 날짜 비교(`kst_date(observed_at) <= kst_date(as_of)`), `month` 는 KST 기준 같은 달이면 **판정 불가 `ObservationAmbiguous`(fail-closed)**, 이전 달이면 안 보임, 다음 달 이후면 보임. 날짜만 있는 기준 시점은 KST 그날 0시로 본다. 날짜 경계는 `recon.clock.kst_date` · `daily_cutoff` 를 쓴다
+  - 미관측 후속 판에 의한 `effective_to` 노출 방지: 아직 관측되지 않은 다음 판의 시작일로 끝난 `effective_to` 는 숨기고, 관측된 다음 판의 시작일(없으면 열림)로 되돌린다(`KnowledgeBase.observable` 과 같은 결과)
+  - 권한은 과거 시점이어도 현재 값(`access_current`)을 쓰고, `access_sync_state` 가 `verified` 가 아니면 쓰지 않는다
 - #24 는 ① 을 빼먹으면 권한 확인에 실패한 상태에서도 `access_current` 를 쓰게 된다. 이 확인이 없으면 검색이 거부되는지를 #24 의 테스트로 둔다 (이번 PR 에는 `access_sync_state` 를 읽는 소비자가 없다)
 - 과거 시점을 재구성해도 권한은 **항상 현재 값**을 쓴다(`recon.kms_db.reconstruct_at`). `as_of` 는 시간대가 있는 시각만 받고, `recorded_at <= as_of` 인 이력을 `(recorded_at, history_id)` 순으로 적용한다. 첫 기록 전 시점은 「기록 없음」이다. DB 기록 시각 이전 상태를 추정하지 않는다. `recorded_at` 은 그 import 트랜잭션의 **시작 시각**이라, import 가 도는 동안의 시각으로 재구성하면 커밋 뒤에 결과가 달라질 수 있다. 결과가 고정되는 것은 현재 활성 판의 `activated_at` 이전 시각뿐이다
-- **#27 승인**: `approval_status` 의 `pending` · `rejected` · `revoked` 값과 사람 승인 기록은 #27 이 쓴다. 지금 import 는 파일 KMS 판(`kms_file_policy`, ADR-007 결정 3)과 저장소 규칙 파일 관계(`repo_rules_file`)만 `approved` 로 넣는다. 형식 검증 통과는 승인 근거가 아니다. 승인 상태 · `access_scope` · `observed_kind` 는 서로에서 파생하지 않는다
+- **승인 근거 (2026-12-11 결정, PR #69 리뷰 R3 · R4)**
+  - 파일 KMS 판의 승인 근거는 저장소 승인 목록 `rules/kms_approved_editions.yaml` 의 `(doc_id, version, content_hash)` 다. 목록 변경은 PR 리뷰로 승인하고, KMS 생성 스크립트는 목록을 고치지 않는다. 본문 · 개인정보 · 로컬 경로는 넣지 않는다
+  - 목록에 있고 해시가 같은 판만 `knowledge_doc` 에 `approved`(근거 `repo_approval_list` · 목록 경로 · 목록 파일 해시)로 들어간다. 목록 파일 해시는 `manifest_digest` 에도 들어간다
+  - 목록에 없는 파일 판은 `knowledge_doc` 에 넣지 않고 `knowledge_pending` 에 최소 메타데이터(식별자 · 해시 · 위치)만 둔다. 본문 · 제목은 저장하지 않으며 검색 · 임베딩 · LLM 입력 · 판정 근거로 쓰지 않는다. 승인됐다가 목록에서 빠진 판도 다시 승인될 때까지 여기에 함께 보인다
+  - 판 상태: 목록에서 빠진 `approved` 판은 `withdrawn`(권한 제외), 목록에 다시 들어오면 `withdrawn` 인 판만 `approved`. `pending` · `rejected` · `revoked` 는 사람(#27) 전용이라 import 가 바꾸지 않는다
+  - 관계 상태: 규칙 파일(`rules/derived_docs.yaml`)에서 빠진 `approved` 관계는 `withdrawn`, 다시 들어오면 `withdrawn` 인 관계만 `approved`. 새 관계는 규칙 파일 PR 리뷰를 근거로 `approved`. `pending` · `rejected` · `revoked` 관계는 상태 · 출처 모두 import 가 바꾸지 않는다. 모든 전환은 이력에 남고, 같은 입력의 반복 import 는 이력을 만들지 않는다
+- **#27 승인**: `approval_status` 의 `pending` · `rejected` · `revoked` 값과 사람 승인 기록은 #27 이 쓴다. 지금 import 는 승인 목록에 있는 판(`repo_approval_list`)과 저장소 규칙 파일 관계(`repo_rules_file`)만 `approved` 로 넣고, `withdrawn` 만 시스템이 쓴다. 형식 검증 통과는 승인 근거가 아니다. 승인 상태 · `access_scope` · `observed_kind` 는 서로에서 파생하지 않는다
 
 ### 12-4. 이력 보호와 복구
 
@@ -324,5 +337,4 @@ Phase B 가 실패해 롤백돼도 Phase A 에서 막은 권한은 되살아나�
 ### 12-5. 남은 위험
 
 - Phase A 뒤 `access_sync_state='failed'` 기록마저 실패하면(DB 연결 끊김 등) 이전 `verified` 가 남는다. 이때 CLI 는 실패 코드로 끝나므로, 실패한 import 뒤에는 성공할 때까지 #24 검색을 쓰지 않는다
-- Phase A 커밋 뒤 Phase B 사이에 파일 권한이 다시 낮아지면 Phase B 는 `kms_input_changed` 로 멈추고, 낮아진 권한은 다음 import 에서 반영된다. 실패한 import 뒤에는 다시 실행한다
 - 앱 역할이 테이블 소유자라 SQL 을 직접 실행하면 트리거를 지우거나 끌 수 있고, `alembic downgrade` 는 추가 전용 이력까지 표째로 지운다. 역할 분리(#68) 전까지는 운영 데이터에 쓰지 않는다

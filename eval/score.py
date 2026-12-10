@@ -127,13 +127,13 @@ def score(status: StatusFile, truth: dict[str, dict], labels: dict[str, set[str]
                 date_misses.append(f"{item_id} (정답 {row['completed_on']} · 판정 {got})")
     false_positives = [f"{item.item_id} ← {e.ref} ({e.role}, 라벨 {' · '.join(sorted(labels.get(e.ref, ()))) or '없음'})"
                        for item in case.items for e in item.evidence
-                       if e.grade == "B" and item.item_id not in labels.get(e.ref, set())]
+                       if item.item_id in DATAPACK_ITEM_IDS and e.grade == "B" and item.item_id not in labels.get(e.ref, set())]
     result = ScoreFile(
         as_of=status.as_of,
         m1=M1(auto=Count(match=m1_auto, total=len(auto_ids)), all=Count(match=m1_all, total=len(truth))),
         m2=m2,
         m3={i: lead_days(items.get(i)) for i in M3_ITEMS},
-        m4={"item_days": sum(i.days_wrong for i in case.items)},
+        m4={"item_days": sum(i.days_wrong for i in case.items if i.item_id in DATAPACK_ITEM_IDS)},
         m5={"false_positive": len(false_positives)},
         wrong=wrong,
     )

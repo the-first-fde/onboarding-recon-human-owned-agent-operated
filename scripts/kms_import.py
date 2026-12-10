@@ -25,7 +25,7 @@ def main(argv=None):
     try:
         args = parser.parse_args(argv)
         engine = create_engine(load_settings())
-        changed = import_knowledge(engine, ROOT / 'data' / 'knowledge', ROOT / 'rules' / 'derived_docs.yaml', allow_replay=args.allow_replay_assumptions)
+        changed = import_knowledge(engine, ROOT / 'data' / 'knowledge', ROOT / 'rules' / 'derived_docs.yaml', trusted_root=ROOT, allow_replay=args.allow_replay_assumptions)
         print('imported' if changed else 'unchanged')
         return 0
     except (KmsImportError, KnowledgePolicyError, ObservationAmbiguous) as error:

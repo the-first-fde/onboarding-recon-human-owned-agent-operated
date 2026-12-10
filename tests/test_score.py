@@ -206,3 +206,27 @@ def test_read_truth_needs_56_unique_rows(tmp_path):
     path.write_text(",".join(FIELDS) + "\nON-01,a,인사,,,완료,,\n", encoding="utf-8")
     with pytest.raises(ValueError, match="56개"):
         sc.read_truth(path)
+
+
+def test_s5_new_items_do_not_change_any_baseline_metric(status):
+    from recon.output import CaseStatus, ItemStatus
+    original = status.cases[0]
+    base = next(item for item in original.items if any(e.grade == 'B' for e in item.evidence))
+    additions = []
+    for item_id in ('ON-57', 'ON-100'):
+        data = base.model_dump()
+        data['item_id'] = item_id
+        data['days_wrong'] = 7
+        data['mismatch'] = ['체크 제안']
+        data['history'] = [{'date': date(2026, 9, 3), 'status': data['status'],
+                            'mismatch': ['체크 제안'], 'checked': data['checkbox']['checked']}]
+        additions.append(ItemStatus.model_validate(data))
+    items = original.items + additions
+    extended = original.model_copy(update={'items': items, 'summary': CaseStatus.summarize(items)})
+    extended = CaseStatus.model_validate(extended.model_dump())
+    extra_status = status.model_copy(update={'cases': [extended]})
+    truth = _truth_from(status)
+    labels = _labels_from(status)
+    baseline = sc.score(status, truth, labels, _auto(status)).score
+    actual = sc.score(extra_status, truth, labels, _auto(status)).score
+    assert actual.model_dump() == baseline.model_dump()
