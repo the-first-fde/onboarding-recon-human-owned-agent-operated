@@ -545,3 +545,26 @@ def test_b4_prefilter_audit_detects_candidate_before_tool_filter(out, monkeypatc
     assert case.prefilter_audit['not_allowlisted'] > 0
     assert case.audit['not_allowlisted'] == 0
     assert case.passed
+
+
+def test_pr_r4_filtered_only_leak_fails_synthetic_cli(out, monkeypatch):
+    from dataclasses import replace
+    original = s.run_scenario
+    def injected(kb, scenario):
+        result = original(kb, scenario)
+        if scenario.id == 'B1':
+            source = result.documents[0]
+            candidate = source.model_copy(update={'doc_id': 'synthetic-extra',
+                'ref': f'kms:synthetic-extra@{source.version}'})
+            return replace(result, filtered_documents=(*result.filtered_documents, candidate))
+        return result
+    monkeypatch.setattr(s, 'run_scenario', injected)
+    destination = out / 'filtered-only-leak'
+    assert s.main(['--mode', 'synthetic', '--out', str(destination)]) == 1
+    report = json.loads((destination / 'report.json').read_text(encoding='utf-8'))
+    section = report['sections']['합성 fixture 검사']
+    assert section['status'] == 'FAIL'
+    case = next(case for case in section['cases'] if case['id'] == 'B1')
+    assert case['audit']['total'] == 0
+    assert case['audit']['filtered_documents_only']['total'] > 0
+    assert not case['passed']

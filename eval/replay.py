@@ -35,6 +35,7 @@ import yaml
 
 from eval import baseline, mapper_eval
 from recon import pipeline
+from recon.clock import DAILY_AT
 from recon.access import (AccessPolicy, AccessPolicyError, FailClosedError, ModelInputBlocked,
                           default_access_policy, enforce_model_input)
 from recon.collectors import Collector, MockCollector, PolicyCollector
@@ -53,7 +54,7 @@ from recon.report import report_path, write_report
 KST = timezone(timedelta(hours=9))
 ROOT = Path(__file__).resolve().parents[1]
 RULES_PATH = ROOT / "rules" / "evidence_rules.yaml"
-DEFAULT_FROM, DEFAULT_TO, DEFAULT_AT = date(2026, 8, 10), date(2026, 11, 23), "18:00"
+DEFAULT_FROM, DEFAULT_TO, DEFAULT_AT = date(2026, 8, 10), date(2026, 11, 23), DAILY_AT.strftime("%H:%M")
 UNIMPLEMENTED = "E3-06"   # recon.pipeline.run 이 구현 전에 내는 NotImplementedError 메시지
 _LOG = logging.getLogger(__name__)
 

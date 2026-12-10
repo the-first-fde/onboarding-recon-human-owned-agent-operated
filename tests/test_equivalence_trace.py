@@ -113,3 +113,32 @@ def test_silent_receiver_cannot_pass_on_mode(checkout_out, monkeypatch):
     report = trace.compare_trace(checkout_out / 'silent', loopback=False)
     assert report['status'] == 'different'
     assert report['real_langsmith'] == 'not_run'
+
+
+def test_e1509_trace_cli_observation_ambiguity_is_fail_closed(checkout_out, monkeypatch, capsys):
+    from recon.snapshot import ObservationAmbiguous
+    destination = checkout_out / 'ambiguity'
+    destination.mkdir(parents=True)
+    previous = {'report.json': b'previous json\n', 'report.md': b'previous markdown\n'}
+    for name, content in previous.items():
+        (destination / name).write_bytes(content)
+    def ambiguous(*args, **kwargs):
+        raise ObservationAmbiguous()
+    monkeypatch.setattr(trace, 'compare_trace', ambiguous)
+    assert eq.main(['--step', 'trace', '--out', str(destination)]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == '' and captured.err == 'observation_ambiguous\n'
+    assert all((destination / name).read_bytes() == content for name, content in previous.items())
+
+
+def test_e1509_trace_cli_policy_error_creates_no_report(checkout_out, monkeypatch, capsys):
+    from recon.access import KnowledgePolicyError
+    def refused(*args, **kwargs):
+        raise KnowledgePolicyError('replay_assumption_not_allowed')
+    monkeypatch.setattr(trace, 'compare_trace', refused)
+    destination = checkout_out / 'policy'
+    assert eq.main(['--step', 'trace', '--out', str(destination)]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == '' and captured.err == 'replay_assumption_not_allowed\n'
+    assert not (destination / 'report.json').exists()
+    assert not (destination / 'report.md').exists()

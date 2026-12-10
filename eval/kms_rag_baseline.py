@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime
 import hashlib
 import json
 import os
@@ -14,10 +14,12 @@ import sys
 import tempfile
 
 from eval import equivalence
-from eval.equivalence import _atomic_text, build_synthetic_snapshots, mcp_fixture, output_path
+from eval.equivalence import _atomic_text, _observed_versions, build_synthetic_snapshots, mcp_fixture, output_path
 from eval.retrieval_eval import KS, RetrievedRun, audit_candidates, score_recall
 from recon.judge import KST
-from recon.knowledge import KnowledgeBase, KnowledgeDoc, KnowledgeError, KnowledgePolicyError, load_knowledge
+from recon.clock import daily_cutoff
+from recon.access import FailClosedError
+from recon.knowledge import KnowledgeBase, KnowledgeDoc, KnowledgeError, load_knowledge
 from recon.notion import AllowEntry, Allowlist, load_allowlist
 from recon.notion_live import LiveRunError, Observation, fold, load_observations
 from recon.notion_normalize import NotionFetch, NotionReadError, to_knowledge_text, write_snapshot
@@ -214,12 +216,12 @@ class SearchResult:
 
 def run_scenario(kb: KnowledgeBase, scenario: Scenario) -> SearchResult:
     kwargs = dict(as_of=scenario.as_of, purpose='llm', top_k=max(KS),
-                  observed_as_of=datetime.combine(scenario.as_of, time.max, KST))
+                  observed_as_of=daily_cutoff(scenario.as_of))
     docs = retrieve(kb, scenario.query, **kwargs)
     paragraphs = (retrieve_paragraphs(kb, scenario.query, **kwargs)
                   if scenario.query.item_ids or scenario.query.keywords else None)
     filtered = retrieve(kb, scenario.query, as_of=scenario.as_of, purpose='llm', top_k=max(1, len(kb.docs)),
-                        observed_as_of=datetime.combine(scenario.as_of, time.max, KST))
+                        observed_as_of=daily_cutoff(scenario.as_of))
     return SearchResult(scenario, docs, paragraphs, filtered)
 
 
@@ -282,20 +284,51 @@ def score(results, labels) -> dict:
 
 
 def boundary_audit(results, reference_kb: KnowledgeBase, allow) -> dict:
+    """Audit document/paragraph candidates and filtered-only candidates separately.
+
+    Each block has its own candidate denominator and total; do not add the blocks.
+    A boundary passes only when both totals are zero.
+    """
     counts = dict(code_only=0, invalid_version=0, future=0, answer_marker=0, not_allowlisted=0)
+    filtered_counts = dict.fromkeys(counts, 0)
     details = []
     reference = {(d.id, d.version): d for d in reference_kb.docs}
+    filtered_denominator = 0
     for result in results:
         candidates = (*result.documents, *(result.paragraphs or ()))
-        shared = audit_candidates(candidates, reference_kb, result.scenario.as_of)
-        row = {k: getattr(shared, k) for k in ('code_only', 'invalid_version', 'answer_marker')}
-        row['future'] = sum((d := reference.get((c.doc_id, c.version))) is not None and d.effective_from > result.scenario.as_of for c in candidates)
-        row['not_allowlisted'] = sum(c.doc_id not in allow for c in candidates)
+        visible = reference_kb.observable(daily_cutoff(result.scenario.as_of))
+
+        def audit(candidates):
+            observed = audit_candidates(candidates, visible, result.scenario.as_of)
+            security = audit_candidates(candidates, reference_kb, result.scenario.as_of)
+            return {
+                'code_only': security.code_only,
+                'invalid_version': observed.invalid_version,
+                'future': sum((d := reference.get((c.doc_id, c.version))) is not None
+                              and d.effective_from > result.scenario.as_of for c in candidates),
+                'answer_marker': security.answer_marker,
+                'not_allowlisted': sum(c.doc_id not in allow for c in candidates),
+            }
+
+        row = audit(candidates)
         for key, value in row.items():
             counts[key] += value
         details.append({'scenario': result.scenario.id, **row})
+        document_keys = {(c.doc_id, c.version, c.ref, c.source) for c in result.documents}
+        filtered = tuple(c for c in result.filtered_documents
+                         if (c.doc_id, c.version, c.ref, c.source) not in document_keys)
+        filtered_denominator += len(filtered)
+        for key, value in audit(filtered).items():
+            filtered_counts[key] += value
+    filtered_summary = filtered_counts | {'total': sum(filtered_counts.values()),
+                                          'candidate_denominator': filtered_denominator}
     return counts | {'total': sum(counts.values()), 'scenarios': details,
-                     'candidate_denominator': sum(len(r.documents) + len(r.paragraphs or ()) for r in results)}
+                     'candidate_denominator': sum(len(r.documents) + len(r.paragraphs or ()) for r in results),
+                     'filtered_documents_only': filtered_summary}
+
+
+def boundary_passed(audit: dict) -> bool:
+    return audit['total'] == 0 and audit['filtered_documents_only']['total'] == 0
 
 
 def source_divergence(data: KnowledgeBase, notion: KnowledgeBase, *, notion_results, allow) -> dict:
@@ -333,12 +366,15 @@ def source_divergence(data: KnowledgeBase, notion: KnowledgeBase, *, notion_resu
                               'D': av, 'N': nv})
     reclassified = []
     for run in notion_results:
+        data_visible = data.observable(daily_cutoff(run.scenario.as_of))
+        notion_visible = notion.observable(daily_cutoff(run.scenario.as_of))
+        visible_docs = {(d.id, d.version): d for d in data_visible.docs}
         for candidate in (*run.documents, *(run.paragraphs or ())):
-            old = audit_candidates((candidate,), data, run.scenario.as_of)
-            own = audit_candidates((candidate,), notion, run.scenario.as_of)
+            old = audit_candidates((candidate,), data_visible, run.scenario.as_of)
+            own = audit_candidates((candidate,), notion_visible, run.scenario.as_of)
             if not old.invalid_version or own.total or candidate.doc_id not in allow:
                 continue
-            d = d_docs.get((candidate.doc_id, candidate.version))
+            d = visible_docs.get((candidate.doc_id, candidate.version))
             reason = ('missing_in_data' if d is None else 'expired_in_data'
                       if d.effective_to is not None and d.effective_to <= run.scenario.as_of else 'not_effective_in_data')
             reclassified.append({'scenario': run.scenario.id, **_candidate_view(candidate),
@@ -502,9 +538,7 @@ def _synthetic(kb: KnowledgeBase, work: Path):
     root = work / 'synthetic'
     for at in SCHEDULE:
         texts = {}
-        for d in kb.docs:
-            if not (d.effective_from <= at.date() and (d.effective_to is None or at.date() < d.effective_to)):
-                continue
+        for d in _observed_versions(kb, at, active_only=True).docs:
             entry = AllowEntry(doc_id=d.id, kind=d.kind, page_id='00000000-0000-0000-0000-000000000001')
             for route, doc in (('raw', d), ('adjusted', d.model_copy(update={'body': strip_build_comment(d.body)}))):
                 try:
@@ -551,6 +585,7 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, epilog=(
         'Exit codes: 0 comparison equal; 1 comparison different or boundary violation; '
         '2 input error. Diagnostic results never constitute equivalence evidence.'))
+    parser.add_argument('--allow-replay-assumptions', action='store_true')
     parser.add_argument('--side', choices=('syn', 'live'), required=True)
     parser.add_argument('--snapshots', type=Path)
     parser.add_argument('--via', choices=('mcp', 'snapshot'), default='mcp')
@@ -579,7 +614,7 @@ def main(argv=None) -> int:
         digest = lock_labels(labels_path)  # Fixed before any retrieval.
         labels = json.loads(labels_path.read_text(encoding='utf-8'))['scenarios']
         validate_labels(labels)
-        data = load_knowledge(knowledge)
+        data = load_knowledge(knowledge, allow_replay=args.allow_replay_assumptions)
         if not knowledge_files or not data.docs:
             raise ValueError('missing_knowledge')
         destination.mkdir(parents=True, exist_ok=True)
@@ -590,7 +625,7 @@ def main(argv=None) -> int:
             if args.side == 'syn':
                 if args.via == 'snapshot':
                     snapshot_root = work / 'synthetic'
-                    build_synthetic_snapshots(knowledge, snapshot_root, SCHEDULE, via='snapshot')
+                    build_synthetic_snapshots(knowledge, snapshot_root, SCHEDULE, via='snapshot', allow_replay=data.allow_replay)
                     observations = load_observations(snapshot_root)
                     notion = fold(observations)
                 else:
@@ -600,7 +635,7 @@ def main(argv=None) -> int:
                     raise ValueError('missing_snapshots')
                 notion, observations = _live(args.snapshots, work)
             allowed = LIVE_DOC_IDS if args.side == 'live' else frozenset(d.id for d in data.docs)
-            reference = KnowledgeBase(tuple(d for d in data.docs if d.id in allowed))
+            reference = KnowledgeBase(tuple(d for d in data.docs if d.id in allowed), allow_replay=data.allow_replay)
             kms = compare_kms(reference, notion, doc_ids=allowed, data_root=data_root)
             scenarios = [s for s in SCENARIOS if args.side == 'syn' or s.id != 'R2']
             runs = {side: [run_scenario(k, s) for s in scenarios] for side, k in (('D', reference), ('N', notion))}
@@ -612,7 +647,8 @@ def main(argv=None) -> int:
                            scenario=s, link_losses=link_losses) for s in scenarios}
             verify_labels(labels_path, digest)
             failed = bool(invalid or any(r['status'] == 'invalid_knowledge' for r in raw)
-                          or kms['status'] != 'equal' or any(differences.values()) or any(v['total'] for v in boundary.values()))
+                          or kms['status'] != 'equal' or any(differences.values())
+                          or any(not boundary_passed(v) for v in boundary.values()))
             payload = {'header': report_header(knowledge=data, labels_hash=digest, observations=observations,
                                                live_checkout=live_checkout),
                        'side': args.side, 'via': args.via if args.side == 'syn' else None,
@@ -634,7 +670,7 @@ def main(argv=None) -> int:
                        'AC13': 'unverified', 'network_calls': 0,
                        'R2_live': 'N/A (current snapshot only)' if args.side == 'live' else None}
             write_report(destination, payload)
-    except KnowledgePolicyError as error:
+    except FailClosedError as error:
         print(error.code, file=sys.stderr)
         return 2
     except (KnowledgeError, LiveRunError, NotionReadError):

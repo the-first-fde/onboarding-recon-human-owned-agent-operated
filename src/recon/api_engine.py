@@ -8,7 +8,7 @@ import sys
 from copy import deepcopy
 import re
 from dataclasses import replace
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from threading import Lock, RLock, Thread
 
@@ -17,6 +17,7 @@ import yaml
 from eval import baseline
 from eval.replay import CachedMapClient, DEFAULT_FROM, DEFAULT_TO, days
 from recon import pipeline
+from recon.clock import DAILY_AT, daily_cutoff
 from recon.access import AccessPolicy, FailClosedError, load_access_policy
 from recon.collectors import MockCollector
 from recon.snapshot import CollectionReport, SourceOutcome, CollectionFailed, ObservationAmbiguous, require_collection
@@ -31,7 +32,7 @@ from recon.proposals import build_freshness, knowledge_version
 from recon.reflection import DEFAULT_DECISIONS, load_decisions
 
 ROOT = Path(__file__).resolve().parents[2]
-HEALTH_AT = time(18)
+HEALTH_AT = DAILY_AT
 INPUT_FOLDERS = ('mock_notion', 'mock_normal_notion')
 RUNNERS = {name: (name, INPUT_FOLDERS) for name in ('pipeline', 'baseline')}
 
@@ -310,7 +311,7 @@ class ApiEngine:
         statuses = {}
         prev, memo = None, {}
         for day in days(DEFAULT_FROM, DEFAULT_TO):
-            as_of = datetime.combine(day, time(18), tzinfo=KST)
+            as_of = daily_cutoff(day)
             require_collection(collector, as_of, policy)
             if RUNNERS[runner][0] == 'baseline':
                 current = baseline.run(collector, rules, as_of, prev=prev)
@@ -570,7 +571,7 @@ class ApiEngine:
             pass
         try:
             standard['knowledge_version'] = knowledge_version(
-                self._knowledge().observable(datetime.combine(DEFAULT_TO, HEALTH_AT, KST)), DEFAULT_TO)
+                self._knowledge().observable(daily_cutoff(DEFAULT_TO)), DEFAULT_TO)
         except KnowledgePolicyError as error:
             log_failure(error, 'pipeline', 'metadata')
         except Exception:

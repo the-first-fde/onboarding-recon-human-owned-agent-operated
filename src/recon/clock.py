@@ -5,9 +5,17 @@
 """
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 KST = timezone(timedelta(hours=9))
+DAILY_AT = time(18)
+
+
+def daily_cutoff(day: date) -> datetime:
+    """Return the KST daily cutoff for a date; reject datetime values."""
+    if type(day) is not date:
+        raise TypeError("date required")
+    return datetime.combine(day, DAILY_AT, KST)
 
 
 def kst_date(ts: datetime) -> date:

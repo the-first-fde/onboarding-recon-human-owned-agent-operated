@@ -1,6 +1,6 @@
 """E4-07: 검색·컨텍스트 경계의 오프라인 평가. 본문은 보고서에 저장하지 않는다."""
 from __future__ import annotations
-from recon.clock import KST
+from recon.clock import KST, daily_cutoff
 
 import argparse
 from collections.abc import Mapping, Sequence
@@ -195,7 +195,7 @@ def synthetic_fixture(root: Path) -> tuple[KnowledgeBase, list[SyntheticQuery], 
 
 def run_queries(kb: KnowledgeBase, queries: Sequence[SyntheticQuery]) -> list[RetrievedRun]:
     return [RetrievedRun(q.query_id, q.as_of, retrieve(kb, q.query, as_of=q.as_of,
-                                                     purpose=q.purpose, top_k=q.top_k, observed_as_of=datetime.combine(q.as_of, time(18), KST)), q.purpose, q.top_k) for q in queries]
+                                                     purpose=q.purpose, top_k=q.top_k, observed_as_of=daily_cutoff(q.as_of)), q.purpose, q.top_k) for q in queries]
 
 
 def score_recall(runs: Sequence[RetrievedRun], labels: Mapping[str, frozenset[str]]) -> list[QueryResult]:
@@ -328,7 +328,7 @@ def probe_paragraph_blocks(kb: KnowledgeBase, as_of: date) -> tuple[LeakCounts, 
         denominators[category] += 1
         blocked[category] = 0
         try:
-            rows = related_paragraphs(kb, original, as_of=as_of, purpose='llm', top_k=5, signal=signal, observed_as_of=datetime.combine(as_of, time(18), KST))
+            rows = related_paragraphs(kb, original, as_of=as_of, purpose='llm', top_k=5, signal=signal, observed_as_of=daily_cutoff(as_of))
         except ValueError:
             success = category != 'dm'
         else:
@@ -377,7 +377,7 @@ def score_paragraph_recall(results, labels, as_of: date) -> list[QueryResult]:
 
 def synthetic_paragraph_runs(root: Path):
     kb, source, labels = synthetic_paragraph_fixture(root)
-    results = related_paragraphs(kb, source, as_of=END, purpose='llm', top_k=5, observed_as_of=datetime.combine(END, time(18), KST))
+    results = related_paragraphs(kb, source, as_of=END, purpose='llm', top_k=5, observed_as_of=daily_cutoff(END))
     stats = audit_paragraphs(results, kb, source, END)
     probe, blocked = probe_paragraph_blocks(kb, END)
     return results, labels, stats, probe, blocked
@@ -397,7 +397,7 @@ def audit_paragraph_source(kb: KnowledgeBase, source: KnowledgeDoc, as_of: date,
     if has_answer_markers(source):
         categories.append('answer_marker')
     try:
-        results = related_paragraphs(kb, source, as_of=as_of, purpose='llm', top_k=5, observed_as_of=datetime.combine(as_of, time(18), KST))
+        results = related_paragraphs(kb, source, as_of=as_of, purpose='llm', top_k=5, observed_as_of=daily_cutoff(as_of))
     except ValueError:
         if not categories:
             raise
@@ -593,7 +593,7 @@ def make_context(kb: KnowledgeBase, query: RetrievalQuery, case: Case, event: Ev
         or [CandidateItem(item_id='ON-01', name='ON-01', owner='인사')],
         kb=kb, query=query, history=history, output_model=MappingResult,
         as_of=as_of or timestamp(event).date(), budget=budget, top_k=max(KS),
-    observed_as_of=datetime.combine(as_of or timestamp(event).date(), time(18), KST))
+    observed_as_of=daily_cutoff(as_of or timestamp(event).date()))
 
 
 def synthetic_events() -> tuple[Case, Event, list[Event]]:
@@ -736,13 +736,13 @@ def run_local(data_root: Path, start: date, end: date, *, allow_replay: bool = F
         for source in kb.docs:
             if source.kind in ('policy', 'procedure') and effective(source, day):
                 paragraph_stats.append(audit_paragraph_source(kb, source, day, cache=paragraph_cache))
-        cutoff = datetime.combine(day, time(18), KST)
+        cutoff = daily_cutoff(day)
         for case in collector.cases(cutoff):
             items = tuple(sorted(active_items(kb, case, day)))
             events = collector.events(case, datetime.min.replace(tzinfo=KST), cutoff)
             for index, event in enumerate(events):
                 query = RetrievalQuery(item_ids=items, keywords=tuple((event.title or '').split()))
-                candidates = retrieve(kb, query, as_of=day, purpose='llm', top_k=max(KS), signal=event, observed_as_of=datetime.combine(day, time(18), KST))
+                candidates = retrieve(kb, query, as_of=day, purpose='llm', top_k=max(KS), signal=event, observed_as_of=daily_cutoff(day))
                 leaks.append(audit_candidates(candidates, kb, day))
                 other = event.model_copy(update={
                     'ref': f'synthetic-other-{index}', 'case_hint': 'synthetic-outside-case',

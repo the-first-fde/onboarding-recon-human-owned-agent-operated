@@ -20,7 +20,7 @@ import tempfile
 import yaml
 
 from eval import equivalence
-from eval.kms_rag_baseline import Scenario, boundary_audit, run_scenario
+from eval.kms_rag_baseline import Scenario, boundary_audit, boundary_passed, run_scenario
 from eval.retrieval_eval import KS
 from recon.access import KnowledgePolicyError, require_mcp_context_exception
 from recon.judge import KST
@@ -314,7 +314,7 @@ def boundary_cases(snapshots: Path, allow) -> list[CaseResult]:
                                  purpose='llm', top_k=QUERY_TOP_K)
             unguarded = tuple(f'{doc.doc_id}@{doc.version}' for doc in raw)
 
-        cases.append(CaseResult(sid, day.isoformat(), refs, audit, refs == expected and audit['total'] == 0,
+        cases.append(CaseResult(sid, day.isoformat(), refs, audit, refs == expected and boundary_passed(audit),
                                 excluded, len(observations) - len(eligible), unguarded,
                                 ('발견' if unguarded else '미발견') if sid == 'B5' else 'N/A', prefilter_audit))
     return cases
