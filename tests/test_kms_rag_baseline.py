@@ -1052,3 +1052,10 @@ def test_pr_r3_cli_fails_on_filtered_only_violation(out, tmp_path, monkeypatch):
     assert report['boundary']['D']['total'] == 0
     assert report['boundary']['D']['filtered_documents_only']['invalid_version'] == len(b.SCENARIOS)
     assert report['exit_code'] == 1
+
+
+@pytest.mark.parametrize(('top', 'filtered', 'expected'), [
+    (0, 0, True), (1, 0, False), (0, 1, False), (1, 1, False),
+])
+def test_pr_r4_boundary_passed_requires_both_totals_zero(top, filtered, expected):
+    assert b.boundary_passed({'total': top, 'filtered_documents_only': {'total': filtered}}) is expected

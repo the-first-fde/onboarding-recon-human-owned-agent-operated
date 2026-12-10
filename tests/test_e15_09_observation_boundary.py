@@ -258,3 +258,16 @@ def test_pr_r3_filtered_excludes_documents_only_not_paragraphs():
     assert result['invalid_version'] == result['candidate_denominator'] == 1
     assert result['filtered_documents_only']['invalid_version'] == 1
     assert result['filtered_documents_only']['candidate_denominator'] == 1
+
+
+@pytest.mark.parametrize('attribute', ['ref', 'source'])
+def test_pr_r5_same_edition_different_marked_candidate_is_audited(attribute):
+    doc = document('v1', '2026-01-01T00:00:00+09:00')
+    clean = _injected_candidate(doc)
+    value = clean.ref + '#labels.jsonl' if attribute == 'ref' else 'synthetic/labels.jsonl'
+    marked = clean.model_copy(update={attribute: value})
+    audit = _audit_injected(doc, documents=(clean,), filtered=(marked,))
+    assert audit['total'] == 0 and audit['candidate_denominator'] == 1
+    assert audit['filtered_documents_only']['answer_marker'] == 1
+    assert audit['filtered_documents_only']['candidate_denominator'] == 1
+    assert audit['filtered_documents_only']['total'] == 1

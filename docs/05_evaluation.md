@@ -129,6 +129,18 @@ python -m eval.freshness_score              # 마지막 날 freshness.json 채�
 
 **공통 시간 계약 (E15-09).** 런타임과 평가는 같은 기준으로 지식을 본다. 일 단위 실행 기준 시각은 `recon.clock` 의 `daily_cutoff(day)`(그날 18:00 KST) 한 곳에서 만든다. 명시적으로 받은 시각과 실제 Notion 관측 시각은 그대로 쓴다. 평가 경로(`eval/equivalence.py` · `eval/kms_rag_baseline.py` 와 합성 스냅샷)는 먼저 `KnowledgeBase.observable(기준 시각)` 으로 그 시각에 관측 가능한 판을 고른 뒤, 그 안에서 업무상 적용 기간 `[effective_from, effective_to)` 을 본다. 적용일이 과거여도 아직 관측되지 않은 판은 평가 입력에 넣지 않는다. 아직 관측되지 않은 다음 판의 적용일로 현재 판의 적용 기간을 닫지도 않는다. 관측 모호(`observation_ambiguous`)와 정책 거부는 허용으로 바꾸지 않는다. 두 평가 CLI 는 이때 고정 코드만 출력하고 exit 2 로 끝나며 보고서를 쓰지 않는다. `eval.kms_rag_baseline` 도 이 옵션(`--allow-replay-assumptions`)을 명시해야 데이터팩 지식을 읽는다.
 
+**검색 경계 감사 블록 (E15-09, `eval.kms_rag_baseline.boundary_audit`).** 감사 결과는 두 블록으로 나뉜다. 같은 계약을 `eval.kms_rag_baseline` 과 `eval.kms_security_page` 가 함께 쓴다.
+
+- **기존 블록** (상위 `code_only` · `invalid_version` · `future` · `answer_marker` · `not_allowlisted` · `total` · `candidate_denominator`)
+  - 대상: 문서 후보와 문단 후보
+  - 분모: 그 후보 수
+- **`filtered_documents_only` 블록** (같은 키)
+  - 대상: 전체 필터링 결과 중 같은 시나리오의 문서 후보와 감사상 같은 후보(문서 · 판 · 참조 · 출처가 모두 같은 후보)를 뺀 나머지
+  - 분모: 그 후보 수
+- **판정 기준:** `invalid_version` 은 그 시각에 관측 가능한 판 집합으로, `code_only` 와 `answer_marker` 는 전체 원본 판 집합으로 판정한다.
+- **합산 금지:** 두 블록의 `total` 과 분모는 서로 합산하지 않는다.
+- **합격 조건:** 두 블록의 `total` 이 모두 0 이어야 합격이다. 판정은 공용 helper 로 한다.
+
 `--allow-replay-assumptions`: 데이터팩 지식(`data/knowledge`)의 관측 시각은 공개 근거로 재구성한 일 · 월 정밀도 리플레이 가정이라(docs/02 6-1), 리플레이는 이 옵션을 명시해야 지식을 읽는다. 없으면 지식 로드를 거부한다. 실제 관측(Notion 스냅샷) 판이 섞인 지식에는 켤 수 없다.
 
 결과는 판정기별 폴더 `out/replay/<runner>/` 에 날짜별 `status.json` 과 `manifest.json` · `bundle.json` 으로 남고(형식: 07), 뷰어(`streamlit run ui/app.py`)가 읽는다. 판정기는 명시적으로 고른다: 기본은 엔진 `recon.pipeline.run` 이고, 엔진이 구현 전이면 기준선으로 바꾸지 않고 멈춘다. **채점 · 제출 수치는 전체 기간(08-10 ~ 11-23) 실행 결과만 쓴다.** 부분 기간 실행은 첫날을 이전 결과 없이 시작해 이력 · 누적 불일치 일수가 달라지므로 개발 · 디버깅용이다. 기준선은 「체크박스가 체크되면 완료, 아니면 예정」만 하므로 README 의 「체크리스트 알림」과 같은 시각이고, 엔진 결과와의 차이가 M4 다. 채점 표는 `out/score.md` 로 나온다. v1 에서는 제출용 수치를 `submission/`(v1 레포, README 「v1 이력 문서」)로 옮겼다.

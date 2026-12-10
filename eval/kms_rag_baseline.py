@@ -284,6 +284,11 @@ def score(results, labels) -> dict:
 
 
 def boundary_audit(results, reference_kb: KnowledgeBase, allow) -> dict:
+    """Audit document/paragraph candidates and filtered-only candidates separately.
+
+    Each block has its own candidate denominator and total; do not add the blocks.
+    A boundary passes only when both totals are zero.
+    """
     counts = dict(code_only=0, invalid_version=0, future=0, answer_marker=0, not_allowlisted=0)
     filtered_counts = dict.fromkeys(counts, 0)
     details = []
@@ -309,8 +314,9 @@ def boundary_audit(results, reference_kb: KnowledgeBase, allow) -> dict:
         for key, value in row.items():
             counts[key] += value
         details.append({'scenario': result.scenario.id, **row})
-        document_keys = {(c.doc_id, c.version) for c in result.documents}
-        filtered = tuple(c for c in result.filtered_documents if (c.doc_id, c.version) not in document_keys)
+        document_keys = {(c.doc_id, c.version, c.ref, c.source) for c in result.documents}
+        filtered = tuple(c for c in result.filtered_documents
+                         if (c.doc_id, c.version, c.ref, c.source) not in document_keys)
         filtered_denominator += len(filtered)
         for key, value in audit(filtered).items():
             filtered_counts[key] += value
@@ -319,6 +325,10 @@ def boundary_audit(results, reference_kb: KnowledgeBase, allow) -> dict:
     return counts | {'total': sum(counts.values()), 'scenarios': details,
                      'candidate_denominator': sum(len(r.documents) + len(r.paragraphs or ()) for r in results),
                      'filtered_documents_only': filtered_summary}
+
+
+def boundary_passed(audit: dict) -> bool:
+    return audit['total'] == 0 and audit['filtered_documents_only']['total'] == 0
 
 
 def source_divergence(data: KnowledgeBase, notion: KnowledgeBase, *, notion_results, allow) -> dict:
@@ -638,7 +648,7 @@ def main(argv=None) -> int:
             verify_labels(labels_path, digest)
             failed = bool(invalid or any(r['status'] == 'invalid_knowledge' for r in raw)
                           or kms['status'] != 'equal' or any(differences.values())
-                          or any(v['total'] or v['filtered_documents_only']['total'] for v in boundary.values()))
+                          or any(not boundary_passed(v) for v in boundary.values()))
             payload = {'header': report_header(knowledge=data, labels_hash=digest, observations=observations,
                                                live_checkout=live_checkout),
                        'side': args.side, 'via': args.via if args.side == 'syn' else None,
