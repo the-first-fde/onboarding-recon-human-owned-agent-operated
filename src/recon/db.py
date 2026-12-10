@@ -3,20 +3,30 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from ipaddress import ip_address
 import math
 import os
 import re
-from typing import TYPE_CHECKING
+import socket
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 if TYPE_CHECKING:
-    from sqlalchemy.engine import Engine
+    from psycopg import Connection
+    from sqlalchemy.engine import Connection as SAConnection, Dialect, Engine
+    from sqlalchemy.pool import ConnectionPoolEntry
 
 EXPECTED_PG_MAJOR = 18
 EXPECTED_VECTOR_VERSION = "0.8.7"
 APP_SCHEMA = "recon"
 CONNECTION_OPTIONS = f"-c timezone=UTC -c search_path={APP_SCHEMA},public"
 _DB_INSTALL = 'Database dependencies are missing; run pip install -e ".[db]"'
+SCHEMA_PRIVILEGES_SQL = """SELECT current_schema(),
+    has_schema_privilege(schema_oid, 'USAGE'), has_schema_privilege(schema_oid, 'CREATE')
+    FROM (SELECT to_regnamespace(%s)::oid AS schema_oid) AS app
+    WHERE schema_oid IS NOT NULL"""
+VECTOR_ROUND_TRIP_SQL = """SELECT v::text, v <-> '[0,1,0]'::vector, v <=> '[0,1,0]'::vector
+    FROM recon_health_vector"""
 
 
 class DbError(Exception):
@@ -42,6 +52,33 @@ class DbExtensionError(DbError):
 def _reject_libpq_overrides(env: Mapping[str, str]) -> None:
     if any(env.get(key) for key in ("PGHOST", "PGHOSTADDR", "PGSERVICE", "PGSERVICEFILE", "PGOPTIONS")):
         raise DbConfigError("libpq host or service overrides are not allowed")
+
+
+def _is_loopback(address: str) -> bool:
+    try:
+        return ip_address(address).is_loopback
+    except ValueError:
+        return False
+
+
+def _resolve_loopback(host: str, port: int) -> str:
+    if host != "localhost":
+        return host
+    try:
+        answers = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        answers = []
+    addresses = [answer[4][0] for answer in answers]
+    if not addresses or not all(map(_is_loopback, addresses)):
+        raise DbConfigError("localhost must resolve only to loopback addresses")
+    # Prefer the IPv4 loopback used by the default local port binding.
+    return next((address for address in addresses if address == "127.0.0.1"), addresses[0])
+
+
+def _require_loopback_peer(connection: Connection) -> None:
+    if not _is_loopback(connection.info.hostaddr):
+        connection.close()
+        raise DbConfigError("Database connection did not reach a loopback address")
 
 
 class _SecretConninfo(str):
@@ -87,13 +124,21 @@ class DbSettings:
         return {"host": parsed.hostname, "port": parsed.port, "user": unquote(parsed.username),
                 "password": unquote(parsed.password), "dbname": unquote(parsed.path[1:])}
 
+    def _local_connection_parameters(self) -> dict[str, str | int]:
+        _reject_libpq_overrides(os.environ)
+        params = self.connection_parameters()
+        params["hostaddr"] = _resolve_loopback(str(params["host"]), int(params["port"]))
+        params["options"] = CONNECTION_OPTIONS
+        return params
+
     def psycopg_conninfo(self) -> str:
         """Return libpq conninfo including the required session options."""
+        params = self._local_connection_parameters()
         try:
             from psycopg.conninfo import make_conninfo
         except ImportError:
             raise DbConfigError(_DB_INSTALL) from None
-        return _SecretConninfo(make_conninfo(**self.connection_parameters(), options=CONNECTION_OPTIONS))
+        return _SecretConninfo(make_conninfo(**params))
 
 
 def load_settings(environ: Mapping[str, str] | None = None) -> DbSettings:
@@ -106,11 +151,33 @@ def load_settings(environ: Mapping[str, str] | None = None) -> DbSettings:
     return DbSettings(url)
 
 
+def connect_psycopg(settings: DbSettings, *, dbname: str | None = None,
+                    autocommit: bool = False) -> Connection:
+    """Open and verify a local psycopg connection."""
+    params = settings._local_connection_parameters()
+    if dbname is not None:
+        params["dbname"] = dbname
+    try:
+        import psycopg
+    except ImportError:
+        raise DbConfigError(_DB_INSTALL) from None
+    failure = None
+    try:
+        connection = psycopg.connect(**params, autocommit=autocommit)
+    except psycopg.Error as exc:
+        failure = classify_error(exc)
+    if failure is not None:
+        raise failure
+    _require_loopback_peer(connection)
+    return connection
+
+
 def create_engine(settings: DbSettings) -> Engine:
     """Create a lazy SQLAlchemy engine with safe logging and local options."""
     _reject_libpq_overrides(os.environ)
     try:
         from sqlalchemy import create_engine as sqlalchemy_create_engine
+        from sqlalchemy import event
         from sqlalchemy.engine import URL
     except ImportError:
         raise DbConfigError(_DB_INSTALL) from None
@@ -118,10 +185,31 @@ def create_engine(settings: DbSettings) -> Engine:
     url = URL.create("postgresql+psycopg", username=p["user"], password=p["password"],
                      host=p["host"], port=p["port"], database=p["dbname"])
     try:
-        return sqlalchemy_create_engine(url, echo=False, hide_parameters=True,
-                                        connect_args={"options": CONNECTION_OPTIONS})
+        engine = sqlalchemy_create_engine(url, echo=False, hide_parameters=True)
     except ImportError:
         raise DbConfigError(_DB_INSTALL) from None
+
+    password = p["password"]
+
+    @event.listens_for(engine, "do_connect")
+    def connect(dialect: Dialect, _record: ConnectionPoolEntry,
+                args: list[Any], kwargs: dict[str, Any]) -> Connection:
+        params = {**kwargs, **settings._local_connection_parameters()}
+        dbapi = dialect.loaded_dbapi
+        try:
+            connection = dialect.connect(*args, **params)
+        except dbapi.Error as exc:
+            # Preserve native diagnostics unless the driver reflected credentials.
+            details = f"{exc!s}\n{exc!r}"
+            if password not in details:
+                raise
+            failure = classify_error(exc)
+        else:
+            _require_loopback_peer(connection)
+            return connection
+        raise dbapi.OperationalError(str(failure))
+
+    return engine
 
 
 @dataclass(frozen=True)
@@ -144,6 +232,14 @@ def classify_error(error: Exception) -> DbError:
     return DbConnectionError("Database connection or operation failed" + suffix)
 
 
+def _check_app_schema(conn: SAConnection) -> None:
+    schema = conn.exec_driver_sql(SCHEMA_PRIVILEGES_SQL, (APP_SCHEMA,)).one_or_none()
+    if schema is None:
+        raise DbConfigError("Application schema recon does not exist")
+    if schema != (APP_SCHEMA, True, True):
+        raise DbConfigError("Application schema recon must be current and allow USAGE and CREATE")
+
+
 def check_database(engine: Engine, expected: tuple[int, str] = (EXPECTED_PG_MAJOR, EXPECTED_VECTOR_VERSION)) -> DbHealth:
     """Verify server, extension, session configuration and transactional vectors."""
     try:
@@ -159,6 +255,7 @@ def check_database(engine: Engine, expected: tuple[int, str] = (EXPECTED_PG_MAJO
                 version = int(conn.exec_driver_sql("SHOW server_version_num").scalar_one())
                 timezone = conn.exec_driver_sql("SHOW TimeZone").scalar_one()
                 search_path = conn.exec_driver_sql("SHOW search_path").scalar_one()
+                _check_app_schema(conn)
                 ext = conn.exec_driver_sql("SELECT extversion FROM pg_extension WHERE extname = 'vector'").scalar_one_or_none()
                 if version // 10000 != expected[0]:
                     raise DbExtensionError("PostgreSQL major version mismatch")
@@ -172,7 +269,7 @@ def check_database(engine: Engine, expected: tuple[int, str] = (EXPECTED_PG_MAJO
                     raise DbConfigError("Database search_path does not start with recon")
                 conn.exec_driver_sql("CREATE TEMP TABLE recon_health_vector (v vector(3)) ON COMMIT DROP")
                 conn.exec_driver_sql("INSERT INTO recon_health_vector VALUES ('[1,0,0]')")
-                row = conn.exec_driver_sql("SELECT v::text, v <-> '[0,1,0]'::vector, v <=> '[0,1,0]'::vector FROM recon_health_vector").one()
+                row = conn.exec_driver_sql(VECTOR_ROUND_TRIP_SQL).one()
                 if row[0] != "[1,0,0]" or not math.isclose(row[1], math.sqrt(2), rel_tol=1e-6) or not math.isclose(row[2], 1.0, abs_tol=1e-6):
                     raise DbExtensionError("Vector verification failed")
                 health = DbHealth(version, ext, timezone, row[1], row[2])

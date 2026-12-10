@@ -6,23 +6,22 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 import os
 import sys
-from typing import Any
+from typing import Any, Literal
 
 from recon.db import (APP_SCHEMA, EXPECTED_VECTOR_VERSION, DbAuthError, DbConfigError,
                       DbConnectionError, DbError, DbExtensionError, DbSettings,
-                      check_database, classify_error, create_engine, load_settings)
+                      check_database, classify_error, connect_psycopg, create_engine, load_settings)
 
 BOOTSTRAP_LOCK_ID = 1160851501
+FIRST_NORMAL_OBJECT_ID = 16384
 ROLE_QUERY = """SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls,
                        rolcanlogin, rolconfig IS NULL, rolconnlimit, rolvaliduntil IS NULL
                 FROM pg_roles WHERE rolname = %s"""
-DB_ACL_QUERY = """SELECT coalesce(bool_or(a.grantee=0),false),
-    coalesce(bool_or(a.grantee <> 0 AND a.grantee NOT IN (d.datdba, r.oid)),false)
+DB_ACL_QUERY = """SELECT d.datdba, r.oid, d.datacl IS NULL,
+    a.grantor, a.grantee, a.privilege_type, a.is_grantable
     FROM pg_database d CROSS JOIN pg_roles r
-    CROSS JOIN LATERAL aclexplode(coalesce(d.datacl, acldefault('d',d.datdba))) a
+    LEFT JOIN LATERAL aclexplode(d.datacl) a ON true
     WHERE d.datname=%s AND r.rolname=%s"""
-DB_PRIV_QUERY = """SELECT has_database_privilege(%s,%s,'CONNECT'),
-    has_database_privilege(%s,%s,'TEMPORARY'), has_database_privilege(%s,%s,'CREATE')"""
 PUBLIC_SCHEMA_QUERY = """SELECT EXISTS (SELECT 1 FROM pg_namespace n
     CROSS JOIN LATERAL aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner))) a
     WHERE n.nspname='public' AND a.grantee=0 AND a.privilege_type='CREATE'),
@@ -31,11 +30,98 @@ SCHEMA_ACL_QUERY = """SELECT EXISTS (SELECT 1 FROM pg_namespace n
     CROSS JOIN LATERAL aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner))) a
     JOIN pg_roles r ON r.rolname=%s WHERE n.nspname=%s AND a.privilege_type='CREATE'
     AND a.grantee NOT IN (n.nspowner, r.oid))"""
-EMPTY_STAGING_QUERY = """SELECT EXISTS (SELECT 1 FROM pg_namespace
-    WHERE nspname NOT IN ('public', 'information_schema') AND left(nspname,3) <> 'pg_')
-    OR EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-    WHERE n.nspname='public')"""
-
+# Initdb reserves OIDs below FirstNormalObjectId (16384) for the objects inherited
+# from template0. Check both schema-scoped and database-scoped catalogs.
+STAGING_OBJECTS_QUERY = f"""SELECT
+       EXISTS (SELECT 1 FROM pg_namespace WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_class WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_proc WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_type WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_operator WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_opclass WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_opfamily WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_am WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_amop WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_amproc WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_cast WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_collation WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_conversion WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_language WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_transform WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_ts_config WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_ts_dict WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_ts_parser WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_ts_template WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_constraint WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_rewrite WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_trigger WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_policy WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_statistic_ext WHERE oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_extension WHERE extname <> 'plpgsql' OR oid >= {FIRST_NORMAL_OBJECT_ID})
+    OR EXISTS (SELECT 1 FROM pg_default_acl)
+    OR EXISTS (SELECT 1 FROM pg_event_trigger)
+    OR EXISTS (SELECT 1 FROM pg_publication)
+    OR EXISTS (SELECT 1 FROM pg_subscription WHERE subdbid =
+        (SELECT oid FROM pg_database WHERE datname = current_database()))
+    OR EXISTS (SELECT 1 FROM pg_foreign_data_wrapper)
+    OR EXISTS (SELECT 1 FROM pg_foreign_server)
+    OR EXISTS (SELECT 1 FROM pg_largeobject_metadata)
+"""
+# PostgreSQL 18 pg_dump compares system ACLs with pg_init_privs. Initdb's
+# information_schema ACLs lack initial-privilege rows, so their template0
+# defaults must be checked separately using the bootstrap superuser (OID 10).
+# FDWs, servers and large objects are already rejected by STAGING_OBJECTS_QUERY.
+STAGING_SYSTEM_ACL_QUERY = f"""WITH object_acls AS (
+    SELECT 'pg_class'::regclass AS classoid, c.oid AS objoid, 0 AS objsubid,
+           c.relacl AS acl, n.nspname = 'information_schema' AS is_info, 'relation' AS kind
+      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE c.oid < {FIRST_NORMAL_OBJECT_ID}
+    UNION ALL
+    SELECT 'pg_class'::regclass, a.attrelid, a.attnum::int, a.attacl,
+           n.nspname = 'information_schema', 'column'
+      FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE a.attrelid < {FIRST_NORMAL_OBJECT_ID}
+    UNION ALL
+    SELECT 'pg_proc'::regclass, p.oid, 0, p.proacl, n.nspname = 'information_schema', 'function'
+      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE p.oid < {FIRST_NORMAL_OBJECT_ID}
+    UNION ALL
+    SELECT 'pg_type'::regclass, t.oid, 0, t.typacl, n.nspname = 'information_schema', 'type'
+      FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+      WHERE t.oid < {FIRST_NORMAL_OBJECT_ID}
+    UNION ALL
+    SELECT 'pg_language'::regclass, oid, 0, lanacl, false, 'language'
+      FROM pg_language WHERE oid < {FIRST_NORMAL_OBJECT_ID}
+    UNION ALL
+    SELECT 'pg_namespace'::regclass, oid, 0, nspacl, nspname = 'information_schema', 'schema'
+      FROM pg_namespace WHERE oid < {FIRST_NORMAL_OBJECT_ID} AND nspname <> 'public'
+), defaults AS (
+    SELECT ARRAY[format('%I=arwdDxtm/%I', rolname, rolname)::aclitem,
+                 format('=r/%I', rolname)::aclitem] AS relation_acl,
+           ARRAY[format('%I=UC/%I', rolname, rolname)::aclitem,
+                 format('=U/%I', rolname)::aclitem] AS schema_acl
+      FROM pg_roles WHERE oid = 10
+)
+SELECT EXISTS (
+    SELECT 1 FROM object_acls o CROSS JOIN defaults d
+    LEFT JOIN pg_init_privs p ON p.classoid = o.classoid AND p.objoid = o.objoid
+      AND p.objsubid = o.objsubid AND p.privtype = 'i'
+    WHERE o.acl IS DISTINCT FROM CASE
+      WHEN p.objoid IS NOT NULL OR NOT o.is_info THEN p.initprivs
+      WHEN o.kind = 'schema' THEN d.schema_acl
+      WHEN o.kind = 'relation' AND o.acl IS NOT NULL THEN d.relation_acl
+      ELSE NULL
+    END
+)"""
+STAGING_PUBLIC_QUERY = """SELECT n.nspowner, a.grantor, a.grantee, a.privilege_type, a.is_grantable
+    FROM pg_namespace n JOIN pg_roles r ON n.nspowner = r.oid
+    CROSS JOIN LATERAL aclexplode(n.nspacl) a
+    WHERE n.nspname = 'public' AND r.rolname = 'pg_database_owner'"""
+STAGING_SETTINGS_QUERY = """SELECT datallowconn AND NOT datistemplate AND datconnlimit = -1
+    AND pg_encoding_to_char(encoding) = 'UTF8' AND NOT EXISTS (
+        SELECT 1 FROM pg_db_role_setting WHERE setdatabase = d.oid)
+    FROM pg_database d WHERE datname = %s"""
 
 CREATE_ROLE_SQL = ("CREATE ROLE {} LOGIN PASSWORD {} NOSUPERUSER NOCREATEDB "
                    "NOCREATEROLE NOREPLICATION NOBYPASSRLS")
@@ -106,16 +192,63 @@ def _ensure_role(conn: Any, cfg: BootstrapConfig, sql: Any) -> None:
         raise DbConfigError("Application role has unexpected memberships")
 
 
-def _check_db_acl(cur: Any, cfg: BootstrapConfig, name: str) -> None:
+def _database_acl_state(cur: Any, cfg: BootstrapConfig, name: str) -> Literal["new", "owner_only", "final"]:
     cur.execute(DB_ACL_QUERY, (name, cfg.role))
-    public, others = cur.fetchone()
-    cur.execute(DB_PRIV_QUERY, (cfg.role, name, cfg.role, name, cfg.role, name))
-    connect, temp, create = cur.fetchone()
-    if public or others or not connect or not temp or create:
+    rows = cur.fetchall()
+    if rows:
+        owner, app, is_null, *_ = rows[0]
+        if is_null:
+            return "new"
+        grants = {tuple(row[3:]) for row in rows}
+        owner_grants = {(owner, owner, privilege, False) for privilege in ("CREATE", "CONNECT", "TEMPORARY")}
+        if grants == owner_grants:
+            return "owner_only"
+        app_grants = {(owner, app, privilege, False) for privilege in ("CONNECT", "TEMPORARY")}
+        if grants == owner_grants | app_grants:
+            return "final"
+    raise DbConfigError("Existing database privileges differ")
+
+
+def _check_db_acl(cur: Any, cfg: BootstrapConfig, name: str) -> None:
+    if _database_acl_state(cur, cfg, name) != "final":
         raise DbConfigError("Existing database privileges differ")
 
 
-def _ensure_database(conn: Any, cfg: BootstrapConfig, psycopg: Any, sql: Any) -> None:
+def _validate_staging(cur: Any, cfg: BootstrapConfig) -> Literal["new", "owner_only", "final"]:
+    state = _database_acl_state(cur, cfg, cfg.staging)
+    cur.execute(STAGING_SETTINGS_QUERY, (cfg.staging,))
+    if cur.fetchone() != (True,):
+        raise DbConfigError("Bootstrap database settings differ")
+    with connect_psycopg(cfg.admin, dbname=cfg.staging) as stage:
+        if stage.execute(STAGING_OBJECTS_QUERY).fetchone()[0]:
+            raise DbConfigError("Bootstrap database is not empty")
+        if stage.execute(STAGING_SYSTEM_ACL_QUERY).fetchone()[0]:
+            raise DbConfigError("Bootstrap database system object privileges differ")
+        public = stage.execute(STAGING_PUBLIC_QUERY).fetchall()
+        if not public:
+            raise DbConfigError("Bootstrap public schema owner or privileges differ")
+        owner = public[0][0]
+        # PostgreSQL 15+ assigns the public schema to pg_database_owner.
+        default_public = {(owner, owner, owner, "CREATE", False), (owner, owner, owner, "USAGE", False),
+                          (owner, owner, 0, "USAGE", False)}
+        if set(public) != default_public:
+            raise DbConfigError("Bootstrap public schema privileges differ")
+    return state
+
+
+def _finish_staging(conn: Any, cur: Any, cfg: BootstrapConfig, sql: Any) -> None:
+    stage = sql.Identifier(cfg.staging)
+    with conn.transaction():
+        state = _validate_staging(cur, cfg)
+        if state == "new":
+            cur.execute(sql.SQL(REVOKE_DATABASE_SQL).format(stage))
+        if state != "final":
+            cur.execute(sql.SQL(GRANT_DATABASE_SQL).format(stage, sql.Identifier(cfg.role)))
+        _check_db_acl(cur, cfg, cfg.staging)
+    cur.execute(sql.SQL(RENAME_DATABASE_SQL).format(stage, sql.Identifier(cfg.database)))
+
+
+def _ensure_database(conn: Any, cfg: BootstrapConfig, sql: Any) -> None:
     cur = conn.cursor()
     cur.execute(DATABASE_OWNERS_QUERY, (cfg.database, cfg.staging))
     owners = dict(cur.fetchall())
@@ -126,26 +259,19 @@ def _ensure_database(conn: Any, cfg: BootstrapConfig, psycopg: Any, sql: Any) ->
         if owners[cfg.database] != owner:
             raise DbConfigError("Existing database owner differs")
     else:
-        if cfg.staging in owners:
-            if owners[cfg.staging] != owner:
-                raise DbConfigError("Bootstrap database owner differs")
-            with psycopg.connect(cfg.admin.psycopg_conninfo(), dbname=cfg.staging) as stage:
-                if stage.execute(EMPTY_STAGING_QUERY).fetchone()[0]:
-                    raise DbConfigError("Bootstrap database is not empty")
-        else:
+        if cfg.staging in owners and owners[cfg.staging] != owner:
+            raise DbConfigError("Bootstrap database owner differs")
+        if cfg.staging not in owners:
             cur.execute(sql.SQL(CREATE_DATABASE_SQL).format(sql.Identifier(cfg.staging)))
-        cur.execute(sql.SQL(REVOKE_DATABASE_SQL).format(sql.Identifier(cfg.staging)))
-        cur.execute(sql.SQL(GRANT_DATABASE_SQL).format(sql.Identifier(cfg.staging), sql.Identifier(cfg.role)))
-        _check_db_acl(cur, cfg, cfg.staging)
-        cur.execute(sql.SQL(RENAME_DATABASE_SQL).format(sql.Identifier(cfg.staging), sql.Identifier(cfg.database)))
+        _finish_staging(conn, cur, cfg, sql)
     _check_db_acl(cur, cfg, cfg.database)
     cur.execute(DATABASE_SETTINGS_QUERY, (cfg.database, cfg.role))
     if cur.fetchone()[0]:
         raise DbConfigError("Application role has database-specific settings")
 
 
-def _ensure_schema(cfg: BootstrapConfig, psycopg: Any, sql: Any) -> None:
-    with psycopg.connect(cfg.admin.psycopg_conninfo(), dbname=cfg.database) as conn:
+def _ensure_schema(cfg: BootstrapConfig, sql: Any) -> None:
+    with connect_psycopg(cfg.admin, dbname=cfg.database) as conn:
         cur = conn.cursor()
         cur.execute("SELECT nspowner::regrole::text FROM pg_namespace WHERE nspname=%s", (APP_SCHEMA,))
         schema = cur.fetchone()
@@ -172,8 +298,8 @@ def _ensure_schema(cfg: BootstrapConfig, psycopg: Any, sql: Any) -> None:
             raise DbExtensionError("Existing vector extension version or schema differs")
 
 
-def _check_app_login(cfg: BootstrapConfig, psycopg: Any) -> None:
-    with psycopg.connect(cfg.app.psycopg_conninfo()) as conn:
+def _check_app_login(cfg: BootstrapConfig) -> None:
+    with connect_psycopg(cfg.app) as conn:
         conn.execute("SELECT 1").fetchone()
 
 
@@ -187,12 +313,12 @@ def bootstrap(environ: Mapping[str, str] | None = None) -> None:
         raise DbConfigError('Database dependencies are missing; run pip install -e ".[db]"') from None
     failure = None
     try:
-        with psycopg.connect(cfg.admin.psycopg_conninfo(), autocommit=True) as conn:
+        with connect_psycopg(cfg.admin, autocommit=True) as conn:
             conn.execute("SELECT pg_advisory_lock(%s)", (BOOTSTRAP_LOCK_ID,))
             _ensure_role(conn, cfg, sql)
-            _ensure_database(conn, cfg, psycopg, sql)
-            _ensure_schema(cfg, psycopg, sql)
-            _check_app_login(cfg, psycopg)
+            _ensure_database(conn, cfg, sql)
+            _ensure_schema(cfg, sql)
+            _check_app_login(cfg)
     except psycopg.Error as exc:
         failure = classify_error(exc)
     if failure:

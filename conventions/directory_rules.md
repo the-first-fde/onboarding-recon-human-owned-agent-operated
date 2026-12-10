@@ -13,6 +13,7 @@ onboarding-recon-human-owned-agent-operated/
 ├─ sonar-project.properties   SonarCloud CI 분석 설정 (E15-07)
 ├─ compose.yaml               로컬 PostgreSQL + pgvector 컨테이너 하나 (E11-01, ADR-010). 루프백 포트만. 실행 · 복구는 docs/12_local_db.md
 ├─ .env.example               DB 접속 설정 예시 (개발 전용 자리표시). 실제 값은 .env (커밋 금지)
+├─ backups/                   로컬 DB 백업 전용 (Git 제외 · 커밋 금지, .gitignore · pii_scan 이 막는다). 이름 규칙은 docs/12_local_db.md 5절
 ├─ .streamlit/                뷰어 설정. Deploy 버튼 · 사용 통계 끔 (ADR-005)
 ├─ docs/                      설계 문서. 번호 순서로 읽힌다
 │  ├─ decisions/              ADR. 한 번 결정하면 고치지 않고 새 ADR로 뒤집는다

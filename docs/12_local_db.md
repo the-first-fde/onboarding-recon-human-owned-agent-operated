@@ -53,6 +53,8 @@ Get-Content .env | Where-Object { $_ -match '^\s*[^#].*=' } | ForEach-Object {
 - 스킴은 `postgresql+psycopg`, 호스트는 `127.0.0.1` · `::1` · `localhost` 만. 회사 DB · 관리형 DB · 다른 호스트로는 연결하지 않는다
 - 포트 · 사용자 · 비밀번호 · DB 이름을 모두 적는다. 쿼리 문자열(`?host=` · `?hostaddr=` 등) · 여러 호스트 목록은 받지 않는다
 - libpq 환경 변수 `PGHOST` · `PGHOSTADDR` · `PGSERVICE` · `PGSERVICEFILE` · `PGOPTIONS` 가 있으면 거부한다 (다른 호스트를 끼워 넣는 우회 차단)
+- 이 검사는 설정을 읽을 때 한 번이 아니라 **실제 연결마다** 다시 한다(SQLAlchemy 엔진의 지연 연결 · 풀 재연결, `connect_psycopg()`, `psycopg_conninfo()` 호출). 연결마다 검증한 호스트와 루프백 주소(`hostaddr`)를 명시 매개변수로 고정해 환경 변수보다 앞세우고, 연결 뒤 실제 연결 주소가 루프백인지 확인한다. 아니면 연결을 닫고 `DbConfigError`
+- `localhost` 는 연결 시점의 이름 해석 결과가 **모두** 루프백일 때만 받고, 그중 하나(`127.0.0.1` 우선)로 고정한다
 
 ## 4. 실행 · 확인 · 종료
 
@@ -61,7 +63,7 @@ Get-Content .env | Where-Object { $_ -match '^\s*[^#].*=' } | ForEach-Object {
 ```bash
 docker compose up -d --wait          # healthy 가 될 때까지 기다린다
 python scripts/db_env.py bootstrap   # 역할 · DB · 스키마 · 확장 맞추기 (몇 번 돌려도 같다)
-python scripts/db_env.py check       # 버전 · 확장 · 시간대 · 벡터 연산 확인
+python scripts/db_env.py check       # 버전 · 확장 · 시간대 · recon 스키마 · 권한 · 벡터 연산 확인
 ```
 
 `check` 성공 출력 예: `PostgreSQL 18.7, vector 0.8.7, timezone UTC: OK`. 검사는 트랜잭션 안의 임시 테이블로 하고 롤백하므로 개발 DB 에 흔적을 남기지 않는다.
@@ -94,7 +96,11 @@ compose 프로젝트 이름은 따로 정하지 않으면 **폴더 이름**이�
 - 동시에 두 번 실행하면 관리 DB 의 advisory lock 으로 차례로 돈다
 - 중간에 끊겨도 다시 실행하면 남은 단계를 이어서 끝낸다
 - `DROP` · `TRUNCATE` · 볼륨 삭제 · 강제 초기화 옵션은 없다
-- 새 DB 는 임시 이름 `<DB>__bootstrap` 으로 만들어 권한을 맞춘 뒤 마지막에 이름을 바꾼다. 중간에 끊겨 임시 이름 DB 만 남으면(비어 있을 때만) 다음 실행이 이어받는다. 이미 만든 역할은 되돌리지 않는다 — 다음 실행이 검사하고 그대로 쓴다
+- 새 DB 는 임시 이름 `<DB>__bootstrap` 으로 만들어 권한을 맞춘 뒤 마지막에 이름을 바꾼다. 이미 만든 역할은 되돌리지 않는다 — 다음 실행이 검사하고 그대로 쓴다
+- 중간에 끊겨 임시 이름 DB 만 남으면, 다음 실행이 **아무것도 바꾸기 전에** 그 DB 가 bootstrap 이 남길 수 있는 상태인지 먼저 검사한다. 이어받는 상태는 셋뿐이다: ① 만든 직후(권한 기본값) ② `PUBLIC` 권한만 회수됨 ③ 앱 역할 권한까지 맞춤. 그 밖에 소유자 · 권한 받는 역할 · DB별 설정 · `public` 스키마 권한이 다르거나 사용자 객체(스키마 · 테이블 · 함수 · 타입 · 확장 · 기본 권한 등)가 하나라도 있으면 권한도 이름도 바꾸지 않고 `DbConfigError` 로 멈춘다
+- 권한 회수 · 부여 · 확인은 한 트랜잭션이라 도중에 실패하면 되돌아간다. 이름 변경은 그 뒤에 한다
+- 시스템 객체 권한 검사는 PostgreSQL 18 기준이다: `pg_catalog` 등은 초기 권한 기록(`pg_init_privs`)과, `information_schema` 는 18 의 기본값과 비교한다. 시스템 객체의 주석 · 보안 라벨 · 설정 변경과 `information_schema` 권한 축소는 검사하지 않는다
+- 알려진 한계: 만든 직후 상태의 임시 DB 는 검사와 `PUBLIC` 권한 회수 사이 짧은 동안 다른 역할도 접속할 수 있다(advisory lock 은 bootstrap 끼리만 막는다). 로컬 루프백 전용 개발 DB 라 받아들이고, 접속해 만든 임시 객체는 세션이 끝나면 사라진다
 - 새 DB 는 `template0` · UTF8 로 만든다
 
 ### 4-4. 테스트
@@ -126,14 +132,31 @@ docker compose down -v        # 이 테스트 전용 프로젝트(e11test)만 �
 - PostgreSQL 18 이미지는 데이터 경로가 `/var/lib/postgresql/18/docker` 라 볼륨을 `/var/lib/postgresql` 에 붙인다. 17 이하 이미지로 만든 볼륨은 쓸 수 없다 (6절)
 - 관리 비밀번호(`POSTGRES_PASSWORD`)는 볼륨을 처음 만들 때만 적용된다. 나중에 `.env` 를 바꿔도 기존 볼륨의 비밀번호는 그대로다
 
+### 5-1. 백업 · 복구
+
+백업 파일은 저장소 루트의 `backups/` 에만 둔다. 이 폴더는 Git 에서 제외되고, 커밋 전 검사(`scripts/pii_scan.py`, pre-commit · CI)가 같은 규칙으로 막는다. 저장소는 public 이고 DB 에는 지식 · 검토 결정 · 실행 기록이 들어간다.
+
+```bash
+mkdir -p backups
+docker compose exec -T db pg_dump -U postgres recon > backups/recon-2026-12-10.dump.sql   # 일반 SQL 형식
+docker compose exec -T db pg_dump -U postgres -Fc recon > backups/recon-2026-12-10.dump   # 사용자 정의 형식
+```
+
+- 이름 규칙: `<DB>-<YYYY-MM-DD>.dump.sql`(일반 SQL) · `<DB>-<YYYY-MM-DD>.dump`(사용자 정의 형식). 압축은 `.sql.gz` 등 그대로
+- 커밋이 막히는 것: `backups/` 아래 전부, 어디서든 `*.dump` · `*.backup` · `*.dump.sql` · `*.backup.sql` · `*.pgdump` · `*.sql.gz` · `*.sql.bz2` · `*.sql.xz` · `*.sql.zst`, 디렉터리 형식 데이터 파일 `<숫자>.dat`(+ `.gz` · `.lz4` · `.zst`) · 대형 객체 파일 `blob_<숫자>.dat` · `blobs_<숫자>.toc`, 그리고 이름과 관계없이 **파일 맨 앞**이 백업 형식인 파일 — `pg_dump` · `pg_dumpall` 일반 SQL 헤더(`-- PostgreSQL database dump`, `-- PostgreSQL database cluster dump`, UTF-8 · UTF-16 BOM 포함), 사용자 정의 형식 매직 `PGDMP`(디렉터리 형식 `toc.dat` 포함), tar 형식(첫 멤버 `toc.dat`)
+- 막지 않는 것: 맨 앞이 백업 헤더가 아닌 일반 `.sql` (마이그레이션 · 테스트 fixture, 본문 중간에 같은 문구가 있어도 허용)
+- 한계: `pg_dump --no-comments` 로 만든 일반 SQL 은 헤더가 없어 내용으로는 구분되지 않는다(일반 SQL fixture 와 같다). 그래서 백업은 반드시 `backups/` 에 위 이름으로 만든다
+- 복구는 새 볼륨에서 `up` → `bootstrap` 뒤 관리 역할로 `psql` · `pg_restore` 를 사람이 실행한다. 스크립트에는 복구 · 삭제 명령을 두지 않는다
+
 ## 6. 문제 진단 · 복구
 
 | 증상 (`db_env.py` 종료 코드) | 원인 | 조치 |
 |---|---|---|
 | `POSTGRES_PASSWORD is required` | `.env` 없음 · 값 없음 | 3절대로 `.env` 작성 |
 | 포트 사용 중 | 다른 PostgreSQL 이 같은 포트 | `RECON_DB_PORT` 를 바꾸고 접속 주소 포트도 같이 바꾼다 |
-| `DbConfigError` (2) — 설정 | 변수 누락 · 루프백 밖 호스트 · 쿼리 문자열 · libpq 환경 변수 · 예시 비밀번호 · 세션 시간대 · `search_path` 불일치 · `db` 그룹 미설치 | 메시지대로 설정을 고친다 |
-| `DbConfigError` (2) — 기존 객체 | 역할 속성 · 멤버십 · 소유자 · 권한이 기대와 다름 | 누가 왜 바꿨는지 확인한 뒤 **사람이** `ALTER ROLE` · `REVOKE` 등으로 맞추거나, 데이터가 필요 없으면 7절. bootstrap 이 대신 고치지 않는다 |
+| `DbConfigError` (2) — 설정 | 변수 누락 · 루프백 밖 호스트 · 쿼리 문자열 · libpq 환경 변수(연결 직전 설정 포함) · `localhost` 가 루프백 밖으로 해석됨 · 실제 연결 주소가 루프백 아님 · 예시 비밀번호 · 세션 시간대 · `search_path` 불일치 · `db` 그룹 미설치 | 메시지대로 설정을 고친다 |
+| `DbConfigError` (2) — 앱 스키마 | `check` 에서 `recon` 스키마가 없거나, 현재 스키마가 `recon` 이 아니거나, 앱 역할에 `recon` USAGE · CREATE 가 없음 | `bootstrap` 재실행. 스키마가 있는데 권한이 다르면 사람이 확인 |
+| `DbConfigError` (2) — 기존 객체 | 역할 속성 · 멤버십 · 소유자 · 권한이 기대와 다름, 또는 남은 `<DB>__bootstrap` 이 이어받을 수 없는 상태(4-3) | 누가 왜 바꿨는지 확인한 뒤 **사람이** `ALTER ROLE` · `REVOKE` 등으로 맞추거나, 데이터가 필요 없으면 7절. bootstrap 이 대신 고치지 않는다 |
 | `DbAuthError` (3) | 비밀번호 틀림. 기존 볼륨에서 `.env` 만 바꾼 경우가 흔하다. 판별은 libpq 영어 메시지(`password authentication failed`)에 기댄다 — 서버 · 클라이언트 메시지 언어를 바꾸면 `DbConnectionError` 로 보일 수 있다 | 원래 비밀번호로 되돌리거나, 관리 역할로 `ALTER ROLE … PASSWORD` 를 사람이 실행 |
 | `DbConnectionError` (4) | 컨테이너 꺼짐 · 포트 다름 · 아직 healthy 아님 | `docker compose ps` · `logs`, `up -d --wait` |
 | `DbExtensionError` (5) | 서버 주 버전 · `vector` 확장 없음 · 확장 버전 불일치 · 벡터 검사 실패 (메시지에 어느 것인지 나온다) | 없으면 `bootstrap` 재실행. 버전이 다르면 이미지 태그 확인 (docs/10) |
@@ -161,7 +184,8 @@ docker compose up -d --wait && python scripts/db_env.py bootstrap && python scri
 - 앱 역할 비밀번호는 평문이 아니라 SCRAM 검증자로 서버에 보내 서버 로그에 평문이 남지 않는다
 - 접속 주소는 한 번 검증한 구성요소로 접속 정보를 다시 만든다(문자열을 다시 해석하지 않음). 인코딩하지 않은 `@` 가 둘 이상인 주소는 거부한다 — 비밀번호의 `@` 는 `%40` 으로 쓴다
 - 이미지는 태그(`0.8.7-pg18-trixie`)로 고정한다. 다이제스트 고정은 후속 검토 대상이다
-- DB 에는 docs/04 허용 목록 안의 지식 · 출력만 넣는다. 데이터팩 원본 · 개인정보 칸은 넣지 않는다. DB 볼륨 · dump · `.env` 는 커밋하지 않는다
+- DB 에는 docs/04 허용 목록 안의 지식 · 출력만 넣는다. 데이터팩 원본 · 개인정보 칸은 넣지 않는다. DB 볼륨 · 백업(5-1) · `.env` 는 커밋하지 않는다
+- 루프백 제한은 연결마다 다시 확인한다(3절). `psycopg_conninfo()` 문자열을 외부 라이브러리에 넘기면 `hostaddr` 고정은 유지되지만 연결 뒤 실제 주소 확인은 그 라이브러리가 하지 않는다 — 가능하면 `connect_psycopg()` 로 만든 연결을 넘긴다 (11절)
 
 ## 9. 시각 처리 기준 (#18 인계)
 
@@ -190,7 +214,7 @@ docker compose up -d --wait && python scripts/db_env.py bootstrap && python scri
 
 **E13-02 #19 (Postgres 체크포인터)**
 
-- `langgraph-checkpoint-postgres` 는 psycopg 연결 정보를 받는다: `DbSettings.psycopg_conninfo()` (시간대 · `search_path` 옵션 포함). 주소 문자열을 따로 조합하지 않는다. 돌려받는 값은 `repr` 이 가려지지만 문자열 자체에는 비밀번호가 들어 있으므로 로그 · 체크포인트 · 오류 메시지에 넣지 않는다. `psycopg-pool` 은 #19 가 더한다. `setup()` 은 autocommit 연결을 요구할 수 있으니 #19 에서 확인한다
+- `langgraph-checkpoint-postgres` 에는 `recon.db.connect_psycopg(settings, autocommit=...)` 로 만든 연결을 넘기는 것을 우선한다(연결마다 환경 변수 재검사 · 루프백 `hostaddr` 고정 · 연결 뒤 실제 주소 확인). 문자열이 꼭 필요하면 `DbSettings.psycopg_conninfo()` (시간대 · `search_path` 옵션 · 루프백 `hostaddr` 포함)를 쓰되, 이때는 연결 뒤 주소 확인이 빠진다. 주소 문자열을 따로 조합하지 않는다. 돌려받는 값은 `repr` 만 가려진다. `str()` · f-string · `%s` 로그 형식은 비밀번호가 든 원문을 그대로 내므로 로그 · 체크포인트 · 오류 메시지에 넣지 않는다. `hostaddr` 는 문자열을 만든 시점에 해석해 고정하므로 오래 보관하지 말고 연결할 때마다 새로 만든다. 연결 뒤 실제 주소 확인은 이 경로에서 빠진다. `psycopg-pool` 은 #19 가 더한다. `setup()` 은 autocommit 연결을 요구할 수 있으니 #19 에서 확인한다
 - 체크포인트 테이블 위치(앱 역할 소유 스키마)와 `setup()` 권한을 정한다. 체크포인트에 원문 · 개인정보 · 비밀을 넣지 않는다
 
 **공통**: 통합 테스트는 `RECON_DB_TESTS=1` 과 테스트 DB 이름 검사(`recon_test` · `recon_test_*`)를 재사용한다.
