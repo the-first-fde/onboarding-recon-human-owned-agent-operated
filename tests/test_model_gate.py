@@ -763,11 +763,87 @@ def test_r22_additional_explicit_credentials_never_call(text):
     inner.complete.assert_not_called()
 
 
-def test_r22_many_instructions_keep_linear_tail_checks():
+def _run_linear_gate_child(code):
+    import os
     import subprocess
     import sys
-    code = "from recon.access import check_model_input; assert check_model_input('', 'token: 발급 절차 ' * 100000) is None"
-    subprocess.run([sys.executable, '-c', code], check=True, capture_output=True, encoding='utf-8', timeout=2)
+
+    env = os.environ.copy()
+    env.pop('PYTHONOPTIMIZE', None)
+    # The timeout only stops a hung child; it is not the regression criterion.
+    result = subprocess.run([sys.executable, '-c', code], check=False, capture_output=True,
+                            encoding='utf-8', timeout=60, env=env)
+    if result.returncode != 0:
+        raise AssertionError(f'child exited {result.returncode}:\n{result.stderr[-4000:]}')
+    if 'LINEAR_GATE_OK' not in result.stdout.splitlines():
+        raise AssertionError(f'child success marker missing: {result.stdout[-4000:]}')
+    return result.stdout
+
+
+def test_r22_many_instructions_keep_linear_tail_checks():
+    code = """
+from recon import access
+
+unit = 'token: 발급 절차 '
+label_count = 100000
+text = unit * label_count
+original = access._CREDENTIAL_END
+seen = bytearray(label_count)
+
+class CountingEnd:
+    def match(self, value, pos=0):
+        if len(value) != len(text) or value != text or not 0 < pos < len(text):
+            raise AssertionError('tail check copied or replaced the input')
+        seen[pos // len(unit)] = 1
+        return original.match(value, pos)
+
+counter = CountingEnd()
+access._CREDENTIAL_END = counter
+if access.check_model_input('', text) is not None:
+    raise AssertionError('unexpected blocked input')
+missing = seen.count(0)
+if missing:
+    raise AssertionError(f'missing labels: first={seen.index(0)}, count={missing}')
+print('LINEAR_GATE_OK')
+"""
+    # Each unquoted colon value needs an end check before it can be cleared.
+    # Independent fixed-width label ranges permit duplicate checks without a cap.
+    # This depends on the module-global _CREDENTIAL_END reference; renaming or
+    # changing its call form fails closed even if the replacement is linear.
+    _run_linear_gate_child(code)
+
+
+def test_r22_many_instructions_full_gate_scaling():
+    # 20k labels gives measurable CPU time without making the 4x case too slow
+    # under coverage. One warmup and three samples per size use minima to reduce
+    # scheduling noise. Normal runs peaked at about 4.3 and the tail-slice
+    # comparison started around 9.5; their geometric midpoint is about 6.4,
+    # so 6 leaves a margin above the observed normal ratios.
+    code = """
+import time
+from recon.access import check_model_input
+
+small = 'token: 발급 절차 ' * 20000
+large = small * 4
+if check_model_input('', small) is not None:
+    raise AssertionError('unexpected blocked input during warmup')
+times = []
+for text in (small, large):
+    samples = []
+    for _ in range(3):
+        start = time.process_time()
+        result = check_model_input('', text)
+        samples.append(time.process_time() - start)
+        if result is not None:
+            raise AssertionError('unexpected blocked input')
+    times.append(min(samples))
+ratio = times[1] / times[0]
+print(f'ratio={ratio:.6f}', flush=True)
+if ratio >= 6:
+    raise AssertionError(f'nonlinear full-gate scaling: ratio={ratio:.6f}')
+print('LINEAR_GATE_OK')
+"""
+    print(_run_linear_gate_child(code), end='')
 
 
 @pytest.mark.parametrize('text', ['password="abc', '비밀번호="가나', "token:'abc", "pw='가나\n합성 안내",
