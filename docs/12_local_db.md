@@ -440,7 +440,7 @@ docker compose exec -T db psql -U postgres -d recon -v ON_ERROR_STOP=1 \
 ```
 
 1. import 가 돌지 않는 상태에서 `python scripts/kms_consistency.py` 출력을 저장할 수 없으므로(`kms_role_not_separated`), **이전 커밋의 코드**로 출력을 저장하거나 관리 역할로 전체 백업(`-Fc`, 5-1)을 먼저 만든다. 백업 없이 진행하지 않는다
-2. 사전 확인: 아래 질의를 `owner_role=recon_app` 으로 실행한다. **결과가 0행이 아니면 이전하지 않고 멈춘다** (예상 밖 객체 · 이름이 다른 인덱스 · 공유 객체 · 다른 DB 의 객체 · 기본 권한 · `recon` 스키마 USAGE 와 DB 접속 권한 밖의 권한 부여 · 빠진 객체). 원인을 사람이 확인한다. DB 접속 권한(CONNECT · TEMPORARY)은 `bootstrap` 이 관리하므로 이 질의에서 보지 않는다
+2. 사전 확인: 아래 질의를 `owner_role=recon_app` 으로 실행한다. **결과가 0행이 아니면 이전하지 않고 멈춘다** (예상 밖 객체 · 이름이 다른 인덱스 · 공유 객체 · 다른 DB 의 객체 · 기본 권한 · `recon` 스키마 USAGE 와 DB 접속 권한 밖의 권한 부여 · 빠진 객체). 원인을 사람이 확인한다. 허용하는 권한 부여는 현재 DB 의 CONNECT · TEMPORARY(`bootstrap` 이 관리)와 `recon` 스키마 USAGE 뿐이고 모두 GRANT OPTION 이 없어야 한다. 다른 DB 권한 · DB CREATE · 스키마 CREATE 는 행으로 나온다. 스키마 소유자 자신의 권한은 소유권으로 따로 보므로 제외한다
 
 <!-- e1106:ownership-precheck -->
 ```sql
@@ -516,9 +516,18 @@ SELECT 'unexpected privilege', coalesce(d.datname, '(shared)') || ':' || s.class
        || ':' || s.objid::text
   FROM pg_shdepend s LEFT JOIN pg_database d ON d.oid = s.dbid
  WHERE s.refclassid = 'pg_authid'::regclass AND s.refobjid = (SELECT oid FROM owner) AND s.deptype = 'a'
-   AND s.classid <> 'pg_database'::regclass
-   AND NOT (s.classid = 'pg_namespace'::regclass AND s.objid = to_regnamespace('recon')::oid
-            AND s.dbid = (SELECT oid FROM pg_database WHERE datname = current_database()));
+   AND s.classid NOT IN ('pg_database'::regclass, 'pg_namespace'::regclass)
+UNION ALL
+SELECT 'unexpected database privilege', d.datname || ':' || a.privilege_type
+  FROM pg_database d, aclexplode(d.datacl) a
+ WHERE a.grantee = (SELECT oid FROM owner)
+   AND NOT (d.datname = current_database() AND NOT a.is_grantable
+            AND a.privilege_type IN ('CONNECT', 'TEMPORARY'))
+UNION ALL
+SELECT 'unexpected schema privilege', n.nspname || ':' || a.privilege_type
+  FROM pg_namespace n, aclexplode(n.nspacl) a
+ WHERE a.grantee = (SELECT oid FROM owner) AND a.grantee <> n.nspowner
+   AND NOT (n.nspname = 'recon' AND a.privilege_type = 'USAGE' AND NOT a.is_grantable);
 ```
 
 3. 마이그레이션 역할을 만들고 DB 접속만 준다. 비밀번호는 `\password` 로 넣어 평문이 서버 로그에 남지 않게 한다

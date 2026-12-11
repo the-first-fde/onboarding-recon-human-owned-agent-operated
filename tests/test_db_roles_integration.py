@@ -347,6 +347,30 @@ def test_documented_precheck_rejects_external_table_grant(legacy_database):
 
 
 @DB_TEST
+@pytest.mark.parametrize('kind', ['database_create', 'other_database_connect', 'external_schema_create'])
+def test_documented_precheck_rejects_extra_database_and_schema_grants(legacy_database, kind):
+    from psycopg import sql
+    from recon.db import connect_psycopg
+
+    ctx, admin, engine, root, rules, config = legacy_database
+    with connect_psycopg(admin, dbname=ctx['db'], autocommit=True) as conn:
+        assert _precheck(conn, ctx['role']) == []
+        role = sql.Identifier(ctx['role'])
+        if kind == 'database_create':
+            conn.execute(sql.SQL('GRANT CREATE ON DATABASE {} TO {}').format(sql.Identifier(ctx['db']), role))
+            expected = 'unexpected database privilege'
+        elif kind == 'other_database_connect':
+            ctx['create_db'](ctx['staging'])
+            conn.execute(sql.SQL('GRANT CONNECT ON DATABASE {} TO {}').format(sql.Identifier(ctx['staging']), role))
+            expected = 'unexpected database privilege'
+        else:
+            conn.execute('CREATE SCHEMA external_test')
+            conn.execute(sql.SQL('GRANT CREATE ON SCHEMA external_test TO {}').format(role))
+            expected = 'unexpected schema privilege'
+        assert any(row[0] == expected for row in _precheck(conn, ctx['role']))
+
+
+@DB_TEST
 def test_documented_operational_hold_waits_and_import_restores(kms, isolated_objects):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
