@@ -1,6 +1,6 @@
 # 12. 로컬 PostgreSQL · pgvector 개발 환경
 
-> 상태: v2 현행 · E11-01 #14 (2026-12-10). 결정 근거는 [ADR-010](decisions/ADR-010-postgres-pgvector.md), 버전은 [10_technology_stack.md](10_technology_stack.md) 2절.
+> 상태: v2 현행 · E11-01 #14 (2026-12-10) · 역할 분리 E11-06 #68 (2026-12-11). 결정 근거는 [ADR-010](decisions/ADR-010-postgres-pgvector.md), 버전은 [10_technology_stack.md](10_technology_stack.md) 2절.
 
 이 문서는 v2 의 DB 기반(PostgreSQL 18 + pgvector 0.8.7, 로컬 Docker 컨테이너 하나)을 띄우고 확인 · 복구하는 방법이다. 지금은 **환경과 연결 확인만** 있다. 테이블 · 마이그레이션 · 지식 가져오기는 E11-02 #18, LangGraph 체크포인터는 E13-02 #19 가 만든다.
 
@@ -29,11 +29,14 @@
 | `POSTGRES_USER` · `POSTGRES_DB` | compose | 관리 역할 · 관리 DB (기본 `postgres`) |
 | `RECON_DB_PORT` | compose | 호스트 쪽 포트. `127.0.0.1` 에만 연다 (기본 5432) |
 | `RECON_DB_ADMIN_URL` | `scripts/db_env.py bootstrap` | 관리 역할 접속 주소. 초기화에만 쓴다 |
-| `RECON_DB_APP_PASSWORD` | `bootstrap` | 앱 역할을 **새로 만들 때만** 쓰는 비밀번호. `RECON_DATABASE_URL` 의 비밀번호와 같아야 한다 |
-| `RECON_DATABASE_URL` | `recon.db` · `check` · 이후 #18 · #19 | 앱 역할 접속 주소 `postgresql+psycopg://recon_app:…@127.0.0.1:<포트>/recon` |
+| `RECON_DB_APP_PASSWORD` | `bootstrap` | 실행 역할을 **새로 만들 때만** 쓰는 비밀번호. `RECON_DATABASE_URL` 의 비밀번호와 같아야 한다 |
+| `RECON_DATABASE_URL` | `recon.db` · `check` · `kms_import` · `kms_consistency` · 이후 #19 · #21 · #24 | 실행 역할 접속 주소 `postgresql+psycopg://recon_app:…@127.0.0.1:<포트>/recon` |
+| `RECON_DB_MIGRATION_URL` | `alembic` · `bootstrap`(로그인 확인) | 마이그레이션 역할 접속 주소 `postgresql+psycopg://recon_migrator:…@127.0.0.1:<포트>/recon`. 앱 실행 경로는 이 변수를 읽지 않는다 (13절) |
+| `RECON_DB_MIGRATION_PASSWORD` | `bootstrap` | 마이그레이션 역할을 **새로 만들 때만** 쓰는 비밀번호. `RECON_DB_MIGRATION_URL` 의 비밀번호와 같아야 한다 |
+| `RECON_DB_APP_ROLE` | `alembic`(0002) · `bootstrap` | 실행 역할 이름(비밀 아님). `RECON_DATABASE_URL` 의 사용자와 같아야 한다 |
 | `RECON_DB_TESTS` | 통합 테스트 | `1` 일 때만 실 DB 통합 테스트를 돌린다 (4-4절) |
 
-`bootstrap` 은 관리 · 앱 비밀번호가 `change-me` 로 시작하거나 12자 미만이면 거부한다 (예시 값을 그대로 쓰는 것 방지). 관리 접속 주소의 DB 는 `postgres` 여야 한다 (동시 실행 잠금이 DB 단위라서).
+`bootstrap` 은 관리 · 실행 · 마이그레이션 비밀번호가 `change-me` 로 시작하거나 12자 미만이면 거부한다. 세 주소는 같은 서버여야 하고, 실행 · 마이그레이션 주소는 같은 DB 를 가리키며, 세 역할 이름은 서로 달라야 한다 (예시 값을 그대로 쓰는 것 방지). 관리 접속 주소의 DB 는 `postgres` 여야 한다 (동시 실행 잠금이 DB 단위라서).
 
 compose 는 `.env` 를 스스로 읽지만 Python 은 읽지 않는다. 같은 셸에 불러온다.
 
@@ -62,9 +65,12 @@ Get-Content .env | Where-Object { $_ -match '^\s*[^#].*=' } | ForEach-Object {
 
 ```bash
 docker compose up -d --wait          # healthy 가 될 때까지 기다린다
-python scripts/db_env.py bootstrap   # 역할 · DB · 스키마 · 확장 맞추기 (몇 번 돌려도 같다)
-python scripts/db_env.py check       # 버전 · 확장 · 시간대 · recon 스키마 · 권한 · 벡터 연산 확인
+python scripts/db_env.py bootstrap   # 관리 역할: 두 역할 · DB · 스키마 · 확장 맞추기 (몇 번 돌려도 같다)
+alembic upgrade head                 # 마이그레이션 역할: 표 · 트리거(0001) · 실행 역할 권한(0002)
+python scripts/db_env.py check       # 실행 역할: 버전 · 확장 · 시간대 · 리비전 · 권한 매트릭스 · 벡터 연산 확인
 ```
+
+`check` 는 스키마 리비전이 기대 리비전(`recon.db.EXPECTED_SCHEMA_REVISION`, 지금 `0002_runtime_grants`)이 아니면 실패한다. 그래서 새 DB 는 `alembic upgrade head` 뒤에 `check` 한다.
 
 `check` 성공 출력 예: `PostgreSQL 18.7, vector 0.8.7, timezone UTC: OK`. 검사는 트랜잭션 안의 임시 테이블로 하고 롤백하므로 개발 DB 에 흔적을 남기지 않는다.
 
@@ -85,12 +91,13 @@ compose 프로젝트 이름은 따로 정하지 않으면 **폴더 이름**이�
 
 | 대상 | 없으면 | 있으면 |
 |---|---|---|
-| 앱 역할 `recon_app` | LOGIN · NOSUPERUSER · NOCREATEDB · NOCREATEROLE · NOREPLICATION · NOBYPASSRLS 로 만든다 | 속성 · 멤버십이 기대와 같은지 **검사만** 한다. 비밀번호를 바꾸지 않는다 |
-| 업무 DB `recon` | 관리 역할 소유로 만들고 `PUBLIC` 의 CONNECT · TEMPORARY 를 회수한 뒤 앱 역할에만 준다 | 소유자 · 권한이 기대와 같은지 검사만 한다 |
-| 스키마 `recon` | 앱 역할 소유로 만든다 | 소유자 · CREATE 권한 검사 |
+| 실행 역할 `recon_app` · 마이그레이션 역할 `recon_migrator` | 둘 다 LOGIN · NOSUPERUSER · NOCREATEDB · NOCREATEROLE · NOREPLICATION · NOBYPASSRLS 로 만든다 | 속성 · 멤버십(직 · 간접, 서로 · 관리 역할과)이 기대와 같은지 **검사만** 한다. 비밀번호를 바꾸지 않는다 |
+| 업무 DB `recon` | 관리 역할 소유로 만들고 `PUBLIC` 의 CONNECT · TEMPORARY 를 회수한 뒤 실행 역할에 CONNECT · TEMPORARY, 마이그레이션 역할에 CONNECT 만 준다 | 소유자 · 권한이 기대와 같은지 검사만 한다 |
+| 스키마 `recon` | 마이그레이션 역할 소유로 만들고 실행 역할에 USAGE 만 준다 | 소유자 · ACL(소유자 외에는 실행 역할 USAGE 만) · 실행 역할 소유 객체 없음 검사. **실행 역할 소유 스키마(단일 역할 구성)는 고치지 않고** `Single-role schema detected; see docs/12 section 13` 로 멈춘다 |
 | `public` 스키마 | — | CREATE 가 `PUBLIC` · 앱 역할에 없는지 검사 |
 | 확장 `vector` | `public` 에 만든다 | 버전 0.8.7 · 스키마 검사. `ALTER EXTENSION UPDATE` 는 하지 않는다 |
-| 앱 로그인 | — | 마지막에 `RECON_DATABASE_URL` 로 실제 접속해 본다. 기존 역할 비밀번호와 `.env` 가 다르면 여기서 `DbAuthError` |
+| 로그인 | — | 마지막에 `RECON_DATABASE_URL` · `RECON_DB_MIGRATION_URL` 로 실제 접속해 본다. 기존 역할 비밀번호와 `.env` 가 다르면 여기서 `DbAuthError` |
+| 표 · 칸 · 시퀀스 권한 | — | bootstrap 은 다루지 않는다. 0002 리비전이 주고 `check` 가 검사한다 (13-1) |
 
 - 기존 객체가 기대와 다르면 **고치지 않고** `DbConfigError`(또는 확장은 `DbExtensionError`) 로 멈춘다. 무엇을 바꿀지는 사람이 정한다 (6절)
 - 동시에 두 번 실행하면 관리 DB 의 advisory lock 으로 차례로 돈다
@@ -113,11 +120,13 @@ python -m pytest tests/test_db_settings.py        # DB 없이 (설정 · 가림 
 
 ```bash
 # 예: 프로젝트 e11test, 포트 55433, 이 셸에서만 쓰는 비밀번호
-export COMPOSE_PROJECT_NAME=e11test RECON_DB_PORT=55433 POSTGRES_PASSWORD=<임의값> RECON_DB_APP_PASSWORD=<임의값>
+export COMPOSE_PROJECT_NAME=e11test RECON_DB_PORT=55433 POSTGRES_PASSWORD=<임의값> RECON_DB_APP_PASSWORD=<임의값> RECON_DB_MIGRATION_PASSWORD=<임의값>
 export RECON_DB_ADMIN_URL="postgresql+psycopg://postgres:${POSTGRES_PASSWORD}@127.0.0.1:55433/postgres"
 export RECON_DATABASE_URL="postgresql+psycopg://recon_app:${RECON_DB_APP_PASSWORD}@127.0.0.1:55433/recon_test"
-export RECON_DB_TESTS=1
-docker compose up -d --wait && python scripts/db_env.py bootstrap && python -m pytest tests/test_db_integration.py
+export RECON_DB_MIGRATION_URL="postgresql+psycopg://recon_migrator:${RECON_DB_MIGRATION_PASSWORD}@127.0.0.1:55433/recon_test"
+export RECON_DB_APP_ROLE=recon_app RECON_DB_TESTS=1
+docker compose up -d --wait && python scripts/db_env.py bootstrap && alembic upgrade head && python scripts/db_env.py check
+python -m pytest tests/test_db_integration.py tests/test_db_roles_integration.py tests/test_kms_schema_integration.py tests/test_kms_import_integration.py
 docker compose down -v        # 이 테스트 전용 프로젝트(e11test)만 지운다
 ```
 
@@ -154,7 +163,7 @@ docker compose exec -T db pg_dump -U postgres -d recon --data-only > backups/rec
 
 **전체 DB 복구**
 
-1. 새 볼륨(또는 새 compose 프로젝트)에서 `docker compose up -d --wait` → `python scripts/db_env.py bootstrap`. 역할 `recon_app` · DB · 권한 · 스키마 · 확장이 생긴다
+1. 새 볼륨(또는 새 compose 프로젝트)에서 `docker compose up -d --wait` → `python scripts/db_env.py bootstrap`. 두 역할 · DB · 권한 · 스키마 · 확장이 생긴다. 역할 이름은 백업한 DB 와 같아야 한다(덤프의 소유자 · 권한이 역할 이름을 담는다)
 2. 그 DB 에 업무 데이터가 없는지 확인한다. 아래 `--clean` 은 덤프에 든 객체를 지우고 다시 만들기 때문에 **데이터가 있는 DB 에 쓰지 않는다**
 3. 관리 역할로 한 트랜잭션 · 첫 오류에서 중단하도록 복구한다
 
@@ -162,12 +171,12 @@ docker compose exec -T db pg_dump -U postgres -d recon --data-only > backups/rec
    docker compose exec -T db pg_restore -U postgres -d recon --clean --if-exists --single-transaction --exit-on-error < backups/recon-2026-12-10.dump
    ```
 
-   `--single-transaction` 이라 도중에 오류가 나면 전부 롤백되고 일부만 복구된 상태가 남지 않는다. 확장을 지우고 다시 만들고 소유자를 `recon_app` 으로 돌려야 하므로 관리 역할(superuser)로 실행한다
-4. `python scripts/db_env.py bootstrap` → `python scripts/db_env.py check`. 복구된 소유자 · 권한 · 확장 버전이 기대와 다르면 여기서 `DbConfigError` · `DbExtensionError` 로 멈춘다(고치지 않는다, 6절)
+   `--single-transaction` 이라 도중에 오류가 나면 전부 롤백되고 일부만 복구된 상태가 남지 않는다. 확장을 지우고 다시 만들고 소유자를 마이그레이션 역할로, 실행 역할 권한을 0002 상태로 돌려야 하므로 관리 역할(superuser)로 실행한다
+4. `python scripts/db_env.py bootstrap` → `python scripts/db_env.py check`. 단일 역할 구성(13절 이전 전) 볼륨에서 만든 전체 백업은 실행 역할 소유로 복구되므로 `bootstrap` 이 단일 역할 구성으로 멈춘다 — 13-2 이전 절차를 이어서 한다. 복구된 소유자 · 권한 · 확장 버전이 기대와 다르면 여기서 `DbConfigError` · `DbExtensionError` 로 멈춘다(고치지 않는다, 6절)
 
 **데이터 전용 복구**
 
-1. 새 볼륨에서 `up` → `bootstrap` → 백업 당시와 같은 리비전까지 스키마 마이그레이션(#18 이후). 대상 테이블이 비어 있어야 한다
+1. 새 볼륨에서 `up` → `bootstrap` → 마이그레이션 역할로 백업 당시와 같은 리비전까지 `alembic upgrade`. 대상 테이블이 비어 있어야 한다. 단일 역할 구성 볼륨의 데이터 전용 백업(리비전 0001)은 0001 까지 올려 복구한 뒤 `alembic upgrade head` 로 0002 를 적용한다
 2. 관리 역할로 한 트랜잭션 · 첫 오류에서 중단
 
    ```bash
@@ -195,7 +204,9 @@ docker compose exec -T db pg_dump -U postgres -d recon --data-only > backups/rec
 | `POSTGRES_PASSWORD is required` | `.env` 없음 · 값 없음 | 3절대로 `.env` 작성 |
 | 포트 사용 중 | 다른 PostgreSQL 이 같은 포트 | `RECON_DB_PORT` 를 바꾸고 접속 주소 포트도 같이 바꾼다 |
 | `DbConfigError` (2) — 설정 | 변수 누락 · 루프백 밖 호스트 · 쿼리 문자열 · libpq 환경 변수(연결 직전 설정 포함) · `localhost` 가 루프백 밖으로 해석됨 · 실제 연결 주소가 루프백 아님 · 예시 비밀번호 · 세션 시간대 · `search_path` 불일치 · `db` 그룹 미설치 | 메시지대로 설정을 고친다 |
-| `DbConfigError` (2) — 앱 스키마 | `check` 에서 `recon` 스키마가 없거나, 현재 스키마가 `recon` 이 아니거나, 앱 역할에 `recon` USAGE · CREATE 가 없음 | `bootstrap` 재실행. 스키마가 있는데 권한이 다르면 사람이 확인 |
+| `DbConfigError` (2) — 앱 스키마 | `check` 에서 `recon` 스키마가 없거나, 현재 스키마가 `recon` 이 아니거나, 실행 역할에 `recon` USAGE 가 없거나 CREATE 가 있음 | `bootstrap` 재실행. 스키마가 있는데 권한이 다르면 사람이 확인 |
+| `DbConfigError` (2) — 리비전 · 권한 | `Application schema revision is not ready`(마이그레이션 안 됨 · 리비전 다름) · `Runtime role privileges differ from the approved matrix`(13-1 매트릭스와 유효 권한이 다름) | 마이그레이션 역할로 `alembic upgrade head`. 권한이 다르면 누가 왜 바꿨는지 확인한 뒤 사람이 회수하거나 `alembic downgrade 0001_kms_schema` → `upgrade head` 로 0002 를 다시 적용 |
+| `DbConfigError` (2) — 단일 역할 구성 | `Single-role schema detected; see docs/12 section 13` (실행 역할이 `recon` 스키마 · 객체를 소유) | 13-2 이전 절차. bootstrap 이 대신 이전하지 않는다 |
 | `DbConfigError` (2) — 기존 객체 | 역할 속성 · 멤버십 · 소유자 · 권한이 기대와 다름, 또는 남은 `<DB>__bootstrap` 이 이어받을 수 없는 상태(4-3) | 누가 왜 바꿨는지 확인한 뒤 **사람이** `ALTER ROLE` · `REVOKE` 등으로 맞추거나, 데이터가 필요 없으면 7절. bootstrap 이 대신 고치지 않는다 |
 | `DbAuthError` (3) | 비밀번호 틀림. 기존 볼륨에서 `.env` 만 바꾼 경우가 흔하다. 판별은 libpq 영어 메시지(`password authentication failed`)에 기댄다 — 서버 · 클라이언트 메시지 언어를 바꾸면 `DbConnectionError` 로 보일 수 있다 | 원래 비밀번호로 되돌리거나, 관리 역할로 `ALTER ROLE … PASSWORD` 를 사람이 실행 |
 | `DbConnectionError` (4) | 컨테이너 꺼짐 · 포트 다름 · 아직 healthy 아님 | `docker compose ps` · `logs`, `up -d --wait` |
@@ -217,7 +228,7 @@ docker compose up -d --wait && python scripts/db_env.py bootstrap && python scri
 ## 8. 보안
 
 - 포트는 `127.0.0.1` 에만 공개한다. 접속 주소도 루프백만 받는다 (3절)
-- 역할은 둘이다. **관리 역할**(이미지 superuser)은 `bootstrap` 에만 쓰고, 앱 · #18 · #19 는 **앱 역할**만 쓴다. 앱 역할은 관리 권한(superuser · createrole · createdb · replication · bypassrls)과 다른 역할 멤버십이 없다
+- 역할은 셋이다 (13절). **관리 역할**(이미지 superuser)은 `bootstrap` · 이전 · 백업 · 복구에만, **마이그레이션 역할**은 `alembic` 과 실패한 import 뒤 운영 멈춤(13-4)에만 쓴다. 앱 · #18 · #19 · #21 · #24 · #27 런타임은 **실행 역할**만 쓴다. 실행 · 마이그레이션 역할은 관리 권한(superuser · createrole · createdb · replication · bypassrls)과 다른 역할 멤버십이 없다
 - 접속 경계는 bootstrap 이 관리하는 업무 DB(`recon`)와 테스트 DB(`recon_test`, `recon_test_*`)에 둔다. 새로 만든 DB 는 `PUBLIC` 의 CONNECT 를 회수하므로 앱 역할은 다른 업무 DB 에 접속할 수 없다
 - **설계 결정 · 잔여 위험 (2026-12-10 사용자 결정)**: 시스템 DB(`postgres` · `template1`)는 PostgreSQL 기본값대로 `PUBLIC` 에 CONNECT · TEMPORARY 가 있고, 이번에는 바꾸지 않는다(커스텀 `pg_hba.conf` 도 두지 않는다). 그래서 앱 역할은 시스템 DB 에 접속해 카탈로그를 조회하고 세션 임시 객체를 만들 수 있다. 영구 객체는 만들 수 없다(`public` CREATE 없음 · 스키마 생성 불가, 통합 테스트가 확인). 위험을 낮추는 규칙: **시스템 DB 에는 업무 데이터 · 개인정보를 저장하지 않는다**
 - 비밀번호 · 비밀번호가 든 접속 주소는 오류 메시지 · `repr` · 로그 · CLI 출력에 나오지 않는다 (`display()` 는 `***` 로 가림, SQLAlchemy `hide_parameters`). 오류 메시지에는 원문 대신 SQLSTATE 코드만 붙는다
@@ -239,7 +250,7 @@ docker compose up -d --wait && python scripts/db_env.py bootstrap && python scri
 `.github/workflows/ci.yml` 의 coverage job(ubuntu)이 같은 `compose.yaml` · 같은 이미지로 DB 를 띄운다.
 
 - 실행마다 따로인 compose 프로젝트 이름 · 포트, 실행마다 새로 만든 비밀번호(로그 마스킹). 저장소 시크릿은 늘지 않는다
-- `bootstrap` → `check` → 통합 테스트(실행 수 0 · skip 이 있으면 실패) → `restart` · `down`/`up` 뒤 sentinel 확인 → 전체 pytest + 커버리지 → SonarCloud
+- `bootstrap` → `alembic upgrade head`(마이그레이션 역할) → `check` → 통합 테스트(실행 수 0 · skip 이 있으면 실패) → `restart` · `down`/`up` 뒤 sentinel 확인 → 전체 pytest + 커버리지 → SonarCloud
 - 마지막에 `if: always()` 로 그 실행의 프로젝트만 `down -v` 한다 (CI 전용 볼륨, 개발 볼륨과 무관)
 - Windows job 은 `db` 그룹을 설치하지 않아 DB 없는 경로를 확인한다. Windows 에서 실제 Docker 실행은 CI 로 검증하지 않는다
 
@@ -248,14 +259,14 @@ docker compose up -d --wait && python scripts/db_env.py bootstrap && python scri
 **E11-02 #18 (스키마 · 마이그레이션 · KMS import)**
 
 - 연결은 `recon.db.load_settings()` · `create_engine()` 을 쓴다. 새 연결 설정을 만들지 않는다
-- 테이블은 앱 역할 소유 `recon` 스키마에 둔다. 앱 역할은 `public` 에 만들 수 없으므로 연결 옵션의 `search_path=recon,public` 이 기본 생성 위치를 `recon` 으로 정한다(`vector` 형은 `public` 에서 찾는다). Alembic 은 `version_table_schema="recon"` 을 명시한다. Alembic 골격(`alembic.ini` · 마이그레이션 폴더)과 첫 리비전은 #18 이 만들고 directory_rules 를 같은 PR 에서 고친다
-- 실행 역할과 마이그레이션 역할 분리는 #68 로 넘겼다 (지금은 앱 역할 하나). 구현 결과는 12절
+- 테이블은 마이그레이션 역할 소유 `recon` 스키마에 둔다 (#68 이후). 실행 역할은 어디에도 만들 수 없고, 마이그레이션 역할도 `public` 에 만들 수 없으므로 연결 옵션의 `search_path=recon,public` 이 기본 생성 위치를 `recon` 으로 정한다(`vector` 형은 `public` 에서 찾는다). Alembic 은 `version_table_schema="recon"` 을 명시한다. Alembic 골격(`alembic.ini` · 마이그레이션 폴더)과 첫 리비전은 #18 이 만들고 directory_rules 를 같은 PR 에서 고친다
+- 실행 역할과 마이그레이션 역할 분리는 #68 에서 끝났다 (13절)
 - 시각 칸은 9절. `observed_at` 불변 · 변경 이력 추가 전용은 ADR-010 결정 5 · 9
 
 **E13-02 #19 (Postgres 체크포인터)**
 
 - `langgraph-checkpoint-postgres` 에는 `recon.db.connect_psycopg(settings, autocommit=...)` 로 만든 연결을 넘기는 것을 우선한다(연결마다 환경 변수 재검사 · 루프백 `hostaddr` 고정 · 연결 뒤 실제 주소 확인). 문자열이 꼭 필요하면 `DbSettings.psycopg_conninfo()` (시간대 · `search_path` 옵션 · 루프백 `hostaddr` 포함)를 쓰되, 이때는 연결 뒤 주소 확인이 빠진다. 주소 문자열을 따로 조합하지 않는다. 돌려받는 값은 `repr` 만 가려진다. `str()` · f-string · `%s` 로그 형식은 비밀번호가 든 원문을 그대로 내므로 로그 · 체크포인트 · 오류 메시지에 넣지 않는다. `hostaddr` 는 문자열을 만든 시점에 해석해 고정하므로 오래 보관하지 말고 연결할 때마다 새로 만든다. 연결 뒤 실제 주소 확인은 이 경로에서 빠진다. `psycopg-pool` 은 #19 가 더한다. `setup()` 은 autocommit 연결을 요구할 수 있으니 #19 에서 확인한다
-- 체크포인트 테이블 위치(앱 역할 소유 스키마)와 `setup()` 권한을 정한다. 체크포인트에 원문 · 개인정보 · 비밀을 넣지 않는다
+- 체크포인트 테이블 위치와 `setup()` 권한은 13-5 의 역할 분리 계약을 따른다. 체크포인트에 원문 · 개인정보 · 비밀을 넣지 않는다
 
 **#18 이 넘기는 계약 (2026-12-11)** — 상세는 12절
 
@@ -265,7 +276,7 @@ docker compose up -d --wait && python scripts/db_env.py bootstrap && python scri
 - **#24 (DB 검색)**: 12-3 의 순서(① `access_sync_state` verified ② `access_current` inner join ③ 정밀도별 관측 정책 판정 ④ 판정용 적용 기간)와 관측 판정 계약. `access_sync_state` 확인 없이 검색하면 거부되는지 테스트한다
   - 단순 `observed_at <= as_of` 를 SQL 선행 필터로 쓰지 않는다(ADR-010 「보완: 관측 판정」). 테스트 조건: `day` 정밀도의 KST 같은 날 판이 결과에 나온다. `month` 정밀도에서 기준 시점과 관측 달이 같으면 `ObservationAmbiguous` 로 멈춘다. 결과가 `recon.knowledge.is_observable` 과 같다
   - 검색 경로에 운영 멈춤 수단을 둔다. 실패한 import 뒤에는 정상 import 가 끝날 때까지, 상태가 `verified` 여도 검색 · Context Builder 입력 · 본문 읽기를 하지 않는다. 테스트 조건: 이 상태에서 검색 결과와 Context Builder 입력이 0건
-- **#68 (역할 분리)**: 실패한 import 뒤의 운영 절차를 역할 구성에 맞춰 정한다. 관리 역할이 `access_sync_state` 를 `failed` 로 바꿔 DB 쪽에서도 막는 절차와 그 권한 범위를 정한다. 실행 역할이 상태 표에 쓸 수 있는 범위도 정한다. import 실패(종료 코드 0 아님 · 출력 없는 종료)를 운영자가 알아채는 확인 방법(`kms_consistency.py` 의 `checked_at` 비교 포함)도 docs/12 에 둔다
+- **#68 (역할 분리)**: 끝났다 — 실패한 import 뒤 DB 쪽 멈춤 절차 · 권한 범위는 13-4
 - **#27 (사람 승인)**: `pending` · `rejected` · `revoked` 와 그 승인 출처를 쓴다. import 는 이 값들을 바꾸지 않고 `approved` ↔ `withdrawn` 만 바꾼다. 파일 KMS 판의 승인 근거는 승인 목록(PR 리뷰)이며, #27 이 다른 출처를 더하면 출처 종류 CHECK 와 이 계약을 함께 고친다
 
 **공통**: 통합 테스트는 `RECON_DB_TESTS=1` 과 테스트 DB 이름 검사(`recon_test` · `recon_test_*`)를 재사용한다.
@@ -277,14 +288,14 @@ docker compose up -d --wait && python scripts/db_env.py bootstrap && python scri
 ### 12-1. 마이그레이션
 
 ```bash
-alembic upgrade head        # 저장소 루트. 접속은 RECON_DATABASE_URL (recon.db.load_settings)
+alembic upgrade head        # 저장소 루트. 접속은 RECON_DB_MIGRATION_URL (recon.db.load_migration_settings), 실행 역할 이름은 RECON_DB_APP_ROLE
 alembic current             # 버전 표 recon.alembic_version
 ```
 
 - 리비전 `0001_kms_schema` 은 `recon` 스키마에 다음 표를 만든다: `index_version` · `knowledge_doc` · `knowledge_pending` · `knowledge_doc_item` · `index_version_doc` · `access_current` · `doc_relation` · `knowledge_history` · `access_sync_state`
-- 지금은 앱 역할이 마이그레이션도 실행한다. 소유 역할과 실행 역할을 나누는 일은 #68 이 맡고, **운영 DB 검색 · 쓰기와 외부 배포의 전제 조건**이다
+- 리비전 `0002_runtime_grants` 는 표를 바꾸지 않고 실행 역할 권한만 13-1 매트릭스로 맞춘다 (#68). 마이그레이션은 마이그레이션 역할로만 실행하고, 실행 역할 접속 정보로는 실패한다
 - 이 PR 이 머지되기 전에 0001 을 고쳐 왔으므로, 그 사이 이전 0001 로 만든 로컬 DB 는 `alembic downgrade base` 뒤 다시 `upgrade head` 한다(이력이 지워지므로 개발 DB 에서만)
-- `downgrade base` 는 이 리비전이 만든 표 · 함수만 지운다. 이력도 함께 사라지므로 개발 · 테스트 DB 에서만 쓴다
+- `downgrade base` 는 이 리비전이 만든 표 · 함수만 지운다. 이력도 함께 사라지므로 개발 · 테스트 DB 에서만 쓴다. `downgrade 0001_kms_schema` 는 실행 역할 권한만 회수한다(13-3 롤백)
 
 ### 12-2. import
 
@@ -311,6 +322,7 @@ python scripts/kms_consistency.py                          # 표별 행 수 · d
 | `kms_approval_mismatch` | 목록에 있는 판의 `content_hash` · `edition_hash` 가 파일과 다르거나 파일 권한이 목록 상한보다 넓음. 그 판 권한 제외 · `access_sync_state=failed` | 판을 올리거나 목록을 고친다 (PR 리뷰) |
 | `kms_lock_timeout` | 다른 import 가 잠금을 오래 잡고 있음 (대기 상한 초과) | 다른 실행이 끝났는지 확인하고 다시 실행 |
 | `kms_access_unverifiable` | KMS 폴더를 읽을 수 없어 권한을 확인하지 못함. 커밋 직전 재검증에서 입력 경로가 신뢰 경계(링크 · junction · 기대 위치)를 벗어난 경우도 이 코드(최초 읽기에서는 `kms_invalid_knowledge`). `access_sync_state=failed` | 폴더 · 권한 확인 뒤 다시 실행 |
+| `kms_role_not_separated` | 실행 역할이 `recon` 스키마 · 객체를 소유하거나 `recon` CREATE 권한이 있다(단일 역할 구성). 잠금 · `syncing` 기록 **전에** 멈추므로 DB 에 아무것도 쓰지 않고, 이전 `verified` 가 남는다 — 아래 「실패한 import 뒤 운영 보호」 대상. `kms_consistency.py` 도 같은 코드로 멈춘다 | 13-2 이전 절차 |
 | `kms_import_failed` | 그 밖의 실패 | 다시 실행. 반복되면 사람이 확인 |
 
 **두 단계 실행 (권한 제한 먼저, 검증이 끝나야 검색 허용)**
@@ -338,7 +350,7 @@ Phase B 가 실패해 롤백돼도 Phase A 에서 막은 권한은 되살아나�
    - 검색(#24)과 Context Builder 입력
    - 지식 본문 읽기(청크 생성 포함)
    - 외부 임베딩 호출(#21)
-3. **복구.** 원인을 고치고 import 를 다시 돌려 1 의 정상 완료를 확인한 뒤에만 멈춤을 푼다. 실패 원인을 고칠 수 없으면 관리 역할이 `access_sync_state` 를 `failed` 로 바꿔 DB 쪽에서도 막는다(절차는 #68)
+3. **복구.** 원인을 고치고 import 를 다시 돌려 1 의 정상 완료를 확인한 뒤에만 멈춤을 푼다. 실패 원인을 고칠 수 없으면 마이그레이션 역할이 `access_sync_state` 를 `failed` 로 바꿔 DB 쪽에서도 막는다(절차 · 권한 범위는 13-4)
 
 ### 12-3. #24 검색 · #27 승인이 지킬 계약
 
@@ -365,7 +377,7 @@ Phase B 가 실패해 롤백돼도 Phase A 에서 막은 권한은 되살아나�
 
 - `knowledge_history` 는 추가만 된다. UPDATE · DELETE · TRUNCATE 는 트리거가 거부하고, `recorded_at` 은 넣는 값과 관계없이 DB 시각(`now()`)으로 정해진다. 판의 내용 · 해시 · 관측 칸도 바꾸거나 지울 수 없다
 - 앱 경로(코드 · CLI)에는 트리거를 끄거나 우회하는 기능이 없다
-- **복구는 관리 역할만 한다.** 5-1 절차를 따른다
+- **복구는 관리 역할만 한다.** 5-1 절차를 따른다. 실행 역할은 이력 UPDATE · DELETE · TRUNCATE 권한 자체가 없고(42501), 마이그레이션 역할(소유자)은 트리거가 거부한다(P0001). 트리거를 끄는 `--disable-triggers` 는 superuser 만 된다
   - 전체 DB 복구(`pg_restore --clean`)는 트리거를 데이터 뒤에 다시 만들므로 그대로 된다
   - 데이터 전용 복구는 이력 표 트리거가 `recorded_at` 을 덮어쓰므로 **`--disable-triggers` 를 반드시 붙인다** (`pg_restore --data-only --disable-triggers --single-transaction --exit-on-error`, 일반 SQL 은 `pg_dump --data-only --disable-triggers` 로 만든 것만). 이 옵션은 superuser 가 필요하다
 - 복구 뒤 `python scripts/kms_consistency.py` 출력이 백업 직전 출력과 같은지 본다. 시퀀스 값은 트랜잭션 스냅샷을 따르지 않으므로 두 출력 모두 import 가 돌지 않을 때 만든다(표별 행 수 · digest, 활성 판, 권한 동기화 상태, identity 시퀀스)
@@ -375,4 +387,189 @@ Phase B 가 실패해 롤백돼도 Phase A 에서 막은 권한은 되살아나�
 - `syncing` 기록 자체가 실패하거나 `syncing` 을 쓰기 전에 끝나면 이전 `verified` 와 권한 행이 남는다. 입력을 읽기 전이라 바뀌지 않은 것은 DB 에 저장된 권한뿐이다. 파일 KMS 에서는 이미 철회됐을 수 있으므로, 이 상태의 `verified` 로는 권한 유효성을 보장하지 못한다. DB 만으로 막을 수 없는 구간이라, CLI 실패 코드를 보고 정상 import 까지 검색 · 본문 읽기 · 외부 임베딩을 멈추는 운영 보호(12-2 「실패한 import 뒤 운영 보호」)로 막는다
 - import 가 도는 동안(`syncing`)에는 바뀐 것이 없어도 검색이 잠시 막힌다. 실행 중 중단되면 다음 정상 import 까지 막힌 채다(fail-closed)
 - 경로 검사(링크 · junction · 기대 위치)와 실제 읽기 사이에 경로를 바꾸는 경쟁은 세 OS 에서 이식 가능한 방법으로 완전히 막지 못한다. 처음 읽기와 커밋 직전 재검증 모두 읽기 전에 경계를 다시 확인하고, 해시가 달라지면 `kms_input_changed` 로 거부해 좁힌다. KMS 폴더 쓰기 권한은 저장소 관리자로 한정한다
-- 앱 역할이 테이블 소유자라 SQL 을 직접 실행하면 트리거를 지우거나 끌 수 있고, `alembic downgrade` 는 추가 전용 이력까지 표째로 지운다. 역할 분리(#68) 전까지는 운영 데이터에 쓰지 않는다
+- 역할 분리(#68) 뒤에도 마이그레이션 · 관리 자격 증명을 가진 사람은 트리거를 끄거나 `alembic downgrade` 로 이력을 표째로 지울 수 있다(소유자 · superuser). 이 자격 증명은 앱 실행 환경에 두지 않는다
+- 실행 역할은 import 가 `verified` 를 써야 하므로 `access_sync_state.status` UPDATE 권한이 있다. 실행 역할 자격 증명을 가진 사람은 SQL 로 직접 `verified` 를 쓸 수 있다 (13-4, 2026-12-11 결정: 별도 역할 · 멈춤 표는 두지 않음)
+
+## 13. 역할 분리 (E11-06 #68)
+
+트리거 보호(이력 추가 전용 · 판 불변 칸, 12-4)를 DB 권한의 경계로 만든다. 스키마를 소유하는 마이그레이션 역할과, 필요한 표 · 칸에 필요한 권한만 가진 실행 역할을 나눈다. 결정 근거는 #68 (2026-12-11 사람 승인).
+
+### 13-1. 역할 · 권한 매트릭스
+
+| 역할 | 속성 | 소유 | 쓰는 곳 |
+|---|---|---|---|
+| 관리 `postgres` | 이미지 superuser | DB `recon`, 확장 `vector` | `bootstrap`, 기존 볼륨 이전(13-2), 백업, 전체 · 데이터 전용 복구(5-1 · 12-4) |
+| 마이그레이션 `recon_migrator` | LOGIN, 관리 권한 · 멤버십 없음. DB 에 CONNECT 만 | `recon` 스키마와 그 안의 표 · 시퀀스 · 함수 · 트리거 · 버전 표 전부 | `alembic upgrade`, 실패한 import 뒤 운영 멈춤(13-4) |
+| 실행 `recon_app` | LOGIN, 관리 권한 · 멤버십 없음. DB 에 CONNECT · TEMPORARY | 없음 | `check` · `kms_import` · `kms_consistency` · 이후 런타임 |
+
+실행 역할 권한(리비전 `0002_runtime_grants` 가 주고 `check` 가 **유효 권한** 기준으로 검사, 코드 원본 `recon.db.RUNTIME_PRIVILEGES`):
+
+| 표 | SELECT | INSERT | UPDATE | DELETE |
+|---|---|---|---|---|
+| `alembic_version` | ● | | | |
+| `index_version` | ● | ● | `status` · `activated_at` · `retired_at` 칸만 | |
+| `knowledge_doc` | ● | ● | `effective_from` · `effective_to` · `kms_path` · `approval_status` · `file_hash` · `approval_source_kind` · `approval_source_path` · `approval_source_hash` 칸만 | |
+| `knowledge_pending` | ● | ● | `content_hash` · `file_hash` · `kms_path` · `last_seen_index_version_id` 칸만 | ● |
+| `knowledge_doc_item` · `index_version_doc` · `knowledge_history` | ● | ● | | |
+| `access_current` | ● | ● | `access_scope` · `source_file_hash` · `updated_at` 칸만 | ● |
+| `doc_relation` | ● | ● | `approval_status` · `origin_hash` · `approval_source_hash` 칸만 | |
+| `access_sync_state` | ● | ● | `status` · `checked_at` · `manifest_digest` 칸만 | |
+
+- 모든 표: TRUNCATE · REFERENCES · TRIGGER · MAINTAIN 없음. ALTER · DROP · `DISABLE TRIGGER` 는 소유자만 된다
+- identity 시퀀스 3개는 SELECT 만(`kms_consistency` 가 `last_value` 를 읽음). identity 칸 INSERT 는 시퀀스 권한을 쓰지 않으며, `nextval` · `setval` 직접 호출은 거부된다 (2026-12-11 PG 18.7 실측)
+- `recon` 함수 3개는 `PUBLIC` EXECUTE 를 회수한다. 트리거는 EXECUTE 권한 없이도 발화한다(실측)
+- `recon` 스키마: 실행 역할 USAGE 만(CREATE 없음). `PUBLIC` 에는 스키마 · 표 · 칸 · 시퀀스 · 함수 권한이 없다. `recon` 대상 · 실행 역할 소유의 기본 권한(`pg_default_acl`)은 두지 않는다. GRANT OPTION 은 누구에게도 주지 않는다
+- 두 겹 보호: 실행 역할의 금지 작업은 권한 오류(SQLSTATE 42501), 소유자의 이력 UPDATE · TRUNCATE · 불변 칸 변경은 트리거 오류(P0001 `immutable_record`)로 거부된다
+- `check` 가 실패로 보는 것: 기대 리비전 아님, 실행 역할의 관리 속성 · 멤버십 · `SET ROLE` 가능한 다른 역할, 실행 역할 소유 객체(공유 객체 포함), 위 매트릭스와 다른 표 · 칸 · 시퀀스 · 함수 유효 권한(빠진 권한 포함), GRANT OPTION, `PUBLIC` 권한, 기본 권한
+- 실행 역할 이름은 비밀이 아닌 `RECON_DB_APP_ROLE` 로 0002 에 넘긴다. 0002 는 그 역할이 LOGIN · 관리 권한 없음 · 현재 마이그레이션 역할이 아님 · 마이그레이션/관리 역할과 서로 멤버 아님(간접 포함) · `recon` 객체 소유 아님을 확인하지 못하면 아무것도 바꾸지 않고 실패한다. 역할 이름은 식별자 인용으로만 SQL 에 넣는다
+
+### 13-2. 기존 단일 역할 볼륨 이전 (사람 실행)
+
+#68 이전 볼륨은 실행 역할이 `recon` 스키마 · 객체를 소유한다. 새 코드에서 `bootstrap` 은 `Single-role schema detected` 로, `kms_import` · `kms_consistency` 는 `kms_role_not_separated` 로 멈춘다. 다음 절차로 옮긴다. **스크립트 · CI · 테스트는 개발 볼륨에서 이 절차를 자동 실행하지 않는다.** `REASSIGN OWNED` 는 그 DB 의 대상 역할 소유 객체 전부를 옮기므로 쓰지 않고, 허용 목록의 객체만 객체별로 옮긴다.
+
+아래 SQL 은 `psql` 변수로 역할 이름을 받는다. 관리 역할로 업무 DB 에 접속한다.
+
+```bash
+docker compose exec -T db psql -U postgres -d recon -v ON_ERROR_STOP=1 \
+  -v owner_role=recon_app -v new_owner=recon_migrator -v app_role=recon_app -v migrator_role=recon_migrator
+```
+
+1. import 가 돌지 않는 상태에서 `python scripts/kms_consistency.py` 출력을 저장할 수 없으므로(`kms_role_not_separated`), **이전 커밋의 코드**로 출력을 저장하거나 관리 역할로 전체 백업(`-Fc`, 5-1)을 먼저 만든다. 백업 없이 진행하지 않는다
+2. 사전 확인: 아래 질의를 `owner_role=recon_app` 으로 실행한다. **결과가 0행이 아니면 이전하지 않고 멈춘다** (예상 밖 객체 · 공유 객체 · 다른 DB 의 객체 · 기본 권한 · 빠진 객체). 원인을 사람이 확인한다
+
+<!-- e1106:ownership-precheck -->
+```sql
+WITH owner AS (SELECT oid FROM pg_roles WHERE rolname = :'owner_role'),
+expected_tables(name) AS (VALUES ('alembic_version'), ('index_version'), ('knowledge_doc'),
+    ('knowledge_pending'), ('knowledge_doc_item'), ('index_version_doc'), ('access_current'),
+    ('doc_relation'), ('knowledge_history'), ('access_sync_state')),
+expected_seqs(name) AS (VALUES ('index_version_index_version_id_seq'),
+    ('doc_relation_relation_id_seq'), ('knowledge_history_history_id_seq')),
+expected_funcs(name) AS (VALUES ('history_recorded_at'), ('reject_immutable'), ('protect_knowledge_doc')),
+tbl AS (SELECT c.oid, c.reltoastrelid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'recon' AND c.relkind = 'r' AND c.relname IN (SELECT name FROM expected_tables)),
+owned_rel AS (SELECT c.oid, c.relkind, n.nspname, c.relname FROM pg_class c
+              JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relowner = (SELECT oid FROM owner))
+SELECT 'unexpected relation' AS problem, nspname || '.' || relname AS object FROM owned_rel o
+ WHERE NOT ((o.nspname = 'recon' AND o.relkind = 'r' AND o.oid IN (SELECT oid FROM tbl))
+         OR (o.nspname = 'recon' AND o.relkind = 'S' AND o.relname IN (SELECT name FROM expected_seqs))
+         OR (o.nspname = 'pg_toast' AND o.relkind = 't' AND o.oid IN (SELECT reltoastrelid FROM tbl))
+         OR (o.relkind = 'i' AND EXISTS (SELECT 1 FROM pg_index i WHERE i.indexrelid = o.oid
+               AND (i.indrelid IN (SELECT oid FROM tbl) OR i.indrelid IN (SELECT reltoastrelid FROM tbl)))))
+UNION ALL
+SELECT 'missing relation', 'recon.' || name FROM expected_tables
+ WHERE NOT EXISTS (SELECT 1 FROM owned_rel WHERE nspname = 'recon' AND relkind = 'r' AND relname = name)
+UNION ALL
+SELECT 'missing sequence', 'recon.' || name FROM expected_seqs
+ WHERE NOT EXISTS (SELECT 1 FROM owned_rel WHERE nspname = 'recon' AND relkind = 'S' AND relname = name)
+UNION ALL
+SELECT 'unexpected function', p.oid::regprocedure::text FROM pg_proc p
+  JOIN pg_namespace n ON n.oid = p.pronamespace
+ WHERE p.proowner = (SELECT oid FROM owner)
+   AND NOT (n.nspname = 'recon' AND p.pronargs = 0 AND p.proname IN (SELECT name FROM expected_funcs))
+UNION ALL
+SELECT 'missing function', 'recon.' || name || '()' FROM expected_funcs
+ WHERE NOT EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                    WHERE n.nspname = 'recon' AND p.proname = name AND p.pronargs = 0
+                      AND p.proowner = (SELECT oid FROM owner))
+UNION ALL
+SELECT 'unexpected type', t.oid::regtype::text FROM pg_type t
+ WHERE t.typowner = (SELECT oid FROM owner)
+   AND t.typrelid NOT IN (SELECT oid FROM owned_rel)
+   AND t.typelem NOT IN (SELECT reltype FROM pg_class WHERE oid IN (SELECT oid FROM owned_rel))
+UNION ALL
+SELECT 'unexpected schema', nspname FROM pg_namespace
+ WHERE nspowner = (SELECT oid FROM owner) AND nspname <> 'recon'
+UNION ALL
+SELECT 'schema owner differs', 'recon' WHERE NOT EXISTS
+  (SELECT 1 FROM pg_namespace WHERE nspname = 'recon' AND nspowner = (SELECT oid FROM owner))
+UNION ALL
+SELECT 'default privileges', defaclobjtype::text FROM pg_default_acl WHERE defaclrole = (SELECT oid FROM owner)
+UNION ALL
+SELECT 'shared or other database object', coalesce(d.datname, '(shared)') || ':' || s.classid::regclass::text
+  FROM pg_shdepend s LEFT JOIN pg_database d ON d.oid = s.dbid
+ WHERE s.refclassid = 'pg_authid'::regclass AND s.refobjid = (SELECT oid FROM owner) AND s.deptype = 'o'
+   AND (s.dbid = 0 OR s.dbid <> (SELECT oid FROM pg_database WHERE datname = current_database())
+        OR s.classid NOT IN ('pg_class'::regclass, 'pg_proc'::regclass, 'pg_type'::regclass,
+                             'pg_namespace'::regclass));
+```
+
+3. 마이그레이션 역할을 만들고 DB 접속만 준다. 비밀번호는 `\password` 로 넣어 평문이 서버 로그에 남지 않게 한다
+
+<!-- e1106:create-migrator -->
+```sql
+CREATE ROLE :"migrator_role" LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+GRANT CONNECT ON DATABASE recon TO :"migrator_role";
+```
+
+   이어서 `\password recon_migrator` 로 `.env` 의 `RECON_DB_MIGRATION_PASSWORD` 와 같은 값을 넣는다 (DB 이름이 `recon` 이 아니면 `GRANT` 의 DB 이름을 바꾼다)
+4. 소유권 이전: 한 트랜잭션으로 허용 목록 객체만 옮긴다(`new_owner=recon_migrator`). identity 시퀀스 · 인덱스 · TOAST · 행 타입은 표를 따라간다. 이어서 실행 역할에 스키마 USAGE 를 준다
+
+<!-- e1106:ownership-transfer -->
+```sql
+BEGIN;
+ALTER SCHEMA recon OWNER TO :"new_owner";
+ALTER TABLE recon.alembic_version OWNER TO :"new_owner";
+ALTER TABLE recon.index_version OWNER TO :"new_owner";
+ALTER TABLE recon.knowledge_doc OWNER TO :"new_owner";
+ALTER TABLE recon.knowledge_pending OWNER TO :"new_owner";
+ALTER TABLE recon.knowledge_doc_item OWNER TO :"new_owner";
+ALTER TABLE recon.index_version_doc OWNER TO :"new_owner";
+ALTER TABLE recon.access_current OWNER TO :"new_owner";
+ALTER TABLE recon.doc_relation OWNER TO :"new_owner";
+ALTER TABLE recon.knowledge_history OWNER TO :"new_owner";
+ALTER TABLE recon.access_sync_state OWNER TO :"new_owner";
+ALTER FUNCTION recon.history_recorded_at() OWNER TO :"new_owner";
+ALTER FUNCTION recon.reject_immutable() OWNER TO :"new_owner";
+ALTER FUNCTION recon.protect_knowledge_doc() OWNER TO :"new_owner";
+COMMIT;
+```
+
+<!-- e1106:grant-schema-usage -->
+```sql
+GRANT USAGE ON SCHEMA recon TO :"app_role";
+```
+
+5. 사후 확인: 2 의 질의를 `owner_role=recon_migrator` 로 실행해 0행인지, `owner_role=recon_app` 으로 실행해 「빠진 객체」 · 「스키마 소유자 다름」 외의 행이 없는지 본다
+6. `.env` 에 `RECON_DB_MIGRATION_URL` · `RECON_DB_MIGRATION_PASSWORD` · `RECON_DB_APP_ROLE` 을 넣고 마이그레이션 역할로 `alembic upgrade head`. 0002 가 실행 역할 · `PUBLIC` 의 남은 권한(소유자였던 시기의 칸 단위 권한 포함)을 회수하고 매트릭스만 준다. 권한 정리가 자동이라고 가정하지 않는다 — 7 이 확인한다
+7. `python scripts/db_env.py bootstrap` → `python scripts/db_env.py check` → `python scripts/kms_consistency.py` 출력이 1 의 출력과 같은지(행 수 · digest · 활성 판 · 동기화 상태 · 시퀀스) → `python scripts/kms_import.py` 가 `unchanged`
+
+### 13-3. 롤백
+
+- 4 가 실패하면 트랜잭션 전체가 되돌아간다. 3 만 끝났으면 관리 역할이 `REVOKE CONNECT ON DATABASE recon FROM recon_migrator` → `DROP ROLE recon_migrator` (소유 객체 없음을 2 의 질의로 먼저 확인)
+- 6 뒤 되돌리기: ① 마이그레이션 역할로 `alembic downgrade 0001_kms_schema`(실행 역할 권한만 회수) ② 2 의 질의를 `owner_role=recon_migrator` 로 실행해 0행인지 확인한다. 이전 뒤 새로 생긴 객체가 있으면 되돌리지 않고 멈춘 뒤 아래 백업 복구로 간다 ③ 4 의 이전 SQL 을 `new_owner=recon_app` 으로 실행(같은 허용 목록 객체만 되돌림, `REASSIGN OWNED` 쓰지 않음) ④ `REVOKE CONNECT ON DATABASE recon FROM recon_migrator` → `DROP ROLE recon_migrator` ⑤ 이전 커밋의 코드로 되돌린다
+- 위가 실패하거나 데이터가 의심되면: 새 볼륨에 1 의 전체 백업을 이전 커밋의 코드 · 5-1 절차로 복구한다
+
+### 13-4. 실패한 import 뒤 DB 쪽 멈춤
+
+12-2 「실패한 import 뒤 운영 보호」 3 의 DB 쪽 멈춤이다. 원인을 고칠 수 없거나 바로 고치지 못할 때 쓴다.
+
+- **누가**: 마이그레이션 역할(표 소유자). 실행 역할 자격 증명으로 하지 않는다. 관리 역할도 되지만 superuser 를 쓰지 않는다
+- **동시성**: import 와 같은 세션 advisory lock(`recon.kms_db._LOCK_ID` = `4985820345547836755`)을 먼저 잡는다. 도는 중인 import 가 끝날 때까지 기다린 뒤 `failed` 를 쓰므로, 진행 중 import 의 `syncing` → `verified` 가 관리자의 `failed` 를 덮어쓰지 않는다
+
+<!-- e1106:operational-hold -->
+```sql
+SET lock_timeout = '60s';
+SELECT pg_advisory_lock(4985820345547836755);
+BEGIN;
+INSERT INTO recon.access_sync_state (id, status, checked_at, manifest_digest)
+VALUES (1, 'failed', now(), NULL)
+ON CONFLICT (id) DO UPDATE SET status = 'failed', checked_at = now(), manifest_digest = NULL;
+COMMIT;
+SELECT pg_advisory_unlock(4985820345547836755);
+```
+
+  `pg_advisory_unlock` 결과가 `t` 인지 본다. `lock_timeout` 으로 실패하면 import 가 오래 돌고 있는 것이므로 그 실행을 확인한 뒤 다시 한다
+
+- **해제**: 별도 해제 명령은 없다. 원인을 고친 뒤 사람이 import 를 돌려 정상 완료(종료 코드 0 + `imported` · `unchanged`)를 확인하는 것으로만 푼다. 정상 import 가 `syncing` → `verified` 를 쓴다
+- 멈춤 중에는 예약 · 반복 import 를 멈춘다. 원인을 고치기 전에 성공한 import 가 멈춤을 풀지 않게 하기 위해서다
+- **실행 역할이 상태 표에 쓸 수 있는 범위**: `access_sync_state` 의 INSERT 와 `status` · `checked_at` · `manifest_digest` 칸 UPDATE (import 의 `syncing` · `verified` · `failed` 기록에 필요). DELETE · TRUNCATE · `id` 변경은 없다
+- **잔여 위험 (2026-12-11 결정, 받아들임)**: 위 권한 때문에 실행 역할 자격 증명을 가진 사람은 SQL 로 직접 `verified` 를 쓸 수 있다. 별도 역할이나 멈춤 전용 표는 두지 않는다. 실행 역할 자격 증명은 런타임 환경에만 두고, 상태 변화는 `checked_at` 과 import 실행 기록을 대조해 확인한다
+- **감지**는 12-2 그대로다: 종료 코드 0 과 `imported` · `unchanged` 가 함께 있을 때만 정상, 종료 코드가 0 이 아니거나 출력 없이 끝나면 실패. 실패한 실행의 시작 시각보다 `kms_consistency.py` 의 `access_sync_state.checked_at` 이 이르면 남아 있는 `verified` 는 그 실행 전의 값이다. `kms_role_not_separated` 도 쓰기 전에 멈추는 실패이므로 같은 규칙으로 본다
+
+### 13-5. 후속 이슈 인계
+
+- **공통**: 새 표 · 권한은 각 이슈의 Alembic 리비전으로 마이그레이션 역할이 만든다. 같은 PR 에서 ① 그 리비전에서 실행 역할에 필요한 최소 권한만 부여(`RECON_DB_APP_ROLE`, 식별자 인용) ② `recon.db.RUNTIME_PRIVILEGES` · `RUNTIME_SEQUENCES` ③ `recon.db.EXPECTED_SCHEMA_REVISION`(import · `check` 가 함께 씀) ④ 13-1 매트릭스 ⑤ 이전 허용 목록이 바뀌면 13-2 질의를 고친다. 미래 기능을 예상해 권한을 미리 주지 않는다
+- **#19 체크포인터**: 체크포인트 표는 마이그레이션 역할이 리비전으로 만든다. `setup()` 같은 DDL 을 실행 역할 런타임에서 부르지 않는다(필요하면 앱 경로 밖의 초기화 명령을 마이그레이션 역할로). 실행 역할에는 체크포인트 표 DML 만 준다. 체크포인트(삭제 · 덮어쓰기 가능)와 감사 이력(추가 전용)은 같은 표에 두지 않는다
+- **#21 임베딩 · #24 검색**: 검색은 SELECT 만 필요할 가능성이 높다 — 쓰기 권한을 미리 주지 않는다. 12-3 · 11절 계약(`access_sync_state` 확인 · 운영 멈춤)은 그대로다
+- **#27 사람 승인**: `pending` · `rejected` · `revoked` 와 승인 기록 쓰기는 지금 실행 역할의 `approval_status` · `approval_source_*` 칸 UPDATE 로 기술적으로 가능하다. 사람 승인 경로를 별도 역할로 나눌지는 #27 에서 정한다
