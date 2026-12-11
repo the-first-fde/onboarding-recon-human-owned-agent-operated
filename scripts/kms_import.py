@@ -1,5 +1,6 @@
 """Import the fixed repository file KMS into PostgreSQL."""
 import argparse
+import os
 from pathlib import Path
 import sys
 
@@ -8,7 +9,7 @@ sys.path.insert(0, str(ROOT / 'src'))
 sys.path.insert(0, str(ROOT))
 
 from recon.access import KnowledgePolicyError
-from recon.db import DbError, DbConfigError, DbAuthError, DbConnectionError, DbExtensionError, classify_error, create_engine, load_settings
+from recon.db import DbError, DbConfigError, DbAuthError, DbConnectionError, DbExtensionError, assert_runtime_environment, classify_error, create_engine, load_settings
 from recon.kms_db import KmsImportError, import_knowledge, is_dbapi_error
 from recon.snapshot import ObservationAmbiguous
 
@@ -19,6 +20,11 @@ class _SafeParser(argparse.ArgumentParser):
 
 
 def main(argv=None):
+    try:
+        assert_runtime_environment(os.environ)
+    except DbConfigError as error:
+        print(f'DbConfigError: {error}', file=sys.stderr)
+        return 2
     parser = _SafeParser()
     parser.add_argument('--allow-replay-assumptions', action='store_true')
     engine = None

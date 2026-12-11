@@ -1,6 +1,16 @@
 import socket
+import os
 
 import pytest
+
+
+def clear_db_credentials(monkeypatch, *, migration=False):
+    keys = {'POSTGRES_PASSWORD', 'RECON_DB_ADMIN_URL', 'PGPASSWORD', 'PGPASSFILE'}
+    if not migration:
+        keys.update({'RECON_DB_MIGRATION_URL', 'RECON_DB_MIGRATION_PASSWORD'})
+    for key in list(os.environ):
+        if key.upper() in keys:
+            monkeypatch.delenv(key, raising=False)
 
 
 @pytest.fixture

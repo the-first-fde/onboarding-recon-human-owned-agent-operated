@@ -1,6 +1,8 @@
-"""Alembic uses the application's validated local connection settings."""
+"""Alembic uses the validated migration connection settings."""
+import os
+
 from alembic import context
-from recon.db import create_engine, load_settings
+from recon.db import assert_migration_environment, create_engine, load_migration_settings
 
 
 def run_migrations_offline():
@@ -11,7 +13,7 @@ def run_migrations_offline():
 
 
 def run_migrations_online():
-    engine = create_engine(load_settings())
+    engine = create_engine(load_migration_settings())
     try:
         with engine.connect() as connection:
             context.configure(connection=connection, version_table_schema='recon')
@@ -21,6 +23,7 @@ def run_migrations_online():
         engine.dispose()
 
 
+assert_migration_environment(os.environ)
 if context.is_offline_mode():
     run_migrations_offline()
 else:

@@ -7,7 +7,7 @@ from threading import Event
 import time
 
 import pytest
-from test_db_integration import isolated_objects  # noqa: F401
+from test_db_integration import isolated_objects, run_migration  # noqa: F401
 from test_kms_import_unit import knowledge_bytes
 
 pytestmark = pytest.mark.skipif(os.environ.get('RECON_DB_TESTS') != '1', reason='RECON_DB_TESTS is not enabled')
@@ -23,8 +23,9 @@ def kms(isolated_objects, monkeypatch, tmp_path):
     ctx = isolated_objects
     ctx['created_dbs'].update((ctx['db'],ctx['staging']))
     bootstrap(ctx['env'])
-    monkeypatch.setenv('RECON_DATABASE_URL', ctx['env']['RECON_DATABASE_URL'])
-    command.upgrade(Config(str(ROOT / 'alembic.ini')), 'head')
+    for key in ('RECON_DATABASE_URL', 'RECON_DB_MIGRATION_URL', 'RECON_DB_APP_ROLE'):
+        monkeypatch.setenv(key, ctx['env'][key])
+    run_migration(command.upgrade, Config(str(ROOT / 'alembic.ini')), 'head')
     engine = create_engine(load_settings())
     root = tmp_path / 'data' / 'knowledge'
     root.mkdir(parents=True)
@@ -40,6 +41,16 @@ def kms(isolated_objects, monkeypatch, tmp_path):
     (tmp_path / 'rules' / 'kms_approved_editions.yaml').write_text(yaml.safe_dump(approvals), encoding='utf-8', newline='\n')
     yield engine, root, rules
     engine.dispose()
+
+
+@pytest.fixture
+def migration_engine(isolated_objects):
+    from recon.db import DbSettings, create_engine
+    engine = create_engine(DbSettings(isolated_objects['env']['RECON_DB_MIGRATION_URL']))
+    try:
+        yield engine
+    finally:
+        engine.dispose()
 
 
 def _import_knowledge(engine, root, rules, **kwargs):
@@ -503,7 +514,7 @@ def test_s3_pending_disappeared_file_is_removed(kms):
 
 
 @pytest.mark.parametrize('status', ['pending', 'rejected', 'revoked'])
-def test_s4_manual_relation_state_and_source_never_change(kms, status):
+def test_s4_manual_relation_state_and_source_never_change(kms, migration_engine, status):
     engine, root, rules = kms
     registry = '''docs:
   - doc_id: synthetic-page
@@ -514,7 +525,7 @@ def test_s4_manual_relation_state_and_source_never_change(kms, status):
 '''
     rules.write_text(registry, encoding='utf-8', newline='\n')
     assert _import_knowledge(engine, root, rules)
-    with engine.begin() as conn:
+    with migration_engine.begin() as conn:
         conn.exec_driver_sql('''UPDATE recon.doc_relation SET approval_status=%s,
             approval_source_path='synthetic/manual',approval_source_hash=%s,origin_hash=%s''',
             (status, 'e'*64, 'd'*64))
@@ -777,3 +788,20 @@ def test_y2_changed_parent_link_is_rejected_before_external_read(kms, monkeypatc
         _import_knowledge(engine, root, rules, before_commit=replace)
     assert reads == []
     assert _rows(engine, 'SELECT status,manifest_digest FROM recon.access_sync_state') == [('failed', None)]
+
+
+def test_single_role_stops_import_and_consistency_before_writes(kms, isolated_objects):
+    from psycopg import sql
+    from recon.db import DbSettings, connect_psycopg
+    from recon.kms_db import KmsImportError, consistency
+    engine, root, rules = kms
+    ctx = isolated_objects
+    with connect_psycopg(DbSettings(ctx['env']['RECON_DB_ADMIN_URL']), dbname=ctx['db']) as conn:
+        before = conn.execute('SELECT * FROM recon.access_sync_state ORDER BY id').fetchall()
+        conn.execute(sql.SQL('ALTER SCHEMA recon OWNER TO {}').format(sql.Identifier(ctx['role'])))
+    with pytest.raises(KmsImportError, match='^kms_role_not_separated$'):
+        _import_knowledge(engine, root, rules)
+    with pytest.raises(KmsImportError, match='^kms_role_not_separated$'):
+        consistency(engine)
+    with connect_psycopg(DbSettings(ctx['env']['RECON_DB_ADMIN_URL']), dbname=ctx['db']) as conn:
+        assert conn.execute('SELECT * FROM recon.access_sync_state ORDER BY id').fetchall() == before

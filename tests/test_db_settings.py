@@ -12,6 +12,133 @@ ROOT = Path(__file__).resolve().parents[1]
 URL = 'postgresql+psycopg://recon_app:secret-mark@127.0.0.1:5432/recon'
 
 
+def test_migration_settings_are_separate_and_redacted():
+    from recon.db import load_migration_settings
+    url = 'postgresql+psycopg://migrator:migration-secret@127.0.0.1:5432/recon'
+    with pytest.raises(DbConfigError):
+        load_settings({'RECON_DB_MIGRATION_URL': url})
+    with pytest.raises(DbConfigError):
+        load_migration_settings({'RECON_DATABASE_URL': URL})
+    assert 'migration-secret' not in repr(load_migration_settings({'RECON_DB_MIGRATION_URL': url}))
+
+
+def test_bootstrap_role_configuration():
+    from scripts.db_env import _config
+    env = {'RECON_DB_ADMIN_URL': 'postgresql+psycopg://admin:admin-password-long@127.0.0.1:5432/postgres',
+           'RECON_DATABASE_URL': 'postgresql+psycopg://app:application-password@127.0.0.1:5432/recon',
+           'RECON_DB_APP_PASSWORD': 'application-password', 'RECON_DB_APP_ROLE': 'app',
+           'RECON_DB_MIGRATION_URL': 'postgresql+psycopg://migrator:migration-password@127.0.0.1:5432/recon',
+           'RECON_DB_MIGRATION_PASSWORD': 'migration-password'}
+    assert _config(env).role == 'app'
+    for key, value in [('RECON_DB_APP_ROLE', 'other'),
+                       ('RECON_DB_MIGRATION_URL', env['RECON_DATABASE_URL']),
+                       ('RECON_DB_MIGRATION_PASSWORD', 'wrong')]:
+        with pytest.raises(DbConfigError):
+            _config({**env, key: value})
+    quoted = {**env, 'RECON_DB_APP_ROLE': 'App % " Role',
+              'RECON_DATABASE_URL': 'postgresql+psycopg://App%20%25%20%22%20Role:application-password@127.0.0.1:5432/recon'}
+    assert _config(quoted).role == 'App % " Role'
+
+
+def test_alembic_uses_only_migration_settings(monkeypatch):
+    from conftest import clear_db_credentials
+    clear_db_credentials(monkeypatch, migration=True)
+    import runpy
+    from types import SimpleNamespace
+    import alembic
+    import recon.db
+    called = []
+    class Engine:
+        def connect(self):
+            class Connection:
+                def __enter__(self): return self
+                def __exit__(self, *args): pass
+            return Connection()
+        def dispose(self): pass
+    class Transaction:
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+    monkeypatch.setattr(alembic, 'context', SimpleNamespace(
+        is_offline_mode=lambda: False, configure=lambda **kw: None,
+        begin_transaction=Transaction, run_migrations=lambda: None))
+    monkeypatch.delenv('RECON_DATABASE_URL', raising=False)
+    monkeypatch.delenv('POSTGRES_PASSWORD', raising=False)
+    monkeypatch.delenv('RECON_DB_ADMIN_URL', raising=False)
+    monkeypatch.setenv('RECON_DB_MIGRATION_URL', 'postgresql+psycopg://migrator:secret@127.0.0.1:5432/recon')
+    monkeypatch.setattr(recon.db, 'create_engine', lambda settings: called.append(settings) or Engine())
+    runpy.run_path(str(ROOT / 'migrations' / 'env.py'))
+    assert called[0].connection_parameters()['user'] == 'migrator'
+
+
+def test_runtime_revision_matches_approved_matrix():
+    import importlib.util
+    from recon.db import EXPECTED_SCHEMA_REVISION, RUNTIME_PRIVILEGES, RUNTIME_SEQUENCES
+    path = ROOT / 'migrations' / 'versions' / '0002_runtime_grants.py'
+    spec = importlib.util.spec_from_file_location('runtime_grants_test', path)
+    revision = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(revision)
+    assert revision.revision == EXPECTED_SCHEMA_REVISION
+    assert revision.down_revision == '0001_kms_schema'
+    assert revision._TABLES == RUNTIME_PRIVILEGES
+    assert set(revision._SEQUENCES) == RUNTIME_SEQUENCES
+
+
+def test_migration_role_query_avoids_reserved_alias(monkeypatch):
+    import importlib.util
+    from sqlalchemy.dialects.postgresql.psycopg import dialect as pg_dialect
+    path = ROOT / 'migrations' / 'versions' / '0002_runtime_grants.py'
+    spec = importlib.util.spec_from_file_location('runtime_grants_alias_test', path)
+    revision = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(revision)
+    seen = []
+    class Result:
+        def scalar_one(self): return True
+    class Connection:
+        dialect = pg_dialect()
+        def execute(self, statement, params):
+            seen.append((str(statement), params))
+            return Result()
+    monkeypatch.setenv('RECON_DB_APP_ROLE', 'App % " Role')
+    assert revision._role(Connection()) == '"App %% "" Role"'
+    assert 'pg_roles current_role' not in seen[0][0].lower()
+    assert seen[0][1]['role'] == 'App % " Role'
+
+
+def test_runtime_sequence_acl_uses_sequence_default(monkeypatch):
+    import recon.db as db
+    monkeypatch.setattr(db, 'RUNTIME_PRIVILEGES', {})
+    monkeypatch.setattr(db, 'RUNTIME_SEQUENCES', frozenset())
+    monkeypatch.setattr(db, '_check_app_schema', lambda conn: None)
+    seen = []
+    class Result:
+        def __init__(self, query): self.query = query
+        def one(self): return (True, True, True, True, True)
+        def all(self): return []
+        def scalar_one(self): return False
+    class Connection:
+        def exec_driver_sql(self, query, *args):
+            seen.append(query)
+            return Result(query)
+    db.check_runtime_privileges(Connection())
+    acl = next(query for query in seen if 'acldefault(CASE' in query)
+    assert "THEN 's'::\"char\"" in acl
+
+
+@pytest.mark.parametrize(('privileges', 'accepted'), [((True, False), True), ((True, True), False), ((False, False), False)])
+def test_check_schema_requires_usage_without_create(privileges, accepted):
+    from recon.db import _check_app_schema
+    class Connection:
+        def exec_driver_sql(self, *args):
+            return self
+        def one_or_none(self):
+            return ('recon', *privileges)
+    if accepted:
+        _check_app_schema(Connection())
+    else:
+        with pytest.raises(DbConfigError):
+            _check_app_schema(Connection())
+
+
 def test_missing_and_masked():
     with pytest.raises(DbConfigError):
         load_settings({})
@@ -74,8 +201,11 @@ def test_check_cli_hides_secret_on_connection_failure():
     pytest.importorskip('sqlalchemy')
     pytest.importorskip('psycopg')
     env = dict(os.environ, RECON_DATABASE_URL='postgresql+psycopg://user:unique-secret@127.0.0.1:1/recon')
-    for key in ('PGHOST', 'PGHOSTADDR', 'PGSERVICE', 'PGSERVICEFILE', 'PGOPTIONS'):
-        env.pop(key, None)
+    for key in list(env):
+        if key.upper() in {'PGHOST', 'PGHOSTADDR', 'PGSERVICE', 'PGSERVICEFILE', 'PGOPTIONS',
+                           'PGPASSWORD', 'PGPASSFILE', 'POSTGRES_PASSWORD', 'RECON_DB_ADMIN_URL',
+                           'RECON_DB_MIGRATION_URL', 'RECON_DB_MIGRATION_PASSWORD'}:
+            env.pop(key)
     result = subprocess.run([sys.executable, str(Path('scripts') / 'db_env.py'), 'check'], capture_output=True, text=True, encoding='utf-8', env=env, cwd=ROOT)
     assert result.returncode == 4
     assert 'unique-secret' not in result.stdout + result.stderr
@@ -96,7 +226,9 @@ def test_classify_libpq_errors_without_sqlstate(message, expected):
 def test_bootstrap_rejects_names_too_long_before_connecting():
     from scripts.db_env import bootstrap
     env = {'RECON_DB_ADMIN_URL': 'postgresql+psycopg://admin:long-admin-password@localhost:5432/postgres',
-           'RECON_DB_APP_PASSWORD': 'long-app-password',
+           'RECON_DB_APP_PASSWORD': 'long-app-password', 'RECON_DB_APP_ROLE': 'app',
+           'RECON_DB_MIGRATION_URL': 'postgresql+psycopg://migrator:long-migration-password@localhost:5432/' + 'x' * 54,
+           'RECON_DB_MIGRATION_PASSWORD': 'long-migration-password',
            'RECON_DATABASE_URL': 'postgresql+psycopg://app:long-app-password@localhost:5432/' + 'x' * 54}
     with pytest.raises(DbConfigError, match='name'):
         bootstrap(env)
@@ -149,7 +281,9 @@ def test_sensitive_paths_are_blocked(path, blocked):
 def test_bootstrap_rejects_weak_and_placeholder_passwords(password):
     from scripts.db_env import bootstrap
     env = {'RECON_DB_ADMIN_URL': 'postgresql+psycopg://admin:long-admin-password@localhost:5432/postgres',
-           'RECON_DB_APP_PASSWORD': password,
+           'RECON_DB_APP_PASSWORD': password, 'RECON_DB_APP_ROLE': 'app',
+           'RECON_DB_MIGRATION_URL': 'postgresql+psycopg://migrator:long-migration-password@localhost:5432/recon',
+           'RECON_DB_MIGRATION_PASSWORD': 'long-migration-password',
            'RECON_DATABASE_URL': f'postgresql+psycopg://app:{password}@localhost:5432/recon'}
     with pytest.raises(DbConfigError, match='password'):
         bootstrap(env)
@@ -178,7 +312,9 @@ def test_engine_uses_decoded_password():
 def test_bootstrap_requires_postgres_admin_database():
     from scripts.db_env import bootstrap
     env = {'RECON_DB_ADMIN_URL': 'postgresql+psycopg://admin:long-admin-password@localhost:5432/other',
-           'RECON_DB_APP_PASSWORD': 'long-app-password',
+           'RECON_DB_APP_PASSWORD': 'long-app-password', 'RECON_DB_APP_ROLE': 'app',
+           'RECON_DB_MIGRATION_URL': 'postgresql+psycopg://migrator:long-migration-password@localhost:5432/recon',
+           'RECON_DB_MIGRATION_PASSWORD': 'long-migration-password',
            'RECON_DATABASE_URL': 'postgresql+psycopg://app:long-app-password@localhost:5432/recon'}
     with pytest.raises(DbConfigError, match='postgres database'):
         bootstrap(env)
@@ -192,7 +328,9 @@ def test_missing_db_dependencies_report_install_hint(monkeypatch):
     monkeypatch.setitem(sys.modules, 'psycopg', None)
     monkeypatch.setitem(sys.modules, 'psycopg.conninfo', None)
     env = {'RECON_DB_ADMIN_URL': 'postgresql+psycopg://admin:long-admin-password@localhost:5432/postgres',
-           'RECON_DB_APP_PASSWORD': 'long-app-password',
+           'RECON_DB_APP_PASSWORD': 'long-app-password', 'RECON_DB_APP_ROLE': 'app',
+           'RECON_DB_MIGRATION_URL': 'postgresql+psycopg://migrator:long-migration-password@localhost:5432/recon',
+           'RECON_DB_MIGRATION_PASSWORD': 'long-migration-password',
            'RECON_DATABASE_URL': 'postgresql+psycopg://app:long-app-password@localhost:5432/recon'}
     actions = [lambda: check_database(object()), lambda: DbSettings(URL).psycopg_conninfo(), lambda: bootstrap(env)]
     for action in actions:
@@ -214,7 +352,9 @@ def test_database_wide_settings_are_checked(monkeypatch):
         def cursor(self):
             return Cursor()
     env = {'RECON_DB_ADMIN_URL': 'postgresql+psycopg://admin:long-admin-password@localhost:5432/postgres',
-           'RECON_DB_APP_PASSWORD': 'long-app-password',
+           'RECON_DB_APP_PASSWORD': 'long-app-password', 'RECON_DB_APP_ROLE': 'app',
+           'RECON_DB_MIGRATION_URL': 'postgresql+psycopg://migrator:long-migration-password@localhost:5432/recon',
+           'RECON_DB_MIGRATION_PASSWORD': 'long-migration-password',
            'RECON_DATABASE_URL': 'postgresql+psycopg://app:long-app-password@localhost:5432/recon'}
     monkeypatch.setattr(db_env, '_check_db_acl', lambda *args: None)
     with pytest.raises(DbConfigError, match='database-specific'):
@@ -577,3 +717,45 @@ def test_pii_scan_all_files_ignores_tracked_missing_file(tmp_path, monkeypatch):
     path.unlink()
     monkeypatch.chdir(tmp_path)
     assert pii_scan.all_files() == []
+
+
+def test_bootstrap_runtime_validation_revision_gate(monkeypatch):
+    from types import SimpleNamespace
+    import scripts.db_env as db_env
+
+    class Result:
+        def __init__(self, value):
+            self.value = value
+        def scalar_one(self):
+            return self.value
+        def scalars(self):
+            return self
+        def all(self):
+            return self.value
+
+    class Connection:
+        def __init__(self, exists, revisions):
+            self.exists, self.revisions = exists, revisions
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def exec_driver_sql(self, query):
+            return Result(self.exists if 'to_regclass' in query else self.revisions)
+
+    calls = []
+    monkeypatch.setattr(db_env, 'check_runtime_privileges', lambda conn: calls.append(conn))
+    cfg = SimpleNamespace(app=object())
+    for exists, revisions, valid in [(False, [], True), (True, ['0002_runtime_grants'], True),
+                                     (True, ['0001_kms_schema'], False), (True, [], False)]:
+        conn = Connection(exists, revisions)
+        disposed = []
+        monkeypatch.setattr(db_env, 'create_engine', lambda settings: SimpleNamespace(
+            connect=lambda: conn, dispose=lambda: disposed.append(True)))
+        if valid:
+            db_env._check_existing_runtime(cfg)
+        else:
+            with pytest.raises(DbConfigError, match='revision'):
+                db_env._check_existing_runtime(cfg)
+        assert disposed == [True]
+    assert len(calls) == 1

@@ -20,17 +20,27 @@ def settings():
     return value
 
 
+def run_migration(action, config, revision):
+    from conftest import clear_db_credentials
+    with pytest.MonkeyPatch.context() as patch:
+        clear_db_credentials(patch, migration=True)
+        action(config, revision)
+
+
 @pytest.fixture(scope='module', autouse=True)
 def sentinel_fixture():
-    from recon.db import create_engine
+    from recon.db import create_engine, load_migration_settings
     from scripts.db_env import bootstrap
-    engine = create_engine(settings())
+    engine = create_engine(load_migration_settings())
     try:
         if os.environ.get('RECON_DB_EXPECT_SENTINEL') == '1':
             with engine.connect() as conn:
                 assert conn.exec_driver_sql('SELECT count(*) FROM recon.e11_sentinel WHERE id=1').scalar_one() == 1
         else:
             bootstrap()
+            from alembic import command
+            from alembic.config import Config
+            run_migration(command.upgrade, Config(str(ROOT / 'alembic.ini')), 'head')
             with engine.begin() as conn:
                 conn.exec_driver_sql('CREATE TABLE IF NOT EXISTS recon.e11_sentinel (id integer PRIMARY KEY)')
                 conn.exec_driver_sql('INSERT INTO recon.e11_sentinel VALUES (1) ON CONFLICT DO NOTHING')
@@ -40,21 +50,25 @@ def sentinel_fixture():
 
 
 def test_bootstrap_health_and_sentinel():
-    from recon.db import check_database, create_engine
+    from recon.db import check_database, create_engine, load_migration_settings
     from scripts.db_env import bootstrap
     value = settings()
     engine = create_engine(value)
     bootstrap()
-    with engine.begin() as conn:
+    migration = create_engine(load_migration_settings())
+    with migration.begin() as conn:
         conn.exec_driver_sql('CREATE TABLE IF NOT EXISTS recon.e11_sentinel (id integer PRIMARY KEY)')
         conn.exec_driver_sql('INSERT INTO recon.e11_sentinel VALUES (1) ON CONFLICT DO NOTHING')
+    migration.dispose()
     bootstrap()
     bootstrap()
     health = check_database(engine)
     assert health.server_version // 10000 == 18
     assert health.extension_version == '0.8.7'
-    with engine.connect() as conn:
+    migration = create_engine(load_migration_settings())
+    with migration.connect() as conn:
         assert conn.exec_driver_sql('SELECT count(*) FROM recon.e11_sentinel WHERE id=1').scalar_one() == 1
+    migration.dispose()
     engine.dispose()
 
 
@@ -153,8 +167,8 @@ def test_other_test_database_is_isolated(isolated_objects):
 
 
 def test_existing_sentinel():
-    from recon.db import create_engine
-    engine = create_engine(settings())
+    from recon.db import create_engine, load_migration_settings
+    engine = create_engine(load_migration_settings())
     with engine.connect() as conn:
         assert conn.exec_driver_sql('SELECT count(*) FROM recon.e11_sentinel WHERE id=1').scalar_one() == 1
     engine.dispose()
@@ -191,21 +205,26 @@ def isolated_objects():
     token = uuid.uuid4().hex[:16]
     dbname = 'recon_test_' + token
     role = 'recon_test_role_' + token
+    migrator = 'recon_test_migrator_' + token
     group = 'recon_test_group_' + token
     staging = dbname + '__bootstrap'
     password = 'test-only-marker-' + token
+    migration_password = 'migration-test-marker-' + token
     admin = DbSettings(os.environ['RECON_DB_ADMIN_URL'])
     parts = urlsplit(settings().url)
     admin_parts = urlsplit(admin.url)
     assert (admin_parts.hostname, admin_parts.port) == (parts.hostname, parts.port)
     env = dict(os.environ, RECON_DB_APP_PASSWORD=password,
+               RECON_DB_APP_ROLE=role, RECON_DB_MIGRATION_PASSWORD=migration_password,
+               RECON_DB_MIGRATION_URL=urlunsplit((parts.scheme, migrator + ':' + quote(migration_password, safe='') + '@' + parts.netloc.rsplit('@', 1)[1], '/' + dbname, '', '')),
                RECON_DATABASE_URL=urlunsplit((parts.scheme, role + ':' + quote(password, safe='') + '@' + parts.netloc.rsplit('@', 1)[1], '/' + dbname, '', '')))
     conn = psycopg.connect(admin.psycopg_conninfo(), autocommit=True)
     created_dbs = set()
     created_roles = set()
 
     def create_role(name, extra=sql.SQL('')):
-        conn.execute(sql.SQL('CREATE ROLE {} LOGIN PASSWORD {} {}').format(sql.Identifier(name), sql.Literal(password), extra))
+        role_password = migration_password if name == migrator else password
+        conn.execute(sql.SQL('CREATE ROLE {} LOGIN PASSWORD {} {}').format(sql.Identifier(name), sql.Literal(role_password), extra))
         created_roles.add(name)
 
     def create_db(name):
@@ -214,8 +233,9 @@ def isolated_objects():
 
     try:
         create_role(role)
+        create_role(migrator)
         yield {'conn': conn, 'env': env, 'db': dbname, 'staging': staging,
-               'role': role, 'group': group, 'password': password,
+               'role': role, 'migrator': migrator, 'group': group, 'password': password,
                'create_db': create_db, 'create_role': create_role,
                'created_dbs': created_dbs}
     finally:
@@ -225,15 +245,52 @@ def isolated_objects():
                 conn.execute(sql.SQL('DROP DATABASE IF EXISTS {}').format(sql.Identifier(name)))
             except psycopg.Error as exc:
                 errors.append(exc)
-        for name in (role, group):
-            if name in created_roles:
-                try:
-                    conn.execute(sql.SQL('DROP ROLE IF EXISTS {}').format(sql.Identifier(name)))
-                except psycopg.Error as exc:
-                    errors.append(exc)
+        for name in created_roles:
+            try:
+                conn.execute(sql.SQL('DROP ROLE IF EXISTS {}').format(sql.Identifier(name)))
+            except psycopg.Error as exc:
+                errors.append(exc)
         conn.close()
         if errors:
             pytest.fail('Failed to remove one or more isolated test objects')
+
+
+def test_single_role_schema_is_left_unchanged(isolated_objects):
+    from psycopg import sql
+    from recon.db import DbConfigError, DbSettings, connect_psycopg
+    from scripts.db_env import bootstrap
+    ctx = isolated_objects
+    ctx['create_db'](ctx['db'])
+    with connect_psycopg(DbSettings(ctx['env']['RECON_DB_ADMIN_URL']), dbname=ctx['db']) as conn:
+        conn.execute(sql.SQL('CREATE SCHEMA recon AUTHORIZATION {}').format(sql.Identifier(ctx['role'])))
+        before = conn.execute("SELECT nspowner, nspacl FROM pg_namespace WHERE nspname='recon'").fetchone()
+    with pytest.raises(DbConfigError, match='Single-role schema'):
+        bootstrap(ctx['env'])
+    with connect_psycopg(DbSettings(ctx['env']['RECON_DB_ADMIN_URL']), dbname=ctx['db']) as conn:
+        assert conn.execute("SELECT nspowner, nspacl FROM pg_namespace WHERE nspname='recon'").fetchone() == before
+
+
+def test_bootstrap_accepts_quoted_role_name(isolated_objects):
+    from urllib.parse import quote, urlsplit, urlunsplit
+    from scripts.db_env import bootstrap
+    ctx = isolated_objects
+    role = 'Test % " role ' + uuid.uuid4().hex[:10]
+    ctx['create_role'](role)
+    parts = urlsplit(ctx['env']['RECON_DATABASE_URL'])
+    env = dict(ctx['env'], RECON_DB_APP_ROLE=role,
+               RECON_DATABASE_URL=urlunsplit((parts.scheme, quote(role, safe='') + ':' + quote(ctx['password'], safe='') + '@' + parts.netloc.rsplit('@', 1)[1], parts.path, '', '')))
+    ctx['created_dbs'].update((ctx['db'], ctx['staging']))
+    bootstrap(env)
+
+
+def test_bootstrap_rejects_role_name_collision(isolated_objects):
+    from recon.db import DbConfigError
+    from scripts.db_env import bootstrap
+    ctx = isolated_objects
+    env = dict(ctx['env'], RECON_DB_MIGRATION_URL=ctx['env']['RECON_DATABASE_URL'])
+    with pytest.raises(DbConfigError, match='roles must be distinct'):
+        bootstrap(env)
+    assert ctx['conn'].execute('SELECT 1 FROM pg_database WHERE datname=%s', (ctx['db'],)).fetchone() is None
 
 
 def test_missing_vector_extension(isolated_objects):
@@ -243,7 +300,8 @@ def test_missing_vector_extension(isolated_objects):
     ctx['create_db'](ctx['db'])
     admin = DbSettings(ctx['env']['RECON_DB_ADMIN_URL'])
     with connect_psycopg(admin, dbname=ctx['db']) as conn:
-        conn.execute(sql.SQL('CREATE SCHEMA recon AUTHORIZATION {}').format(sql.Identifier(ctx['role'])))
+        conn.execute(sql.SQL('CREATE SCHEMA recon AUTHORIZATION {}').format(sql.Identifier(ctx['migrator'])))
+        conn.execute(sql.SQL('GRANT USAGE ON SCHEMA recon TO {}').format(sql.Identifier(ctx['role'])))
     engine = create_engine(DbSettings(ctx['env']['RECON_DATABASE_URL']))
     try:
         with pytest.raises(DbExtensionError):
@@ -299,6 +357,8 @@ def test_resume_staging_database(isolated_objects, state):
     if state == 'final':
         conn.execute(sql.SQL('GRANT CONNECT, TEMPORARY ON DATABASE {} TO {}').format(
             stage, sql.Identifier(ctx['role'])))
+        conn.execute(sql.SQL('GRANT CONNECT ON DATABASE {} TO {}').format(
+            stage, sql.Identifier(ctx['migrator'])))
     ctx['created_dbs'].add(ctx['db'])  # Only bootstrap may create this unique destination.
     bootstrap(ctx['env'])
     assert ctx['conn'].execute('SELECT 1 FROM pg_database WHERE datname=%s', (ctx['staging'],)).fetchone() is None
@@ -338,6 +398,8 @@ def test_authentication_failure_is_secret_free(command, caplog):
                 check_database(engine)
         finally:
             engine.dispose()
+        for privileged in ('POSTGRES_PASSWORD', 'RECON_DB_ADMIN_URL', 'RECON_DB_MIGRATION_URL', 'RECON_DB_MIGRATION_PASSWORD'):
+            env.pop(privileged, None)
     else:
         with pytest.raises(DbAuthError) as caught:
             bootstrap(env)
@@ -349,10 +411,11 @@ def test_authentication_failure_is_secret_free(command, caplog):
 
 
 def test_default_schema_and_check_has_no_persistent_objects():
-    from recon.db import check_database, create_engine
+    from recon.db import check_database, create_engine, load_migration_settings
     engine = create_engine(settings())
+    migration = create_engine(load_migration_settings())
     try:
-        with engine.connect() as conn:
+        with migration.connect() as conn:
             before = conn.exec_driver_sql("SELECT oid FROM pg_class WHERE relname='recon_health_vector' AND relpersistence <> 't'").all()
             conn.rollback()
             tx = conn.begin()
@@ -364,8 +427,12 @@ def test_default_schema_and_check_has_no_persistent_objects():
             after = conn.exec_driver_sql("SELECT oid FROM pg_class WHERE relname='recon_health_vector' AND relpersistence <> 't'").all()
             assert after == before
             assert conn.exec_driver_sql("SELECT to_regclass('recon.recon_test_search_path_probe')").scalar_one() is None
+            conn.exec_driver_sql('CREATE TEMP TABLE recon_test_temp_probe (id integer) ON COMMIT DROP')
+            conn.exec_driver_sql('INSERT INTO recon_test_temp_probe VALUES (1)')
+            assert conn.exec_driver_sql('SELECT id FROM recon_test_temp_probe').scalar_one() == 1
     finally:
         engine.dispose()
+        migration.dispose()
 
 
 def test_bootstrap_waits_for_external_advisory_lock(isolated_objects):
@@ -554,7 +621,7 @@ def test_new_connections_recheck_libpq_env_after_success(monkeypatch, key, caplo
         engine.dispose()
 
 
-@pytest.mark.parametrize('grants', [None, 'USAGE', 'CREATE'])
+@pytest.mark.parametrize('grants', [None, 'CREATE', 'USAGE, CREATE'])
 def test_health_check_requires_recon_schema_and_privileges(isolated_objects, grants):
     from psycopg import sql
     from recon.db import DbConfigError, DbSettings, check_database, connect_psycopg, create_engine
@@ -667,3 +734,135 @@ def test_staging_information_schema_acl_conflict_preserves_state(isolated_object
     assert _staging_snapshot(ctx) == before
     with connect_psycopg(admin, dbname=ctx['staging']) as stage:
         assert stage.execute(acl_sql).fetchone() == before_acl
+
+
+@pytest.mark.parametrize('mutation', [
+    'table', 'column', 'sequence', 'grant_option', 'public', 'default',
+    'missing', 'owner', 'schema_create', 'membership', 'database_create',
+    'public_schema_create', 'foreign_owner', 'named_role', 'migration_default',
+    'database_connect_grant_option', 'database_temporary_grant_option',
+    'owner_nologin', 'owner_createdb', 'owner_replication', 'owner_bypassrls',
+    'owner_membership', 'owner_has_member',
+])
+def test_check_detects_runtime_privilege_drift(isolated_objects, monkeypatch, mutation):
+    from alembic import command
+    from alembic.config import Config
+    from psycopg import sql
+    from recon.db import DbConfigError, DbSettings, check_database, connect_psycopg, create_engine
+    from scripts.db_env import bootstrap
+    ctx = isolated_objects
+    ctx['created_dbs'].update((ctx['db'], ctx['staging']))
+    bootstrap(ctx['env'])
+    for key in ('RECON_DB_MIGRATION_URL', 'RECON_DB_APP_ROLE'):
+        monkeypatch.setenv(key, ctx['env'][key])
+    run_migration(command.upgrade, Config(str(ROOT / 'alembic.ini')), 'head')
+    engine = create_engine(DbSettings(ctx['env']['RECON_DATABASE_URL']))
+    check_database(engine)
+    role = sql.Identifier(ctx['role'])
+    group = sql.Identifier(ctx['group'])
+    migrator = sql.Identifier(ctx['migrator'])
+    statements = {
+        'table': sql.SQL('GRANT DELETE ON recon.knowledge_doc TO {}').format(role),
+        'column': sql.SQL('GRANT UPDATE (title) ON recon.knowledge_doc TO {}').format(role),
+        'sequence': sql.SQL('GRANT USAGE ON SEQUENCE recon.index_version_index_version_id_seq TO {}').format(role),
+        'grant_option': sql.SQL('GRANT SELECT ON recon.knowledge_doc TO {} WITH GRANT OPTION').format(role),
+        'public': sql.SQL('GRANT SELECT ON recon.knowledge_doc TO PUBLIC'),
+        'default': sql.SQL('ALTER DEFAULT PRIVILEGES IN SCHEMA recon GRANT SELECT ON TABLES TO {}').format(role),
+        'missing': sql.SQL('REVOKE SELECT ON recon.knowledge_doc FROM {}').format(role),
+        'schema_create': sql.SQL('GRANT CREATE ON SCHEMA recon TO {}').format(role),
+        'owner': sql.SQL('CREATE TABLE recon.extra_owned (id integer)'),
+        'membership': sql.SQL('GRANT {} TO {}').format(group, role),
+        'database_create': sql.SQL('GRANT CREATE ON DATABASE {} TO {}').format(sql.Identifier(ctx['db']), role),
+        'database_connect_grant_option': sql.SQL('GRANT CONNECT ON DATABASE {} TO {} WITH GRANT OPTION').format(sql.Identifier(ctx['db']), role),
+        'database_temporary_grant_option': sql.SQL('GRANT TEMPORARY ON DATABASE {} TO {} WITH GRANT OPTION').format(sql.Identifier(ctx['db']), role),
+        'owner_nologin': sql.SQL('ALTER ROLE {} NOLOGIN').format(migrator),
+        'owner_createdb': sql.SQL('ALTER ROLE {} CREATEDB').format(migrator),
+        'owner_replication': sql.SQL('ALTER ROLE {} REPLICATION').format(migrator),
+        'owner_bypassrls': sql.SQL('ALTER ROLE {} BYPASSRLS').format(migrator),
+        'owner_membership': sql.SQL('GRANT {} TO {}').format(group, migrator),
+        'owner_has_member': sql.SQL('GRANT {} TO {}').format(migrator, group),
+        'public_schema_create': sql.SQL('GRANT CREATE ON SCHEMA public TO {}').format(role),
+        'foreign_owner': sql.SQL('ALTER TABLE recon.knowledge_history OWNER TO CURRENT_USER'),
+        'named_role': sql.SQL('GRANT SELECT ON recon.knowledge_doc TO {} WITH GRANT OPTION').format(group),
+        'migration_default': sql.SQL('ALTER DEFAULT PRIVILEGES FOR ROLE {} GRANT SELECT ON TABLES TO {}').format(migrator, group),
+    }
+    if mutation in {'membership', 'named_role', 'migration_default', 'owner_membership', 'owner_has_member'}:
+        ctx['create_role'](ctx['group'])
+    if mutation in {'membership', 'owner_membership', 'owner_has_member', 'owner_nologin',
+                    'owner_createdb', 'owner_replication', 'owner_bypassrls'}:
+        ctx['conn'].execute(statements[mutation])
+    else:
+        admin_cases = {'owner', 'database_create', 'database_connect_grant_option',
+                       'database_temporary_grant_option', 'public_schema_create', 'foreign_owner'}
+        actor = ctx['env']['RECON_DB_ADMIN_URL' if mutation in admin_cases else 'RECON_DB_MIGRATION_URL']
+        with connect_psycopg(DbSettings(actor), dbname=ctx['db']) as conn:
+            if mutation == 'owner':
+                conn.execute(statements[mutation])
+                conn.execute(sql.SQL('ALTER TABLE recon.extra_owned OWNER TO {}').format(role))
+            else:
+                conn.execute(statements[mutation])
+    try:
+        with pytest.raises(DbConfigError):
+            check_database(engine)
+        if mutation in {'foreign_owner', 'database_connect_grant_option', 'database_temporary_grant_option'}:
+            with pytest.raises(DbConfigError, match='privileges differ'):
+                bootstrap(ctx['env'])
+    finally:
+        cleanup = {
+            'owner_nologin': sql.SQL('ALTER ROLE {} LOGIN').format(migrator),
+            'owner_createdb': sql.SQL('ALTER ROLE {} NOCREATEDB').format(migrator),
+            'owner_replication': sql.SQL('ALTER ROLE {} NOREPLICATION').format(migrator),
+            'owner_bypassrls': sql.SQL('ALTER ROLE {} NOBYPASSRLS').format(migrator),
+            'owner_membership': sql.SQL('REVOKE {} FROM {}').format(group, migrator),
+            'owner_has_member': sql.SQL('REVOKE {} FROM {}').format(migrator, group),
+        }
+        if mutation in cleanup:
+            ctx['conn'].execute(cleanup[mutation])
+        engine.dispose()
+    if mutation in cleanup:
+        restored = create_engine(DbSettings(ctx['env']['RECON_DATABASE_URL']))
+        try:
+            check_database(restored)
+        finally:
+            restored.dispose()
+
+
+def test_runtime_role_cannot_assume_migration_identity(isolated_objects, monkeypatch):
+    from alembic import command
+    from alembic.config import Config
+    from psycopg import sql
+    import psycopg
+    from recon.db import DbSettings, connect_psycopg
+    from scripts.db_env import bootstrap
+    ctx = isolated_objects
+    ctx['created_dbs'].update((ctx['db'], ctx['staging']))
+    bootstrap(ctx['env'])
+    for key in ('RECON_DB_MIGRATION_URL', 'RECON_DB_APP_ROLE'):
+        monkeypatch.setenv(key, ctx['env'][key])
+    run_migration(command.upgrade, Config(str(ROOT / 'alembic.ini')), 'head')
+    for statement in ('SET ROLE {}', 'SET SESSION AUTHORIZATION {}'):
+        with connect_psycopg(DbSettings(ctx['env']['RECON_DATABASE_URL'])) as conn:
+            with pytest.raises(psycopg.Error) as caught:
+                conn.execute(sql.SQL(statement).format(sql.Identifier(ctx['migrator'])))
+            assert caught.value.sqlstate == '42501'
+
+
+def test_bootstrap_checks_runtime_privileges_after_migration(isolated_objects, monkeypatch):
+    from alembic import command
+    from alembic.config import Config
+    from psycopg import sql
+    from recon.db import DbConfigError, DbSettings, connect_psycopg
+    from scripts.db_env import bootstrap
+
+    ctx = isolated_objects
+    ctx['created_dbs'].update((ctx['db'], ctx['staging']))
+    bootstrap(ctx['env'])
+    bootstrap(ctx['env'])  # The pre-migration state is resumable.
+    for key in ('RECON_DB_MIGRATION_URL', 'RECON_DB_APP_ROLE'):
+        monkeypatch.setenv(key, ctx['env'][key])
+    run_migration(command.upgrade, Config(str(ROOT / 'alembic.ini')), 'head')
+    bootstrap(ctx['env'])
+    with connect_psycopg(DbSettings(ctx['env']['RECON_DB_MIGRATION_URL'])) as conn:
+        conn.execute(sql.SQL('GRANT UPDATE ON recon.knowledge_history TO {}').format(sql.Identifier(ctx['role'])))
+    with pytest.raises(DbConfigError, match='privileges differ'):
+        bootstrap(ctx['env'])
