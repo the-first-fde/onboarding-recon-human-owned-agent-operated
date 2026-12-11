@@ -12,7 +12,7 @@ from pathlib import Path
 import yaml
 
 from recon.access import FailClosedError, KnowledgePolicyError
-from recon.db import DbError, classify_error
+from recon.db import DbError, EXPECTED_SCHEMA_REVISION, classify_error
 from recon.knowledge import KnowledgeDoc, KnowledgeError, _check_path, _check_versions, parse_knowledge_bytes
 from recon.snapshot import ObservationAmbiguous
 from recon.proposals import _DerivedDocs
@@ -20,7 +20,7 @@ from recon.proposals import _DerivedDocs
 _CODES = frozenset({'kms_import_failed', 'kms_edition_conflict', 'kms_observation_immutable',
                     'kms_invalid_knowledge', 'kms_unapproved_source', 'kms_schema_not_ready',
                     'kms_input_changed', 'kms_access_unverifiable', 'kms_lock_timeout',
-                    'kms_approval_list_invalid', 'kms_approval_mismatch'})
+                    'kms_approval_list_invalid', 'kms_approval_mismatch', 'kms_role_not_separated'})
 
 
 class KmsImportError(FailClosedError):
@@ -75,6 +75,19 @@ _TABLE_KEYS = {
 def _query(conn, sql, **params):
     from sqlalchemy import text
     return conn.execute(text(sql), params)
+
+
+def _check_role_separation(conn):
+    unsafe = _query(conn, """SELECT coalesce(has_schema_privilege(to_regnamespace('recon'), 'CREATE'), false)
+        OR EXISTS (SELECT 1 FROM pg_namespace n WHERE n.nspname='recon' AND n.nspowner=(SELECT oid FROM pg_roles WHERE rolname=current_user))
+        OR EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='recon' AND c.relowner=(SELECT oid FROM pg_roles WHERE rolname=current_user))
+        OR EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='recon' AND p.proowner=(SELECT oid FROM pg_roles WHERE rolname=current_user))
+        OR EXISTS (SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname='recon' AND t.typowner=(SELECT oid FROM pg_roles WHERE rolname=current_user))
+        OR EXISTS (SELECT 1 FROM pg_shdepend d CROSS JOIN LATERAL pg_identify_object(d.classid,d.objid,d.objsubid) i
+            WHERE d.dbid=(SELECT oid FROM pg_database WHERE datname=current_database()) AND d.deptype='o'
+              AND d.refclassid='pg_authid'::regclass AND d.refobjid=(SELECT oid FROM pg_roles WHERE rolname=current_user) AND i.schema='recon')""").scalar_one()
+    if unsafe:
+        raise KmsImportError('kms_role_not_separated')
 
 
 def is_dbapi_error(error):
@@ -480,6 +493,8 @@ def import_knowledge(engine, root: Path, rules_path: Path, *, trusted_root: Path
     root, rules_path, trusted_root = Path(root).absolute(), Path(rules_path).absolute(), Path(trusted_root).absolute()
     approval_path = trusted_root / 'rules' / 'kms_approved_editions.yaml'
     with engine.connect() as conn:
+        _check_role_separation(conn)
+        conn.commit()
         _acquire_lock(conn, timeout=lock_timeout)
         failed = True
         try:
@@ -490,7 +505,7 @@ def import_knowledge(engine, root: Path, rules_path: Path, *, trusted_root: Path
                 conn.rollback()
                 raise KmsImportError('kms_schema_not_ready') from None
             conn.commit()
-            if version != '0001_kms_schema':
+            if version != EXPECTED_SCHEMA_REVISION:
                 raise KmsImportError('kms_schema_not_ready')
             with conn.begin():
                 _set_sync_state(conn, 'syncing')
@@ -591,6 +606,7 @@ def consistency(engine):
     result = {'tables': {}, 'active_index_version_id': None, 'access_sync_state': None, 'sequences': {}}
     with engine.connect().execution_options(isolation_level='REPEATABLE READ') as conn:
         with conn.begin():
+            _check_role_separation(conn)
             for table, keys in _TABLE_KEYS.items():
                 order = ','.join(keys)
                 rows = _query(conn, f'SELECT * FROM recon.{table} ORDER BY {order}').mappings()

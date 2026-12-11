@@ -10,7 +10,8 @@ from typing import Any, Literal
 
 from recon.db import (APP_SCHEMA, EXPECTED_VECTOR_VERSION, DbAuthError, DbConfigError,
                       DbConnectionError, DbError, DbExtensionError, DbSettings,
-                      check_database, classify_error, connect_psycopg, create_engine, load_settings)
+                      check_database, classify_error, connect_psycopg, create_engine, load_settings,
+                      load_migration_settings)
 
 BOOTSTRAP_LOCK_ID = 1160851501
 FIRST_NORMAL_OBJECT_ID = 16384
@@ -140,6 +141,9 @@ DATABASE_SETTINGS_QUERY = """SELECT EXISTS (SELECT 1 FROM pg_db_role_setting s
 OTHER_SCHEMA_PRIVILEGES_QUERY = """SELECT count(*) FROM pg_namespace
     WHERE nspname <> %s AND left(nspname,3) <> 'pg_'
     AND has_schema_privilege(%s, oid, 'CREATE')"""
+SCHEMA_OWNERSHIP_QUERY = """SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=%s AND c.relowner=(SELECT oid FROM pg_roles WHERE rolname=%s))
+            OR EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=%s AND p.proowner=(SELECT oid FROM pg_roles WHERE rolname=%s))
+            OR EXISTS (SELECT 1 FROM pg_type t JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname=%s AND t.typowner=(SELECT oid FROM pg_roles WHERE rolname=%s))"""
 EXTENSION_QUERY = """SELECT e.extversion, n.nspname FROM pg_extension e
     JOIN pg_namespace n ON n.oid=e.extnamespace WHERE e.extname='vector'"""
 
@@ -149,6 +153,8 @@ class BootstrapConfig:
     """Validated bootstrap configuration with secrets held in redacted settings."""
     admin: DbSettings
     app: DbSettings
+    migration: DbSettings
+    migration_role: str
     role: str
     database: str
     staging: str
@@ -159,37 +165,72 @@ def _config(environ: Mapping[str, str]) -> BootstrapConfig:
     password = environ.get("RECON_DB_APP_PASSWORD")
     if not admin_url or not password:
         raise DbConfigError("RECON_DB_ADMIN_URL and RECON_DB_APP_PASSWORD are required")
-    app, admin = load_settings(environ), DbSettings(admin_url)
+    app, admin, migration = load_settings(environ), DbSettings(admin_url), load_migration_settings(environ)
     a, b = admin.connection_parameters(), app.connection_parameters()
+    m = migration.connection_parameters()
     if (a["host"], a["port"]) != (b["host"], b["port"]):
         raise DbConfigError("Admin and application URLs must target the same server")
     role, dbname = str(b["user"]), str(b["dbname"])
+    migration_role = str(m["user"])
+    if (m["host"], m["port"], m["dbname"]) != (b["host"], b["port"], b["dbname"]):
+        raise DbConfigError("Migration and application URLs must target the same database")
+    if len({str(a["user"]), role, migration_role}) != 3 or environ.get("RECON_DB_APP_ROLE") != role:
+        raise DbConfigError("Database roles must be distinct and application role must match URL")
+    if m["password"] != environ.get("RECON_DB_MIGRATION_PASSWORD"):
+        raise DbConfigError("Migration URL password and bootstrap password differ")
     if a["dbname"] != "postgres":
         raise DbConfigError("Admin URL must target the postgres database")
     if not role or not dbname or role == a["user"] or dbname in {"postgres", "template0", "template1"}:
         raise DbConfigError("Application role and database must be distinct from system objects")
     staging = dbname + "__bootstrap"
-    if dbname.endswith("__bootstrap") or len(staging.encode("utf-8")) > 63 or len(role.encode("utf-8")) > 63:
+    if dbname.endswith("__bootstrap") or len(staging.encode("utf-8")) > 63 or any(len(name.encode("utf-8")) > 63 for name in (role, migration_role, str(a["user"]))):
         raise DbConfigError("Application database or role name is invalid or too long")
     if b["password"] != password:
         raise DbConfigError("Application URL password and bootstrap password differ")
-    if any(len(p) < 12 or p.lower().startswith("change-me") for p in (password, str(a["password"]))):
+    if any(len(p) < 12 or p.lower().startswith("change-me") for p in (password, str(a["password"]), str(m["password"]))):
         raise DbConfigError("Admin and application passwords must be non-placeholder and at least 12 characters")
-    return BootstrapConfig(admin, app, role, dbname, staging)
+    return BootstrapConfig(admin, app, migration, migration_role, role, dbname, staging)
 
 
-def _ensure_role(conn: Any, cfg: BootstrapConfig, sql: Any) -> None:
+def _ensure_role(conn: Any, cfg: BootstrapConfig, sql: Any, *, migration: bool = False) -> None:
     cur = conn.cursor()
-    cur.execute(ROLE_QUERY, (cfg.role,))
+    role = cfg.migration_role if migration else cfg.role
+    settings = cfg.migration if migration else cfg.app
+    cur.execute(ROLE_QUERY, (role,))
     attrs = cur.fetchone()
     if attrs is None:
-        encrypted = conn.pgconn.encrypt_password(cfg.app.connection_parameters()["password"].encode(), cfg.role.encode(), b"scram-sha-256").decode()
-        cur.execute(sql.SQL(CREATE_ROLE_SQL).format(sql.Identifier(cfg.role), sql.Literal(encrypted)))
+        encrypted = conn.pgconn.encrypt_password(settings.connection_parameters()["password"].encode(), role.encode(), b"scram-sha-256").decode()
+        cur.execute(sql.SQL(CREATE_ROLE_SQL).format(sql.Identifier(role), sql.Literal(encrypted)))
     elif attrs != (False, False, False, False, False, True, True, -1, True):
-        raise DbConfigError("Existing application role has unexpected attributes")
-    cur.execute(ROLE_MEMBERSHIP_QUERY, (cfg.role,))
+        raise DbConfigError("Existing database role has unexpected attributes")
+    cur.execute(ROLE_MEMBERSHIP_QUERY, (role,))
     if cur.fetchone()[0]:
-        raise DbConfigError("Application role has unexpected memberships")
+        raise DbConfigError("Database role has unexpected memberships")
+
+
+def _validate_existing_roles(conn: Any, cfg: BootstrapConfig) -> None:
+    """Reject conflicting existing roles before creating either role."""
+    cur = conn.cursor()
+    for role in (cfg.role, cfg.migration_role):
+        cur.execute(ROLE_QUERY, (role,))
+        attrs = cur.fetchone()
+        if attrs is not None and attrs != (False, False, False, False, False, True, True, -1, True):
+            raise DbConfigError("Existing database role has unexpected attributes")
+        cur.execute(ROLE_MEMBERSHIP_QUERY, (role,))
+        if cur.fetchone()[0]:
+            raise DbConfigError("Database role has unexpected memberships")
+    admin_role = cfg.admin.connection_parameters()["user"]
+    cur.execute("""WITH RECURSIVE memberships(member, roleid) AS (
+        SELECT member, roleid FROM pg_auth_members
+        UNION SELECT m.member, p.roleid FROM memberships m
+        JOIN pg_auth_members p ON p.member=m.roleid)
+        SELECT EXISTS (SELECT 1 FROM memberships m
+        JOIN pg_roles member ON member.oid=m.member JOIN pg_roles target ON target.oid=m.roleid
+        WHERE (member.rolname=%s AND target.rolname IN (%s,%s))
+           OR (target.rolname=%s AND member.rolname IN (%s,%s)))""",
+        (cfg.role, cfg.migration_role, admin_role, cfg.role, cfg.migration_role, admin_role))
+    if cur.fetchone()[0]:
+        raise DbConfigError("Database roles have unexpected memberships")
 
 
 def _database_acl_state(cur: Any, cfg: BootstrapConfig, name: str) -> Literal["new", "owner_only", "final"]:
@@ -204,7 +245,9 @@ def _database_acl_state(cur: Any, cfg: BootstrapConfig, name: str) -> Literal["n
         if grants == owner_grants:
             return "owner_only"
         app_grants = {(owner, app, privilege, False) for privilege in ("CONNECT", "TEMPORARY")}
-        if grants == owner_grants | app_grants:
+        cur.execute("SELECT oid FROM pg_roles WHERE rolname=%s", (cfg.migration_role,))
+        migrator = cur.fetchone()
+        if migrator and grants == owner_grants | app_grants | {(owner, migrator[0], "CONNECT", False)}:
             return "final"
     raise DbConfigError("Existing database privileges differ")
 
@@ -244,6 +287,7 @@ def _finish_staging(conn: Any, cur: Any, cfg: BootstrapConfig, sql: Any) -> None
             cur.execute(sql.SQL(REVOKE_DATABASE_SQL).format(stage))
         if state != "final":
             cur.execute(sql.SQL(GRANT_DATABASE_SQL).format(stage, sql.Identifier(cfg.role)))
+            cur.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(stage, sql.Identifier(cfg.migration_role)))
         _check_db_acl(cur, cfg, cfg.staging)
     cur.execute(sql.SQL(RENAME_DATABASE_SQL).format(stage, sql.Identifier(cfg.database)))
 
@@ -268,17 +312,36 @@ def _ensure_database(conn: Any, cfg: BootstrapConfig, sql: Any) -> None:
     cur.execute(DATABASE_SETTINGS_QUERY, (cfg.database, cfg.role))
     if cur.fetchone()[0]:
         raise DbConfigError("Application role has database-specific settings")
+    cur.execute(DATABASE_SETTINGS_QUERY, (cfg.database, cfg.migration_role))
+    if cur.fetchone()[0]:
+        raise DbConfigError("Migration role has database-specific settings")
 
 
 def _ensure_schema(cfg: BootstrapConfig, sql: Any) -> None:
     with connect_psycopg(cfg.admin, dbname=cfg.database) as conn:
         cur = conn.cursor()
-        cur.execute("SELECT nspowner::regrole::text FROM pg_namespace WHERE nspname=%s", (APP_SCHEMA,))
+        cur.execute("SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname=%s", (APP_SCHEMA,))
         schema = cur.fetchone()
         if schema is None:
-            cur.execute(sql.SQL(CREATE_SCHEMA_SQL).format(sql.Identifier(APP_SCHEMA), sql.Identifier(cfg.role)))
-        elif schema[0] != cfg.role:
+            cur.execute(sql.SQL(CREATE_SCHEMA_SQL).format(sql.Identifier(APP_SCHEMA), sql.Identifier(cfg.migration_role)))
+            cur.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(sql.Identifier(APP_SCHEMA), sql.Identifier(cfg.role)))
+        elif schema[0] == cfg.role:
+            raise DbConfigError("Single-role schema detected; see docs/12 section 13")
+        elif schema[0] != cfg.migration_role:
             raise DbConfigError("Existing schema owner differs")
+        cur.execute("SELECT has_schema_privilege(%s,%s,'USAGE'), has_schema_privilege(%s,%s,'CREATE')", (cfg.role, APP_SCHEMA, cfg.role, APP_SCHEMA))
+        if cur.fetchone() != (True, False):
+            raise DbConfigError("Application schema privileges differ")
+        cur.execute("""SELECT EXISTS (SELECT 1 FROM pg_namespace n
+            CROSS JOIN LATERAL aclexplode(coalesce(n.nspacl, acldefault('n', n.nspowner))) a
+            WHERE n.nspname=%s AND NOT (a.grantor=n.nspowner AND NOT a.is_grantable AND
+            ((a.grantee=n.nspowner AND a.privilege_type IN ('USAGE','CREATE')) OR
+             (a.grantee=(SELECT oid FROM pg_roles WHERE rolname=%s) AND a.privilege_type='USAGE'))))""", (APP_SCHEMA, cfg.role))
+        if cur.fetchone()[0]:
+            raise DbConfigError("Application schema privileges differ")
+        cur.execute(SCHEMA_OWNERSHIP_QUERY, (APP_SCHEMA, cfg.role, APP_SCHEMA, cfg.role, APP_SCHEMA, cfg.role))
+        if cur.fetchone()[0]:
+            raise DbConfigError("Application role owns schema objects")
         cur.execute(PUBLIC_SCHEMA_QUERY, (cfg.role,))
         if any(cur.fetchone()):
             raise DbConfigError("Public schema permits CREATE")
@@ -301,6 +364,8 @@ def _ensure_schema(cfg: BootstrapConfig, sql: Any) -> None:
 def _check_app_login(cfg: BootstrapConfig) -> None:
     with connect_psycopg(cfg.app) as conn:
         conn.execute("SELECT 1").fetchone()
+    with connect_psycopg(cfg.migration) as conn:
+        conn.execute("SELECT 1").fetchone()
 
 
 def bootstrap(environ: Mapping[str, str] | None = None) -> None:
@@ -315,7 +380,18 @@ def bootstrap(environ: Mapping[str, str] | None = None) -> None:
     try:
         with connect_psycopg(cfg.admin, autocommit=True) as conn:
             conn.execute("SELECT pg_advisory_lock(%s)", (BOOTSTRAP_LOCK_ID,))
+            exists = conn.execute("SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname=%s)", (cfg.database,)).fetchone()[0]
+            if exists:
+                with connect_psycopg(cfg.admin, dbname=cfg.database) as existing:
+                    owner = existing.execute("SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname=%s", (APP_SCHEMA,)).fetchone()
+                    if owner and owner[0] == cfg.role:
+                        raise DbConfigError("Single-role schema detected; see docs/12 section 13")
+                    owns = existing.execute(SCHEMA_OWNERSHIP_QUERY, (APP_SCHEMA, cfg.role, APP_SCHEMA, cfg.role, APP_SCHEMA, cfg.role)).fetchone()[0]
+                    if owns:
+                        raise DbConfigError("Application role owns schema objects")
+            _validate_existing_roles(conn, cfg)
             _ensure_role(conn, cfg, sql)
+            _ensure_role(conn, cfg, sql, migration=True)
             _ensure_database(conn, cfg, sql)
             _ensure_schema(cfg, sql)
             _check_app_login(cfg)

@@ -157,7 +157,7 @@ def _patch_import(monkeypatch, *, phase_error=None, sync_error=None, unlock_erro
     import recon.kms_db as kms
     class Version:
         def scalar_one_or_none(self):
-            return '0001_kms_schema'
+            return kms.EXPECTED_SCHEMA_REVISION
         def scalar_one(self):
             return True
     def query(conn, statement, **kwargs):
@@ -170,6 +170,7 @@ def _patch_import(monkeypatch, *, phase_error=None, sync_error=None, unlock_erro
         if not root_failed and phase_error:
             raise phase_error
     monkeypatch.setattr(kms, '_query', query)
+    monkeypatch.setattr(kms, '_check_role_separation', lambda conn: None)
     monkeypatch.setattr(kms, '_check_trusted_path', lambda *args: None)
     monkeypatch.setattr(kms, '_read_approval_list', lambda *args: ({}, 'a'*64))
     monkeypatch.setattr(kms, '_snapshot', lambda *args: ({}, {}, set(), (), 'a'*64, 'b'*64, None, {}))
@@ -499,6 +500,31 @@ def test_review_v1_phase_b_never_reapproves_or_restores_access(monkeypatch):
     assert not any('recon.access_current' in sql for sql in statements)
     updates = [sql for sql in statements if sql.startswith('UPDATE recon.knowledge_doc SET file_hash')]
     assert len(updates) == 1 and 'approval_source_' not in updates[0]
+
+
+def test_role_not_separated_is_fixed_code():
+    from recon.kms_db import KmsImportError
+    assert KmsImportError('kms_role_not_separated').code == 'kms_role_not_separated'
+
+
+def test_role_check_stops_before_lock_or_writes(monkeypatch):
+    import recon.kms_db as kms
+    events = []
+    class Result:
+        def scalar_one(self): return True
+    monkeypatch.setattr(kms, '_query', lambda *args, **kwargs: events.append('role check') or Result())
+    monkeypatch.setattr(kms, '_acquire_lock', lambda *args, **kwargs: events.append('lock'))
+    with pytest.raises(KmsImportError, match='^kms_role_not_separated$'):
+        kms.import_knowledge(_FakeEngine(_FakeConnection()), Path('synthetic'), Path('rules'), trusted_root=Path('.'))
+    assert events == ['role check']
+
+
+def test_consistency_cli_role_error(monkeypatch, capsys):
+    from scripts import kms_consistency as cli
+    from recon.kms_db import KmsImportError
+    monkeypatch.setattr(cli, 'load_settings', lambda: (_ for _ in ()).throw(KmsImportError('kms_role_not_separated')))
+    assert cli.main() == 2
+    assert capsys.readouterr().err == 'kms_role_not_separated\n'
 
 
 def test_review_v11_consistency_cli_classifies_dbapi(monkeypatch, capsys):

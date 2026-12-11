@@ -35,18 +35,19 @@ def test_migration_lifecycle_and_constraints(isolated_objects, monkeypatch):
     from alembic import command
     from alembic.config import Config
     from sqlalchemy.exc import DBAPIError
-    from recon.db import create_engine, load_settings
+    from recon.db import create_engine, load_migration_settings
     from recon.item_ids import ITEM_ID_PATTERN
     from scripts.db_env import bootstrap
 
     ctx = isolated_objects
     ctx['created_dbs'].update((ctx['db'], ctx['staging']))
     bootstrap(ctx['env'])
-    monkeypatch.setenv('RECON_DATABASE_URL', ctx['env']['RECON_DATABASE_URL'])
+    for key in ('RECON_DB_MIGRATION_URL', 'RECON_DB_APP_ROLE'):
+        monkeypatch.setenv(key, ctx['env'][key])
     config = Config(str(ROOT / 'alembic.ini'))
-    engine = create_engine(load_settings())
+    engine = create_engine(load_migration_settings())
     try:
-        command.upgrade(config, 'head')
+        command.upgrade(config, '0001_kms_schema')
         with engine.connect() as conn:
             first = _catalog(conn)
             assert conn.exec_driver_sql("SELECT version_num FROM recon.alembic_version").scalar_one() == '0001_kms_schema'
@@ -61,7 +62,7 @@ def test_migration_lifecycle_and_constraints(isolated_objects, monkeypatch):
             assert columns
             for _, name, data_type in columns:
                 assert data_type == ('date' if name in {'effective_from', 'effective_to'} else 'timestamp with time zone')
-        command.upgrade(config, 'head')
+        command.upgrade(config, '0001_kms_schema')
         with engine.connect() as conn:
             assert _catalog(conn) == first
         with engine.begin() as conn:
@@ -138,7 +139,7 @@ def test_migration_lifecycle_and_constraints(isolated_objects, monkeypatch):
         command.downgrade(config, 'base')
         with engine.connect() as conn:
             assert conn.exec_driver_sql("SELECT to_regclass('recon.knowledge_doc')").scalar_one() is None
-        command.upgrade(config, 'head')
+        command.upgrade(config, '0001_kms_schema')
         with engine.connect() as conn:
             assert _catalog(conn) == first
     finally:
@@ -149,14 +150,15 @@ def test_review_v4_v7_integrity_in_real_postgres(isolated_objects, monkeypatch):
     from alembic import command
     from alembic.config import Config
     from sqlalchemy.exc import DBAPIError
-    from recon.db import create_engine, load_settings
+    from recon.db import create_engine, load_migration_settings
     from scripts.db_env import bootstrap
     ctx = isolated_objects
     ctx['created_dbs'].update((ctx['db'], ctx['staging']))
     bootstrap(ctx['env'])
-    monkeypatch.setenv('RECON_DATABASE_URL', ctx['env']['RECON_DATABASE_URL'])
-    command.upgrade(Config(str(ROOT / 'alembic.ini')), 'head')
-    engine = create_engine(load_settings())
+    for key in ('RECON_DB_MIGRATION_URL', 'RECON_DB_APP_ROLE'):
+        monkeypatch.setenv(key, ctx['env'][key])
+    command.upgrade(Config(str(ROOT / 'alembic.ini')), '0001_kms_schema')
+    engine = create_engine(load_migration_settings())
     try:
         with engine.begin() as conn:
             def rejected(sql):
@@ -170,3 +172,36 @@ def test_review_v4_v7_integrity_in_real_postgres(isolated_objects, monkeypatch):
             rejected("INSERT INTO recon.knowledge_history(subject,field,changed_by,basis) VALUES ('relation','present','test','test')")
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize('role_case', ['missing', 'migrator', 'admin', 'quoted'])
+def test_runtime_revision_validates_role(isolated_objects, monkeypatch, role_case):
+    from urllib.parse import urlsplit, unquote
+    from alembic import command
+    from alembic.config import Config
+    from psycopg import sql
+    from scripts.db_env import bootstrap
+    ctx = isolated_objects
+    ctx['created_dbs'].update((ctx['db'], ctx['staging']))
+    bootstrap(ctx['env'])
+    monkeypatch.setenv('RECON_DB_MIGRATION_URL', ctx['env']['RECON_DB_MIGRATION_URL'])
+    config = Config(str(ROOT / 'alembic.ini'))
+    command.upgrade(config, '0001_kms_schema')
+    role = {'missing': 'missing_role_' + ctx['role'], 'migrator': ctx['migrator'],
+            'admin': unquote(urlsplit(ctx['env']['RECON_DB_ADMIN_URL']).username),
+            'quoted': 'Quoted % " Role ' + ctx['role'][-10:]}[role_case]
+    if role_case == 'quoted':
+        ctx['create_role'](role)
+    monkeypatch.setenv('RECON_DB_APP_ROLE', role)
+    if role_case == 'quoted':
+        command.upgrade(config, 'head')
+        from recon.db import DbSettings, connect_psycopg
+        with connect_psycopg(DbSettings(ctx['env']['RECON_DB_MIGRATION_URL'])) as conn:
+            assert conn.execute("SELECT has_table_privilege(%s, 'recon.knowledge_doc', 'SELECT')", (role,)).fetchone() == (True,)
+            assert conn.execute("SELECT has_table_privilege(%s, 'recon.knowledge_doc', 'DELETE')", (role,)).fetchone() == (False,)
+    else:
+        with pytest.raises(RuntimeError, match='Invalid runtime role'):
+            command.upgrade(config, 'head')
+        from recon.db import DbSettings, connect_psycopg
+        with connect_psycopg(DbSettings(ctx['env']['RECON_DB_MIGRATION_URL'])) as conn:
+            assert conn.execute('SELECT version_num FROM recon.alembic_version').fetchone() == ('0001_kms_schema',)

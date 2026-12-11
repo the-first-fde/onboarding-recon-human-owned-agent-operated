@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 sys.path.insert(0, str(ROOT))
 from recon.db import DbError, DbConfigError, DbAuthError, DbConnectionError, DbExtensionError, classify_error, create_engine, load_settings
-from recon.kms_db import consistency, is_dbapi_error
+from recon.kms_db import KmsImportError, consistency, is_dbapi_error
 
 
 def main():
@@ -16,6 +16,9 @@ def main():
         engine = create_engine(load_settings())
         print(json.dumps(consistency(engine), ensure_ascii=False, sort_keys=True))
         return 0
+    except KmsImportError as error:
+        print(error.code, file=sys.stderr)
+        return 2
     except DbError as error:
         print(type(error).__name__, file=sys.stderr)
         return {DbConfigError: 2, DbAuthError: 3, DbConnectionError: 4, DbExtensionError: 5}.get(type(error), 4)
