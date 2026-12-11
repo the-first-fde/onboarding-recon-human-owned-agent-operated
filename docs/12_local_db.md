@@ -150,16 +150,18 @@ docker compose down -v        # 이 테스트 전용 프로젝트(e11test)만 �
 | 종류 | 만드는 명령 (관리 역할) | 이름 | 담는 것 | 복구 대상 |
 |---|---|---|---|---|
 | 전체 DB | `pg_dump -Fc` (사용자 정의 형식) | `<DB>-<YYYY-MM-DD>.dump` | 스키마 · 확장 · 테이블 · 데이터 · 소유자 · 객체 권한 | 새 볼륨에서 `bootstrap` 만 끝난, 업무 데이터가 없는 DB |
-| 데이터 전용 | `pg_dump --data-only` (일반 SQL 또는 `-Fc`) | `<DB>-<YYYY-MM-DD>.data.dump.sql` · `.data.dump` | 행 데이터만 | 같은 스키마 리비전(#18 마이그레이션)까지 올린, 대상 테이블이 비어 있는 DB |
+| 데이터 전용 | `pg_dump --data-only --exclude-table-data=recon.alembic_version` (일반 SQL 은 `--disable-triggers` 도, 또는 `-Fc`) | `<DB>-<YYYY-MM-DD>.data.dump.sql` · `.data.dump` | 행 데이터만 | 같은 스키마 리비전(#18 마이그레이션)까지 올린, 대상 테이블이 비어 있는 DB |
 
 ```bash
 mkdir -p backups
 docker compose exec -T db pg_dump -U postgres -d recon -Fc > backups/recon-2026-12-10.dump                    # 전체 DB
-docker compose exec -T db pg_dump -U postgres -d recon --data-only > backups/recon-2026-12-10.data.dump.sql   # 데이터 전용
+docker compose exec -T db pg_dump -U postgres -d recon --data-only --disable-triggers --exclude-table-data=recon.alembic_version > backups/recon-2026-12-10.data.dump.sql   # 데이터 전용 (일반 SQL)
+docker compose exec -T db pg_dump -U postgres -d recon -Fc --data-only --exclude-table-data=recon.alembic_version > backups/recon-2026-12-10.data.dump                       # 데이터 전용 (사용자 정의 형식)
 ```
 
 - 전체 DB 백업을 **일반 SQL 로 만들지 않는다.** 일반 SQL 전체 덤프는 `CREATE SCHEMA recon` 을 담고 있어 `bootstrap` 이 만든 스키마와 충돌한다(`schema "recon" already exists`). 아래 오류 중단 옵션을 쓰면 아무것도 적용되지 않고 멈추지만, 복구 수단이 되지 못한다
 - 두 백업 모두 역할 · DB 자체 · DB 권한은 담지 않는다. 이것은 `bootstrap` 이 만들고 검사한다
+- 데이터 전용 백업에서 `recon.alembic_version` 행은 뺀다. 복구 대상은 이미 같은 리비전까지 마이그레이션돼 그 행이 있으므로, 넣으면 키 중복으로 전체가 롤백된다(2026-12-11 #68 실측). 리비전이 같은지는 `alembic current` 로 따로 확인한다
 
 **전체 DB 복구**
 
@@ -183,12 +185,13 @@ docker compose exec -T db pg_dump -U postgres -d recon --data-only > backups/rec
    # 일반 SQL
    docker compose exec -T db psql -U postgres -d recon -v ON_ERROR_STOP=1 --single-transaction < backups/recon-2026-12-10.data.dump.sql
    # 사용자 정의 형식
-   docker compose exec -T db pg_restore -U postgres -d recon --data-only --single-transaction --exit-on-error < backups/recon-2026-12-10.data.dump
+   docker compose exec -T db pg_restore -U postgres -d recon --data-only --disable-triggers --single-transaction --exit-on-error < backups/recon-2026-12-10.data.dump
    ```
 
    이미 행이 있어 키가 겹치는 등 오류가 나면 전부 롤백된다. `ON_ERROR_STOP=1` 이 없으면 `psql` 은 오류 뒤에도 다음 문장을 실행해 일부만 들어간 상태가 남을 수 있다
 3. `bootstrap` → `check` 로 상태를 확인한다
 
+- #68 역할 분리 구성에서 2026-12-11 PG 18.7 로 다시 시험했다: 전체 복구(`-Fc --clean`) · 데이터 전용 복구(일반 SQL · `-Fc`, 모두 `--disable-triggers`) 뒤 `bootstrap` · `check` 통과, `kms_consistency` 출력(행 수 · digest · 활성 판 · 동기화 상태 · identity 시퀀스)이 원본과 같음, 복구 뒤 실행 역할의 이력 UPDATE 는 42501. 대조 실험: `--disable-triggers` 없이 데이터 전용 복구하면 `recorded_at` 이 덮어써져 digest 가 달라진다
 - 위 절차는 2026-12-10 PG 18.7 에서 시험했다(전체 복구 · 데이터 전용 복구 · 일반 SQL 전체 덤프의 충돌 중단 · 중복 키 롤백 · 복구 뒤 `bootstrap` · `check` 통과). KMS 색인 표의 복구는 2026-12-10 #18 에서 시험했다(전체 복구 · `--disable-triggers` 데이터 전용 복구 모두 `kms_consistency` 출력이 원본과 같음). KMS 이력 표가 있는 DB 의 데이터 전용 복구는 12-4 의 추가 옵션을 따른다
 
 **커밋 방지 규칙**
