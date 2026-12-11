@@ -789,3 +789,24 @@ def test_runtime_role_cannot_assume_migration_identity(isolated_objects, monkeyp
             with pytest.raises(psycopg.Error) as caught:
                 conn.execute(sql.SQL(statement).format(sql.Identifier(ctx['migrator'])))
             assert caught.value.sqlstate == '42501'
+
+
+def test_bootstrap_checks_runtime_privileges_after_migration(isolated_objects, monkeypatch):
+    from alembic import command
+    from alembic.config import Config
+    from psycopg import sql
+    from recon.db import DbConfigError, DbSettings, connect_psycopg
+    from scripts.db_env import bootstrap
+
+    ctx = isolated_objects
+    ctx['created_dbs'].update((ctx['db'], ctx['staging']))
+    bootstrap(ctx['env'])
+    bootstrap(ctx['env'])  # The pre-migration state is resumable.
+    for key in ('RECON_DB_MIGRATION_URL', 'RECON_DB_APP_ROLE'):
+        monkeypatch.setenv(key, ctx['env'][key])
+    command.upgrade(Config(str(ROOT / 'alembic.ini')), 'head')
+    bootstrap(ctx['env'])
+    with connect_psycopg(DbSettings(ctx['env']['RECON_DB_MIGRATION_URL'])) as conn:
+        conn.execute(sql.SQL('GRANT UPDATE ON recon.knowledge_history TO {}').format(sql.Identifier(ctx['role'])))
+    with pytest.raises(DbConfigError, match='privileges differ'):
+        bootstrap(ctx['env'])

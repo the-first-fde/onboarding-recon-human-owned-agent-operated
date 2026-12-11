@@ -710,3 +710,45 @@ def test_pii_scan_all_files_ignores_tracked_missing_file(tmp_path, monkeypatch):
     path.unlink()
     monkeypatch.chdir(tmp_path)
     assert pii_scan.all_files() == []
+
+
+def test_bootstrap_runtime_validation_revision_gate(monkeypatch):
+    from types import SimpleNamespace
+    import scripts.db_env as db_env
+
+    class Result:
+        def __init__(self, value):
+            self.value = value
+        def scalar_one(self):
+            return self.value
+        def scalars(self):
+            return self
+        def all(self):
+            return self.value
+
+    class Connection:
+        def __init__(self, exists, revisions):
+            self.exists, self.revisions = exists, revisions
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def exec_driver_sql(self, query):
+            return Result(self.exists if 'to_regclass' in query else self.revisions)
+
+    calls = []
+    monkeypatch.setattr(db_env, 'check_runtime_privileges', lambda conn: calls.append(conn))
+    cfg = SimpleNamespace(app=object())
+    for exists, revisions, valid in [(False, [], True), (True, ['0002_runtime_grants'], True),
+                                     (True, ['0001_kms_schema'], False), (True, [], False)]:
+        conn = Connection(exists, revisions)
+        disposed = []
+        monkeypatch.setattr(db_env, 'create_engine', lambda settings: SimpleNamespace(
+            connect=lambda: conn, dispose=lambda: disposed.append(True)))
+        if valid:
+            db_env._check_existing_runtime(cfg)
+        else:
+            with pytest.raises(DbConfigError, match='revision'):
+                db_env._check_existing_runtime(cfg)
+        assert disposed == [True]
+    assert len(calls) == 1

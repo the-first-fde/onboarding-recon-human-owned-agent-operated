@@ -72,6 +72,8 @@ python scripts/db_env.py check       # 실행 역할: 버전 · 확장 · 시간
 
 `check` 는 스키마 리비전이 기대 리비전(`recon.db.EXPECTED_SCHEMA_REVISION`, 지금 `0002_runtime_grants`)이 아니면 실패한다. 그래서 새 DB 는 `alembic upgrade head` 뒤에 `check` 한다.
 
+`bootstrap` 도 `recon.alembic_version` 이 이미 있으면(마이그레이션을 한 번이라도 한 DB) 같은 리비전 · 권한 매트릭스 검사를 한다(#68 리뷰 RV-3). 그래서 **새 리비전이 들어온 코드로 기존 볼륨을 올릴 때는 `alembic upgrade head` → `bootstrap` → `check` 순서**로 한다. 먼저 `bootstrap` 하면 `Application schema revision is not ready` 로 멈추며, 이때 바뀐 것은 없다. 새 볼륨은 위 순서 그대로다(아직 버전 표가 없어 이 검사를 건너뛴다).
+
 `check` 성공 출력 예: `PostgreSQL 18.7, vector 0.8.7, timezone UTC: OK`. 검사는 트랜잭션 안의 임시 테이블로 하고 롤백하므로 개발 DB 에 흔적을 남기지 않는다.
 
 ### 4-2. 상태 보기 · 종료
@@ -438,7 +440,7 @@ docker compose exec -T db psql -U postgres -d recon -v ON_ERROR_STOP=1 \
 ```
 
 1. import 가 돌지 않는 상태에서 `python scripts/kms_consistency.py` 출력을 저장할 수 없으므로(`kms_role_not_separated`), **이전 커밋의 코드**로 출력을 저장하거나 관리 역할로 전체 백업(`-Fc`, 5-1)을 먼저 만든다. 백업 없이 진행하지 않는다
-2. 사전 확인: 아래 질의를 `owner_role=recon_app` 으로 실행한다. **결과가 0행이 아니면 이전하지 않고 멈춘다** (예상 밖 객체 · 공유 객체 · 다른 DB 의 객체 · 기본 권한 · 빠진 객체). 원인을 사람이 확인한다
+2. 사전 확인: 아래 질의를 `owner_role=recon_app` 으로 실행한다. **결과가 0행이 아니면 이전하지 않고 멈춘다** (예상 밖 객체 · 이름이 다른 인덱스 · 공유 객체 · 다른 DB 의 객체 · 기본 권한 · `recon` 스키마 USAGE 와 DB 접속 권한 밖의 권한 부여 · 빠진 객체). 원인을 사람이 확인한다. DB 접속 권한(CONNECT · TEMPORARY)은 `bootstrap` 이 관리하므로 이 질의에서 보지 않는다
 
 <!-- e1106:ownership-precheck -->
 ```sql
@@ -449,6 +451,14 @@ expected_tables(name) AS (VALUES ('alembic_version'), ('index_version'), ('knowl
 expected_seqs(name) AS (VALUES ('index_version_index_version_id_seq'),
     ('doc_relation_relation_id_seq'), ('knowledge_history_history_id_seq')),
 expected_funcs(name) AS (VALUES ('history_recorded_at'), ('reject_immutable'), ('protect_knowledge_doc')),
+expected_indexes(tbl, name) AS (VALUES ('alembic_version', 'alembic_version_pkc'),
+    ('index_version', 'index_version_pkey'), ('index_version', 'index_version_one_active'),
+    ('knowledge_doc', 'knowledge_doc_pkey'), ('knowledge_doc', 'knowledge_doc_effective'),
+    ('knowledge_pending', 'knowledge_pending_pkey'), ('knowledge_doc_item', 'knowledge_doc_item_pkey'),
+    ('knowledge_doc_item', 'knowledge_doc_item_lookup'), ('index_version_doc', 'index_version_doc_pkey'),
+    ('access_current', 'access_current_pkey'), ('doc_relation', 'doc_relation_pkey'),
+    ('doc_relation', 'doc_relation_unique'), ('knowledge_history', 'knowledge_history_pkey'),
+    ('knowledge_history', 'knowledge_history_lookup'), ('access_sync_state', 'access_sync_state_pkey')),
 tbl AS (SELECT c.oid, c.reltoastrelid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = 'recon' AND c.relkind = 'r' AND c.relname IN (SELECT name FROM expected_tables)),
 owned_rel AS (SELECT c.oid, c.relkind, n.nspname, c.relname FROM pg_class c
@@ -457,11 +467,17 @@ SELECT 'unexpected relation' AS problem, nspname || '.' || relname AS object FRO
  WHERE NOT ((o.nspname = 'recon' AND o.relkind = 'r' AND o.oid IN (SELECT oid FROM tbl))
          OR (o.nspname = 'recon' AND o.relkind = 'S' AND o.relname IN (SELECT name FROM expected_seqs))
          OR (o.nspname = 'pg_toast' AND o.relkind = 't' AND o.oid IN (SELECT reltoastrelid FROM tbl))
-         OR (o.relkind = 'i' AND EXISTS (SELECT 1 FROM pg_index i WHERE i.indexrelid = o.oid
-               AND (i.indrelid IN (SELECT oid FROM tbl) OR i.indrelid IN (SELECT reltoastrelid FROM tbl)))))
+         OR (o.nspname = 'recon' AND o.relkind = 'i' AND EXISTS (SELECT 1 FROM pg_index i
+               JOIN pg_class t ON t.oid = i.indrelid JOIN expected_indexes e ON e.tbl = t.relname AND e.name = o.relname
+               WHERE i.indexrelid = o.oid AND i.indrelid IN (SELECT oid FROM tbl)))
+         OR (o.nspname = 'pg_toast' AND o.relkind = 'i' AND EXISTS (SELECT 1 FROM pg_index i
+               WHERE i.indexrelid = o.oid AND i.indrelid IN (SELECT reltoastrelid FROM tbl))))
 UNION ALL
 SELECT 'missing relation', 'recon.' || name FROM expected_tables
  WHERE NOT EXISTS (SELECT 1 FROM owned_rel WHERE nspname = 'recon' AND relkind = 'r' AND relname = name)
+UNION ALL
+SELECT 'missing index', 'recon.' || e.name FROM expected_indexes e
+ WHERE NOT EXISTS (SELECT 1 FROM owned_rel WHERE nspname = 'recon' AND relkind = 'i' AND relname = e.name)
 UNION ALL
 SELECT 'missing sequence', 'recon.' || name FROM expected_seqs
  WHERE NOT EXISTS (SELECT 1 FROM owned_rel WHERE nspname = 'recon' AND relkind = 'S' AND relname = name)
@@ -494,7 +510,15 @@ SELECT 'shared or other database object', coalesce(d.datname, '(shared)') || ':'
  WHERE s.refclassid = 'pg_authid'::regclass AND s.refobjid = (SELECT oid FROM owner) AND s.deptype = 'o'
    AND (s.dbid = 0 OR s.dbid <> (SELECT oid FROM pg_database WHERE datname = current_database())
         OR s.classid NOT IN ('pg_class'::regclass, 'pg_proc'::regclass, 'pg_type'::regclass,
-                             'pg_namespace'::regclass));
+                             'pg_namespace'::regclass))
+UNION ALL
+SELECT 'unexpected privilege', coalesce(d.datname, '(shared)') || ':' || s.classid::regclass::text
+       || ':' || s.objid::text
+  FROM pg_shdepend s LEFT JOIN pg_database d ON d.oid = s.dbid
+ WHERE s.refclassid = 'pg_authid'::regclass AND s.refobjid = (SELECT oid FROM owner) AND s.deptype = 'a'
+   AND s.classid <> 'pg_database'::regclass
+   AND NOT (s.classid = 'pg_namespace'::regclass AND s.objid = to_regnamespace('recon')::oid
+            AND s.dbid = (SELECT oid FROM pg_database WHERE datname = current_database()));
 ```
 
 3. 마이그레이션 역할을 만들고 DB 접속만 준다. 비밀번호는 `\password` 로 넣어 평문이 서버 로그에 남지 않게 한다

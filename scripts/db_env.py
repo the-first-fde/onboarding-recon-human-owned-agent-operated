@@ -8,9 +8,9 @@ import os
 import sys
 from typing import Any, Literal
 
-from recon.db import (APP_SCHEMA, EXPECTED_VECTOR_VERSION, DbAuthError, DbConfigError,
+from recon.db import (APP_SCHEMA, EXPECTED_SCHEMA_REVISION, EXPECTED_VECTOR_VERSION, DbAuthError, DbConfigError,
                       DbConnectionError, DbError, DbExtensionError, DbSettings,
-                      check_database, classify_error, connect_psycopg, create_engine, load_settings,
+                      check_database, check_runtime_privileges, classify_error, connect_psycopg, create_engine, load_settings,
                       load_migration_settings)
 
 BOOTSTRAP_LOCK_ID = 1160851501
@@ -368,6 +368,26 @@ def _check_app_login(cfg: BootstrapConfig) -> None:
         conn.execute("SELECT 1").fetchone()
 
 
+def _check_existing_runtime(cfg: BootstrapConfig) -> None:
+    """Validate the revision and runtime ACLs once migrations have started."""
+    from sqlalchemy.exc import DBAPIError
+
+    engine = create_engine(cfg.app)
+    try:
+        with engine.connect() as conn:
+            exists = conn.exec_driver_sql("SELECT to_regclass('recon.alembic_version') IS NOT NULL").scalar_one()
+            if not exists:
+                return
+            revisions = conn.exec_driver_sql("SELECT version_num FROM recon.alembic_version").scalars().all()
+            if revisions != [EXPECTED_SCHEMA_REVISION]:
+                raise DbConfigError("Application schema revision is not ready")
+            check_runtime_privileges(conn)
+    except DBAPIError as exc:
+        raise classify_error(exc) from None
+    finally:
+        engine.dispose()
+
+
 def bootstrap(environ: Mapping[str, str] | None = None) -> None:
     """Initialize or validate a local database while holding the advisory lock."""
     cfg = _config(os.environ if environ is None else environ)
@@ -395,6 +415,7 @@ def bootstrap(environ: Mapping[str, str] | None = None) -> None:
             _ensure_database(conn, cfg, sql)
             _ensure_schema(cfg, sql)
             _check_app_login(cfg)
+            _check_existing_runtime(cfg)
     except psycopg.Error as exc:
         failure = classify_error(exc)
     if failure:

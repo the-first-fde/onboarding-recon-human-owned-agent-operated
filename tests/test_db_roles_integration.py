@@ -169,10 +169,20 @@ def test_runtime_cannot_escalate(kms, isolated_objects, kind):
 def test_alembic_rejects_runtime_credentials(kms, isolated_objects, monkeypatch, capsys, caplog):
     from alembic import command
     from alembic.config import Config
+    from recon.db import EXPECTED_SCHEMA_REVISION, check_runtime_privileges
     ctx = isolated_objects
+    engine, _, _ = kms
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql('SELECT current_user').scalar_one() == ctx['role']
+        before = conn.exec_driver_sql('SELECT version_num FROM recon.alembic_version').scalars().all()
+        assert before == [EXPECTED_SCHEMA_REVISION]
+        check_runtime_privileges(conn)
     monkeypatch.setenv('RECON_DB_MIGRATION_URL', ctx['env']['RECON_DATABASE_URL'])
-    with pytest.raises(Exception) as caught:
+    with pytest.raises(RuntimeError, match='^Invalid runtime role$') as caught:
         command.downgrade(Config(str(ROOT / 'alembic.ini')), '0001_kms_schema')
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql('SELECT version_num FROM recon.alembic_version').scalars().all() == before
+        check_runtime_privileges(conn)
     output = capsys.readouterr()
     assert ctx['password'] not in str(caught.value) + repr(caught.value) + output.out + output.err + caplog.text
 
@@ -305,6 +315,35 @@ def test_documented_precheck_rejects_unexpected_owned_objects(legacy_database, k
         else:
             conn.execute(sql.SQL('ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA recon GRANT SELECT ON TABLES TO PUBLIC').format(role))
         assert _precheck(conn, ctx['role'])
+
+
+@DB_TEST
+@pytest.mark.parametrize('stage', ['before_transfer', 'before_rollback'])
+def test_documented_precheck_rejects_extra_index(legacy_database, stage):
+    from recon.db import connect_psycopg
+    ctx, admin, engine, root, rules, config = legacy_database
+    with connect_psycopg(admin, dbname=ctx['db'], autocommit=True) as conn:
+        owner = ctx['role']
+        if stage == 'before_rollback':
+            _create_migrator(conn, ctx)
+            conn.execute(_render_sql(_doc_sql('ownership-transfer'), new_owner=ctx['migrator']))
+            owner = ctx['migrator']
+        assert _precheck(conn, owner) == []
+        conn.execute('CREATE INDEX unexpected_history_basis ON recon.knowledge_history (basis)')
+        assert ('unexpected relation', 'recon.unexpected_history_basis') in _precheck(conn, owner)
+
+
+@DB_TEST
+def test_documented_precheck_rejects_external_table_grant(legacy_database):
+    from psycopg import sql
+    from recon.db import connect_psycopg
+    ctx, admin, engine, root, rules, config = legacy_database
+    with connect_psycopg(admin, dbname=ctx['db'], autocommit=True) as conn:
+        assert _precheck(conn, ctx['role']) == []
+        conn.execute('CREATE SCHEMA external_test')
+        conn.execute('CREATE TABLE external_test.example (id integer)')
+        conn.execute(sql.SQL('GRANT SELECT ON external_test.example TO {}').format(sql.Identifier(ctx['role'])))
+        assert any(row[0] == 'unexpected privilege' for row in _precheck(conn, ctx['role']))
 
 
 @DB_TEST
