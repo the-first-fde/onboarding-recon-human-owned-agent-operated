@@ -740,6 +740,9 @@ def test_staging_information_schema_acl_conflict_preserves_state(isolated_object
     'table', 'column', 'sequence', 'grant_option', 'public', 'default',
     'missing', 'owner', 'schema_create', 'membership', 'database_create',
     'public_schema_create', 'foreign_owner', 'named_role', 'migration_default',
+    'database_connect_grant_option', 'database_temporary_grant_option',
+    'owner_nologin', 'owner_createdb', 'owner_replication', 'owner_bypassrls',
+    'owner_membership', 'owner_has_member',
 ])
 def test_check_detects_runtime_privilege_drift(isolated_objects, monkeypatch, mutation):
     from alembic import command
@@ -770,17 +773,27 @@ def test_check_detects_runtime_privilege_drift(isolated_objects, monkeypatch, mu
         'owner': sql.SQL('CREATE TABLE recon.extra_owned (id integer)'),
         'membership': sql.SQL('GRANT {} TO {}').format(group, role),
         'database_create': sql.SQL('GRANT CREATE ON DATABASE {} TO {}').format(sql.Identifier(ctx['db']), role),
+        'database_connect_grant_option': sql.SQL('GRANT CONNECT ON DATABASE {} TO {} WITH GRANT OPTION').format(sql.Identifier(ctx['db']), role),
+        'database_temporary_grant_option': sql.SQL('GRANT TEMPORARY ON DATABASE {} TO {} WITH GRANT OPTION').format(sql.Identifier(ctx['db']), role),
+        'owner_nologin': sql.SQL('ALTER ROLE {} NOLOGIN').format(migrator),
+        'owner_createdb': sql.SQL('ALTER ROLE {} CREATEDB').format(migrator),
+        'owner_replication': sql.SQL('ALTER ROLE {} REPLICATION').format(migrator),
+        'owner_bypassrls': sql.SQL('ALTER ROLE {} BYPASSRLS').format(migrator),
+        'owner_membership': sql.SQL('GRANT {} TO {}').format(group, migrator),
+        'owner_has_member': sql.SQL('GRANT {} TO {}').format(migrator, group),
         'public_schema_create': sql.SQL('GRANT CREATE ON SCHEMA public TO {}').format(role),
         'foreign_owner': sql.SQL('ALTER TABLE recon.knowledge_history OWNER TO CURRENT_USER'),
         'named_role': sql.SQL('GRANT SELECT ON recon.knowledge_doc TO {} WITH GRANT OPTION').format(group),
         'migration_default': sql.SQL('ALTER DEFAULT PRIVILEGES FOR ROLE {} GRANT SELECT ON TABLES TO {}').format(migrator, group),
     }
-    if mutation in {'membership', 'named_role', 'migration_default'}:
+    if mutation in {'membership', 'named_role', 'migration_default', 'owner_membership', 'owner_has_member'}:
         ctx['create_role'](ctx['group'])
-    if mutation == 'membership':
+    if mutation in {'membership', 'owner_membership', 'owner_has_member', 'owner_nologin',
+                    'owner_createdb', 'owner_replication', 'owner_bypassrls'}:
         ctx['conn'].execute(statements[mutation])
     else:
-        admin_cases = {'owner', 'database_create', 'public_schema_create', 'foreign_owner'}
+        admin_cases = {'owner', 'database_create', 'database_connect_grant_option',
+                       'database_temporary_grant_option', 'public_schema_create', 'foreign_owner'}
         actor = ctx['env']['RECON_DB_ADMIN_URL' if mutation in admin_cases else 'RECON_DB_MIGRATION_URL']
         with connect_psycopg(DbSettings(actor), dbname=ctx['db']) as conn:
             if mutation == 'owner':
@@ -791,11 +804,27 @@ def test_check_detects_runtime_privilege_drift(isolated_objects, monkeypatch, mu
     try:
         with pytest.raises(DbConfigError):
             check_database(engine)
-        if mutation == 'foreign_owner':
+        if mutation in {'foreign_owner', 'database_connect_grant_option', 'database_temporary_grant_option'}:
             with pytest.raises(DbConfigError, match='privileges differ'):
                 bootstrap(ctx['env'])
     finally:
+        cleanup = {
+            'owner_nologin': sql.SQL('ALTER ROLE {} LOGIN').format(migrator),
+            'owner_createdb': sql.SQL('ALTER ROLE {} NOCREATEDB').format(migrator),
+            'owner_replication': sql.SQL('ALTER ROLE {} NOREPLICATION').format(migrator),
+            'owner_bypassrls': sql.SQL('ALTER ROLE {} NOBYPASSRLS').format(migrator),
+            'owner_membership': sql.SQL('REVOKE {} FROM {}').format(group, migrator),
+            'owner_has_member': sql.SQL('REVOKE {} FROM {}').format(migrator, group),
+        }
+        if mutation in cleanup:
+            ctx['conn'].execute(cleanup[mutation])
         engine.dispose()
+    if mutation in cleanup:
+        restored = create_engine(DbSettings(ctx['env']['RECON_DATABASE_URL']))
+        try:
+            check_database(restored)
+        finally:
+            restored.dispose()
 
 
 def test_runtime_role_cannot_assume_migration_identity(isolated_objects, monkeypatch):

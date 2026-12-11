@@ -295,7 +295,8 @@ def check_runtime_privileges(conn: SAConnection) -> None:
         reject()
     _check_app_schema(conn)
     unsafe_boundary = conn.exec_driver_sql("""WITH schema_owner AS (
-        SELECT n.oid, r.oid AS owner, r.rolname, r.rolsuper, r.rolcreaterole
+        SELECT n.oid, r.oid AS owner, r.rolname, r.rolsuper, r.rolcreatedb,
+               r.rolcreaterole, r.rolreplication, r.rolbypassrls, r.rolcanlogin
         FROM pg_namespace n JOIN pg_roles r ON r.oid=n.nspowner WHERE n.nspname='recon'
     ), objects AS (
         SELECT 'pg_class'::regclass AS catalog, c.oid, c.relowner AS owner
@@ -305,10 +306,15 @@ def check_runtime_privileges(conn: SAConnection) -> None:
         UNION ALL SELECT 'pg_type'::regclass, t.oid, t.typowner
           FROM pg_type t JOIN schema_owner n ON t.typnamespace=n.oid
     )
-    SELECT EXISTS (SELECT 1 FROM pg_database WHERE has_database_privilege(oid,'CREATE'))
+    SELECT EXISTS (SELECT 1 FROM pg_database WHERE has_database_privilege(oid,'CREATE')
+                   OR has_database_privilege(oid,'CONNECT WITH GRANT OPTION')
+                   OR has_database_privilege(oid,'TEMPORARY WITH GRANT OPTION')
+                   OR has_database_privilege(oid,'CREATE WITH GRANT OPTION'))
         OR EXISTS (SELECT 1 FROM pg_namespace
                    WHERE nspname !~ '^pg_(toast_)?temp_' AND has_schema_privilege(oid,'CREATE'))
-        OR EXISTS (SELECT 1 FROM schema_owner WHERE rolname=current_user OR rolsuper OR rolcreaterole)
+        OR EXISTS (SELECT 1 FROM schema_owner WHERE rolname=current_user OR NOT rolcanlogin
+                   OR rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls
+                   OR EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member=owner OR m.roleid=owner))
         OR EXISTS (SELECT 1 FROM objects o CROSS JOIN schema_owner n
                    WHERE o.owner<>n.owner AND NOT EXISTS (
                        SELECT 1 FROM pg_depend d WHERE d.classid=o.catalog AND d.objid=o.oid

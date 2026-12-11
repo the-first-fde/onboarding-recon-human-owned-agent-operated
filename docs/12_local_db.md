@@ -62,6 +62,7 @@ python scripts/db_run.py runtime -- python scripts/kms_import.py
 - 실행기는 부모 환경에서 DB 자격 증명 키(`POSTGRES_PASSWORD` · `RECON_DB_ADMIN_URL` · `RECON_DB_MIGRATION_URL` · `RECON_DB_MIGRATION_PASSWORD` · `RECON_DB_APP_PASSWORD` · `RECON_DATABASE_URL` · `RECON_DB_APP_ROLE` · `PG*`)를 **모두 지우고**, 역할 파일(`admin`=`.env`, `migration`=`.env.migration`, `runtime`=`.env.runtime`, `--env-file <이름>` 으로 바꿀 수 있음)의 허용 키만 넣어 셸 없이 실행한다. `--env-file` 은 현재 작업 디렉터리 바로 아래의, 이름이 `.env` 로 시작하는 일반 파일의 **이름만** 받는다(경로 구분자 · `..` · 심링크 · 디렉터리 거부). 파일은 `KEY=VALUE` 와 `#` 주석만 받고, 허용 밖 키 · 중복 키 · 빈 값은 거부한다. 오류에 값은 넣지 않는다
 - 프로세스도 스스로 확인한다: `check` · `kms_import` · `kms_consistency` 는 환경에 관리 · 마이그레이션 키(`POSTGRES_PASSWORD` · `RECON_DB_ADMIN_URL` · `RECON_DB_MIGRATION_URL` · `RECON_DB_MIGRATION_PASSWORD`)나 libpq 자격 증명 키(`PGPASSWORD` · `PGPASSFILE`)가 있으면 `DbConfigError`(종료 코드 2)로 멈춘다. `alembic` 은 관리 키와 libpq 자격 증명 키가 있으면 멈춘다. 키 이름은 대소문자를 가리지 않고 비교한다. 실행기를 쓰지 않고 `.env` 를 불러온 셸에서 돌리면 여기서 걸린다
 - 컨테이너 · 서비스로 띄울 때도 같은 원칙이다: 런타임 프로세스에는 `RECON_DATABASE_URL` 만 넘긴다
+- **경계의 범위 (#68 리뷰 4차):** 실행기가 주는 것은 **프로세스 환경 변수** 격리다. OS 파일 접근 격리는 아니다. 로컬 개발에서는 `.env` · `.env.migration` · `.env.runtime` 이 같은 저장소에 있고 실행기와 런타임이 같은 OS 사용자로 돌기 때문에, 임의 코드 실행과 파일 접근을 얻은 런타임은 환경 변수에 없어도 다른 역할의 파일을 직접 읽을 수 있다. 이 PR 은 별도 OS 사용자 · 컨테이너 구성을 두지 않는다. 서비스 · 컨테이너 배포 때의 원칙은 13-5
 
 접속 주소 규칙 (`recon.db.DbSettings`, 어기면 `DbConfigError`):
 
@@ -174,8 +175,8 @@ rm .env.e11test.migration .env.e11test.runtime
 
 ## 5. 볼륨: 새로 만들기 · 다시 쓰기
 
-- **새 볼륨**: `up` 이 클러스터를 만들고 `bootstrap` 이 역할 · DB · 확장을 만든다
-- **기존 볼륨**: 같은 `up` → `bootstrap` → `check`. `bootstrap` 은 검사만 하고 바꾸지 않는다
+- **새 볼륨**: `up` 이 클러스터를 만들고 4-1 A 절차(`bootstrap` → `alembic upgrade head` → `check`, 모두 3-1 실행기)로 초기화한다
+- **기존 볼륨**: `up` 뒤 4-1 B 절차(`upgrade` → `bootstrap` → `check`). 이미 기대 리비전이면 `upgrade` 는 바꾸는 것이 없고, `bootstrap` 은 검사만 하고 바꾸지 않는다. 단일 역할 볼륨은 4-1 C · D
 - PostgreSQL 18 이미지는 데이터 경로가 `/var/lib/postgresql/18/docker` 라 볼륨을 `/var/lib/postgresql` 에 붙인다. 17 이하 이미지로 만든 볼륨은 쓸 수 없다 (6절)
 - 관리 비밀번호(`POSTGRES_PASSWORD`)는 볼륨을 처음 만들 때만 적용된다. 나중에 `.env` 를 바꿔도 기존 볼륨의 비밀번호는 그대로다
 
@@ -203,7 +204,7 @@ docker compose exec -T db pg_dump -U postgres -d recon -Fc --data-only --exclude
 
 **전체 DB 복구**
 
-1. 새 볼륨(또는 새 compose 프로젝트)에서 `docker compose up -d --wait` → `python scripts/db_env.py bootstrap`. 두 역할 · DB · 권한 · 스키마 · 확장이 생긴다. 역할 이름은 백업한 DB 와 같아야 한다(덤프의 소유자 · 권한이 역할 이름을 담는다)
+1. 새 볼륨(또는 새 compose 프로젝트)에서 `docker compose up -d --wait` 뒤 4-1 A 의 `bootstrap` 줄만 실행한다(`alembic upgrade` 는 하지 않는다 — 덤프가 표 · 버전 표를 담는다). 세 역할 · DB · 권한 · 스키마 · 확장이 생긴다. 역할 이름은 백업한 DB 와 같아야 한다(덤프의 소유자 · 권한이 역할 이름을 담는다)
 2. 그 DB 에 업무 데이터가 없는지 확인한다. 아래 `--clean` 은 덤프에 든 객체를 지우고 다시 만들기 때문에 **데이터가 있는 DB 에 쓰지 않는다**
 3. 관리 역할로 한 트랜잭션 · 첫 오류에서 중단하도록 복구한다
 
@@ -212,11 +213,11 @@ docker compose exec -T db pg_dump -U postgres -d recon -Fc --data-only --exclude
    ```
 
    `--single-transaction` 이라 도중에 오류가 나면 전부 롤백되고 일부만 복구된 상태가 남지 않는다. 확장을 지우고 다시 만들고 소유자를 마이그레이션 역할로, 실행 역할 권한을 0002 상태로 돌려야 하므로 관리 역할(superuser)로 실행한다
-4. `bootstrap` → `check` (3-1 실행기). 단일 역할 구성(13절 이전 전) 볼륨에서 만든 전체 백업은 실행 역할 소유로 복구되므로 `bootstrap` 이 단일 역할 구성으로 멈춘다 — 13-2 이전 절차를 이어서 한다. 이때 마이그레이션 역할은 1 의 `bootstrap` 이 이미 만들었으므로 13-2 의 3 은 「있는 역할 확인 후 재사용」 경로다. 복구된 소유자 · 권한 · 확장 버전이 기대와 다르면 여기서 `DbConfigError` · `DbExtensionError` 로 멈춘다(고치지 않는다, 6절)
+4. 4-1 B 순서(`upgrade` → `bootstrap` → `check`, 3-1 실행기)로 덤프 리비전을 지금 코드의 기대 리비전까지 올리고 확인한다. 단일 역할 구성(13절 이전 전) 볼륨에서 만든 전체 백업은 실행 역할 소유로 복구되므로 `upgrade` 를 하지 말고 `bootstrap` 부터 돌린다 — `bootstrap` 이 단일 역할 구성으로 멈추면 13-2 이전 절차를 이어서 한다(13-2 가 0002 까지 올린다). 이때 마이그레이션 역할은 1 의 `bootstrap` 이 이미 만들었으므로 13-2 의 3 은 「있는 역할 확인 후 재사용」 경로다. 복구된 소유자 · 권한 · 확장 버전이 기대와 다르면 여기서 `DbConfigError` · `DbExtensionError` 로 멈춘다(고치지 않는다, 6절)
 
 **데이터 전용 복구**
 
-1. 새 볼륨에서 `up` → `bootstrap` → 마이그레이션 역할로 백업 당시와 같은 리비전까지 `alembic upgrade`. 대상 테이블이 비어 있어야 한다. 단일 역할 구성 볼륨의 데이터 전용 백업(리비전 0001, 대개 버전 행 포함)은 13-6 절차를 따른다
+1. 새 볼륨에서 `up` → 4-1 A 의 `bootstrap` 줄 → 같은 마이그레이션 실행기 줄에서 `head` 대신 백업 당시 리비전으로 `alembic upgrade <리비전>`. 대상 테이블이 비어 있어야 한다. 단일 역할 구성 볼륨의 데이터 전용 백업(리비전 0001, 대개 버전 행 포함)은 13-6 절차를 따른다
 2. 관리 역할로 한 트랜잭션 · 첫 오류에서 중단
 
    ```bash
@@ -229,7 +230,7 @@ docker compose exec -T db pg_dump -U postgres -d recon -Fc --data-only --exclude
    ```
 
    이미 행이 있어 키가 겹치는 등 오류가 나면 전부 롤백된다. `ON_ERROR_STOP=1` 이 없으면 `psql` 은 오류 뒤에도 다음 문장을 실행해 일부만 들어간 상태가 남을 수 있다
-3. `bootstrap` → `check` 로 상태를 확인한다
+3. 4-1 B 순서(`upgrade` → `bootstrap` → `check`)로 기대 리비전까지 올리고 확인한다
 
 - #68 리뷰 반영(2026-12-11) 뒤 13절 이전 코드로 만든 단일 역할 볼륨의 실제 `pg_dump` 로 다시 시험했다: 전체 백업(`-Fc`)을 새 볼륨 `bootstrap` 뒤 `--clean` 복구 → `bootstrap` 이 단일 역할로 멈춤 → 13-2(기존 마이그레이션 역할 재사용) → `kms_consistency` 원본과 같음 · 같은 입력 import `unchanged` · 실행 역할 이력 UPDATE 42501. 데이터 전용 백업(버전 행 포함, `--disable-triggers` 없음, 일반 SQL · `-Fc`)을 13-6 으로 복구 → consistency 같음 · import `unchanged`. 데이터 끝에 오류를 넣으면 버전 행 삭제까지 전부 롤백됨
 - #68 역할 분리 구성에서 2026-12-11 PG 18.7 로 다시 시험했다: 전체 복구(`-Fc --clean`) · 데이터 전용 복구(일반 SQL · `-Fc`, 모두 `--disable-triggers`) 뒤 `bootstrap` · `check` 통과, `kms_consistency` 출력(행 수 · digest · 활성 판 · 동기화 상태 · identity 시퀀스)이 원본과 같음, 복구 뒤 실행 역할의 이력 UPDATE 는 42501. 대조 실험: `--disable-triggers` 없이 데이터 전용 복구하면 `recorded_at` 이 덮어써져 digest 가 달라진다
@@ -266,8 +267,9 @@ docker compose exec -T db pg_dump -U postgres -d recon -Fc --data-only --exclude
 ```bash
 docker compose ps                 # 지울 프로젝트 이름 확인 (COMPOSE_PROJECT_NAME)
 docker compose down -v            # 컨테이너와 그 프로젝트 볼륨 삭제
-docker compose up -d --wait && python scripts/db_env.py bootstrap && python scripts/db_env.py check
 ```
+
+지우기 **전에** 역할 파일 `.env` · `.env.migration` · `.env.runtime`(3-1)이 있고 값이 맞는지 확인한다. 지운 뒤에는 4-1 A(새 볼륨 초기화)를 처음부터 그대로 실행한다 — `up -d --wait` → `bootstrap` → `alembic upgrade head` → `check`, 모두 3-1 실행기. 명령은 4-1 A 한 곳에서만 관리한다. `bootstrap` 만 하고 `upgrade` 를 빠뜨리면 `check` 가 `Application schema revision is not ready` 로 실패한다.
 
 ## 8. 보안
 
@@ -332,8 +334,8 @@ docker compose up -d --wait && python scripts/db_env.py bootstrap && python scri
 ### 12-1. 마이그레이션
 
 ```bash
-alembic upgrade head        # 저장소 루트. 접속은 RECON_DB_MIGRATION_URL (recon.db.load_migration_settings), 실행 역할 이름은 RECON_DB_APP_ROLE
-alembic current             # 버전 표 recon.alembic_version
+python scripts/db_run.py migration -- python -m alembic upgrade head   # 저장소 루트. 접속은 .env.migration 의 RECON_DB_MIGRATION_URL (recon.db.load_migration_settings), 실행 역할 이름은 RECON_DB_APP_ROLE
+python scripts/db_run.py migration -- python -m alembic current        # 버전 표 recon.alembic_version
 ```
 
 - 리비전 `0001_kms_schema` 은 `recon` 스키마에 다음 표를 만든다: `index_version` · `knowledge_doc` · `knowledge_pending` · `knowledge_doc_item` · `index_version_doc` · `access_current` · `doc_relation` · `knowledge_history` · `access_sync_state`
@@ -464,7 +466,7 @@ Phase B 가 실패해 롤백돼도 Phase A 에서 막은 권한은 되살아나�
 - `recon` 함수 3개는 `PUBLIC` EXECUTE 를 회수한다. 트리거는 EXECUTE 권한 없이도 발화한다(실측)
 - `recon` 스키마: 실행 역할 USAGE 만(CREATE 없음). `PUBLIC` 에는 스키마 · 표 · 칸 · 시퀀스 · 함수 권한이 없다. `recon` 대상 · 실행 역할 소유의 기본 권한(`pg_default_acl`)은 두지 않는다. GRANT OPTION 은 누구에게도 주지 않는다
 - 두 겹 보호: 실행 역할의 금지 작업은 권한 오류(SQLSTATE 42501), 소유자의 이력 UPDATE · TRUNCATE · 불변 칸 변경은 트리거 오류(P0001 `immutable_record`)로 거부된다
-- `check` 가 실패로 보는 것: 기대 리비전 아님, 실행 역할의 관리 속성 · 멤버십 · `SET ROLE` 가능한 다른 역할, 실행 역할 소유 객체(공유 객체 포함), 위 매트릭스와 다른 표 · 칸 · 시퀀스 · 함수 유효 권한(빠진 권한 포함), GRANT OPTION, `PUBLIC` 권한, 기본 권한
+- `check` 가 실패로 보는 것: 기대 리비전 아님, 실행 역할의 관리 속성 · 멤버십 · `SET ROLE` 가능한 다른 역할, `recon` 소유자(마이그레이션 역할)의 NOLOGIN · 관리 속성 · 멤버십(양방향), 어느 DB 에서든 실행 역할의 CREATE 또는 DB 권한 GRANT OPTION(`CONNECT` · `TEMPORARY` 자체는 허용), 실행 역할 소유 객체(공유 객체 포함), 위 매트릭스와 다른 표 · 칸 · 시퀀스 · 함수 유효 권한(빠진 권한 포함), GRANT OPTION, `PUBLIC` 권한, 기본 권한
 - 실행 역할 이름은 비밀이 아닌 `RECON_DB_APP_ROLE` 로 0002 에 넘긴다. 0002 는 그 역할이 LOGIN · 관리 권한 없음 · 현재 마이그레이션 역할이 아님 · 마이그레이션/관리 역할과 서로 멤버 아님(간접 포함) · `recon` 객체 소유 아님을 확인하지 못하면 아무것도 바꾸지 않고 실패한다. 역할 이름은 식별자 인용으로만 SQL 에 넣는다
 
 ### 13-2. 기존 단일 역할 볼륨 이전 (사람 실행)
@@ -677,6 +679,7 @@ SELECT pg_advisory_unlock(4985820345547836755);
 ### 13-5. 후속 이슈 인계
 
 - **자격 증명 격리 (모든 후속 런타임)**: 새 런타임 진입점은 시작할 때 `recon.db.assert_runtime_environment()` 를 부르고 3-1 실행기의 `runtime` 역할로 돈다. 런타임 환경에 관리 · 마이그레이션 자격 증명을 두지 않는다
+- **배포 때 파일 격리 (#68 리뷰 4차)**: 3-1 실행기는 환경 변수 격리만 준다. 서비스 · 컨테이너로 배포할 때는 런타임 컨테이너 · 프로세스에 관리 · 마이그레이션 자격 증명 파일(`.env` · `.env.migration` 또는 그에 해당하는 비밀)을 **마운트 · 복사하지 않는다**. 마이그레이션은 런타임과 분리된 작업(별도 컨테이너 · 일회성 작업)에서 그 자격 증명만 받아 실행한다
 - **공통**: 새 표 · 권한은 각 이슈의 Alembic 리비전으로 마이그레이션 역할이 만든다. 같은 PR 에서 ① 그 리비전에서 실행 역할에 필요한 최소 권한만 부여(`RECON_DB_APP_ROLE`, 식별자 인용) ② `recon.db.RUNTIME_PRIVILEGES` · `RUNTIME_SEQUENCES` ③ `recon.db.EXPECTED_SCHEMA_REVISION`(import · `check` 가 함께 씀) ④ 13-1 매트릭스 ⑤ 이전 허용 목록이 바뀌면 13-2 질의를 고친다. 미래 기능을 예상해 권한을 미리 주지 않는다
 - **#19 체크포인터**: 체크포인트 표는 마이그레이션 역할이 리비전으로 만든다. `setup()` 같은 DDL 을 실행 역할 런타임에서 부르지 않는다(필요하면 앱 경로 밖의 초기화 명령을 마이그레이션 역할로). 실행 역할에는 체크포인트 표 DML 만 준다. 체크포인트(삭제 · 덮어쓰기 가능)와 감사 이력(추가 전용)은 같은 표에 두지 않는다
 - **#21 임베딩 · #24 검색**: 검색은 SELECT 만 필요할 가능성이 높다 — 쓰기 권한을 미리 주지 않는다. 12-3 · 11절 계약(`access_sync_state` 확인 · 운영 멈춤)은 그대로다
