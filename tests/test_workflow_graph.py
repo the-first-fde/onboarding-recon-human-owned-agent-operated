@@ -292,3 +292,34 @@ def test_ac11_ambient_langchain_tracer_is_disabled(deps, monkeypatch):
         assert tracing_v2_callback_var.get() is not None
     finally:
         tracing_v2_callback_var.reset(token)
+
+
+@pytest.mark.parametrize("timestamp", [
+    "9999-12-31T23:59:59+00:00",
+    "0001-01-01T00:00:00+14:00",
+])
+def test_pr72_r3_out_of_range_kst_is_invalid_without_node_execution(deps, monkeypatch, caplog, timestamp):
+    monkeypatch.setattr(graph, "_build_graph", lambda: pytest.fail("graph must not execute"))
+    result = graph.run_signal(REQUEST | {"as_of": timestamp}, deps())
+    assert (result.state.run_status, result.state.reason, result.state.steps) == ("failed", "invalid_input", ())
+    assert timestamp not in repr(result) + caplog.text
+
+
+@pytest.mark.parametrize("scenario,reason", [
+    ("unlinked", "no_linked_knowledge"),
+    ("ambiguous", "signal_ambiguous"),
+    ("missing_template", "template_not_effective"),
+    ("denied_template", "template_access_denied"),
+])
+def test_pr72_r4_knowledge_version_survives_early_termination(deps, scenario, reason):
+    records = [event(ts=AS_OF - timedelta(days=1))] if scenario == "unlinked" else [event()]
+    if scenario == "ambiguous":
+        records.append(event(ref="other-announcement"))
+    current = deps(records=records, template_scope="code_only" if scenario == "denied_template" else "llm_allowed")
+    if scenario == "missing_template":
+        current = replace(current, kb=KnowledgeBase((current.kb.docs[1],)))
+    editions = sorted((doc.id, doc.version) for doc in current.kb.observable(AS_OF).docs)
+    digest = hashlib.sha256(json.dumps(editions, ensure_ascii=False).encode("utf-8")).hexdigest()
+    state = graph.run_signal(REQUEST, current).state
+    assert state.reason == reason
+    assert state.knowledge_version == f"sha256:{digest}"

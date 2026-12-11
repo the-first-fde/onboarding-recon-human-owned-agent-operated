@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 
@@ -416,7 +417,13 @@ def _log_contract(error):
     _LOG.warning('reflection_contract_rejected fields=%s', fields)
 
 
-def reflect(proposal, kb, cases, rules, as_of, decisions) -> ChangeProposal:
+@dataclass(frozen=True)
+class ReflectionReport:
+    proposal: ChangeProposal
+    contract_failed: bool
+
+
+def reflect_report(proposal, kb, cases, rules, as_of, decisions) -> ReflectionReport:
     if not _aware(as_of):
         raise ValueError('as_of must be timezone-aware')
     as_of = as_of.astimezone(KST)
@@ -430,12 +437,16 @@ def reflect(proposal, kb, cases, rules, as_of, decisions) -> ChangeProposal:
             reflection = _result(day, status='반영하지 않음', decision=Decision.model_validate(data))
         else:
             reflection = check_reflection(proposal, kb, as_of)
-        return _rebuild(proposal, reflection, kb, cases, rules, as_of)
+        return ReflectionReport(_rebuild(proposal, reflection, kb, cases, rules, as_of), False)
     except ValidationError as error:
         _log_contract(error)
     try:
         fallback = _result(day, status='확인 필요', reason=_CONTRACT_REASON)
-        return _rebuild(proposal, fallback, kb, cases, rules, as_of)
+        return ReflectionReport(_rebuild(proposal, fallback, kb, cases, rules, as_of), False)
     except ValidationError as error:
         _log_contract(error)
-        return proposal
+        return ReflectionReport(proposal, True)
+
+
+def reflect(proposal, kb, cases, rules, as_of, decisions) -> ChangeProposal:
+    return reflect_report(proposal, kb, cases, rules, as_of, decisions).proposal

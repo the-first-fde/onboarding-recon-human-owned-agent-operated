@@ -53,14 +53,31 @@ def evaluation_drafter(cache_dir: Path) -> Drafter:
     return Drafter(CachedClient(None, cache_dir))
 
 
+class CollectorUnsupported(Exception):
+    """A policy collector cannot be given a fresh report cache safely."""
+
+
 def _collector_for_run(collector: Collector, policy: AccessPolicy) -> PolicyCollector:
     # Keep existing policy layers but give each layer a fresh reporting cache.
-    if type(collector) is PolicyCollector:
+    if isinstance(collector, PolicyCollector):
+        if type(collector) is not PolicyCollector:
+            raise CollectorUnsupported
         collector = _collector_for_run(collector.inner, collector.policy)
     return PolicyCollector(collector, policy)
 
 
 def open_scope(request: WorkflowInput, deps: WorkflowDeps) -> RunScope:
+    collector = deps.collector
+    visited = set()
+    passed_other_collector = False
+    while collector is not None and id(collector) not in visited:
+        visited.add(id(collector))
+        if isinstance(collector, PolicyCollector):
+            if type(collector) is not PolicyCollector or passed_other_collector:
+                raise CollectorUnsupported
+        else:
+            passed_other_collector = True
+        collector = getattr(collector, "inner", None)
     return RunScope(
         as_of=request.as_of,
         kb=deps.kb.observable(request.as_of),

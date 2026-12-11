@@ -42,7 +42,7 @@ FAILED_REASONS = POLICY_FAILURES | {
     "invalid_input", "signal_not_collected", "signal_not_observed",
     "collection_failed", "access_denied", "observation_ambiguous", "model_gate_error",
     "model_input_blocked", "draft_context_rejected", "prompt_read_failed", "dependency_failed",
-    "source_unavailable", "template_access_denied", "result_contract_failed",
+    "source_unavailable", "template_access_denied", "result_contract_failed", "collector_unsupported",
 }
 
 
@@ -71,7 +71,10 @@ class _RequestFields(_Contract):
                 raise ValueError("ISO timestamp with timezone required") from None
         if not isinstance(value, datetime):
             raise ValueError("timestamp with timezone required")
-        return aware(value)
+        try:
+            return aware(value)
+        except OverflowError:
+            raise ValueError("timestamp outside supported range") from None
 
 
 class WorkflowInput(_RequestFields):
@@ -90,7 +93,7 @@ class StepResult(_Contract):
     def _status_matches_reason(self) -> Self:
         if ((self.status == "ok" and self.reason is None)
                 or (self.status == "stopped" and self.reason in COMPLETED_REASONS)
-                or (self.status == "failed" and self.reason in FAILED_REASONS - {"invalid_input"})):
+                or (self.status == "failed" and self.reason in FAILED_REASONS - {"invalid_input", "collector_unsupported"})):
             return self
         raise ValueError("invalid step outcome")
 

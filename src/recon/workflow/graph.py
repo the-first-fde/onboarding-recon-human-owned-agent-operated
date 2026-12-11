@@ -1,6 +1,8 @@
 """Compile the single-signal graph and execute it in read-only evaluation mode."""
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -16,7 +18,7 @@ from recon.access import AccessPolicyError, KnowledgePolicyError
 from recon.output import ChangeProposal, ChangeSignal
 from recon.snapshot import ObservationAmbiguous
 from recon.workflow import nodes
-from recon.workflow.scope import RunScope, WorkflowDeps, open_scope
+from recon.workflow.scope import CollectorUnsupported, RunScope, WorkflowDeps, open_scope
 from recon.workflow.state import WorkflowInput, WorkflowState
 
 
@@ -83,6 +85,12 @@ def run_signal(request: WorkflowInput | Mapping[str, object], deps: WorkflowDeps
         try:
             initial = WorkflowState(**request_fields, rules_version=deps.rules_version)
             scope = open_scope(validated, deps)
+            editions = sorted((doc.id, doc.version) for doc in scope.kb.docs)
+            digest = hashlib.sha256(json.dumps(editions, ensure_ascii=False).encode("utf-8")).hexdigest()
+            initial = WorkflowState(**request_fields, rules_version=deps.rules_version,
+                                    knowledge_version=f"sha256:{digest}")
+        except CollectorUnsupported:
+            return WorkflowResult(WorkflowState(**request_fields, run_status="failed", reason="collector_unsupported"))
         except (ObservationAmbiguous, KnowledgePolicyError, AccessPolicyError) as error:
             return WorkflowResult(WorkflowState(**request_fields, run_status="failed", reason=error.code))
         except ValidationError:

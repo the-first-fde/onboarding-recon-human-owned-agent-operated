@@ -1,8 +1,6 @@
 """Thin adapters from the workflow runtime to the existing decision modules."""
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
@@ -120,11 +118,7 @@ def _select_template(state: WorkflowState, scope: RunScope) -> Update:
     except KnowledgeError as error:
         code, *_ = error.args or (None,)
         return {"reason": _TEMPLATE_REASONS.get(code, "result_contract_failed")}
-    # Identify the pinned observation view without persisting its contents or document list.
-    editions = sorted((doc.id, doc.version) for doc in scope.kb.docs)
-    digest = hashlib.sha256(json.dumps(editions, ensure_ascii=False).encode("utf-8")).hexdigest()
-    return {"template_ref": f"kms:{scope.template.id}@{scope.template.version}",
-            "knowledge_version": f"sha256:{digest}"}
+    return {"template_ref": f"kms:{scope.template.id}@{scope.template.version}"}
 
 
 def _draft(state: WorkflowState, scope: RunScope) -> Update:
@@ -163,10 +157,14 @@ def _judge_rules(state: WorkflowState, scope: RunScope) -> Update:
 
 
 def _verify_reflection(state: WorkflowState, scope: RunScope) -> Update:
-    scope.proposals = tuple(
-        reflection.reflect(proposal, scope.kb, scope.cases, scope.rules, scope.as_of, scope.decisions)
+    reports = tuple(
+        reflection.reflect_report(proposal, scope.kb, scope.cases, scope.rules,
+                                  scope.as_of, scope.decisions)
         for proposal in scope.candidates
     )
+    if any(report.contract_failed for report in reports):
+        return {"reason": "result_contract_failed"}
+    scope.proposals = tuple(report.proposal for report in reports)
     return {"proposal_ids": tuple(proposal.proposal_id for proposal in scope.proposals),
             "reason": "proposals_ready"}
 

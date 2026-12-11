@@ -5,6 +5,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields, replace
 from threading import Barrier
 
+import pytest
+
 from recon.collectors import PolicyCollector
 from recon.workflow import nodes
 from recon.workflow.graph import run_signal
@@ -93,3 +95,56 @@ def test_ac16_legacy_entry_points_do_not_import_langgraph():
     completed = subprocess.run([sys.executable, "-B", "-c", program], capture_output=True,
                                encoding="utf-8", check=False)
     assert completed.returncode == 0, completed.stderr
+
+
+class SyntheticPolicySubclass(PolicyCollector):
+    pass
+
+
+@pytest.mark.parametrize("nested", ["direct", "policy", "other_wrapper"])
+def test_pr72_r2_rejects_policy_subclass_before_graph(deps, monkeypatch, nested):
+    current = deps()
+    collector = SyntheticPolicySubclass(current.collector, current.policy)
+    if nested == "policy":
+        collector = PolicyCollector(PolicyCollector(collector, current.policy), current.policy)
+    elif nested == "other_wrapper":
+        class Wrapper:
+            def __init__(self, inner):
+                self.inner = inner
+        collector = Wrapper(collector)
+    current = replace(current, collector=collector)
+    monkeypatch.setattr("recon.workflow.graph._build_graph", lambda: pytest.fail("graph must not execute"))
+    result = run_signal(REQUEST, current)
+    assert (result.state.run_status, result.state.reason, result.state.steps) == (
+        "failed", "collector_unsupported", ())
+
+
+def test_pr72_r2_nested_standard_wrappers_refresh_report(deps):
+    current = deps()
+    original = current.collector
+    collector = PolicyCollector(PolicyCollector(original, current.policy), current.policy)
+    current = replace(current, collector=collector)
+    assert run_signal(REQUEST, current).state.reason == "draft_cache_miss"
+    original.status = "access_denied"
+    assert run_signal(REQUEST, current).state.reason == "access_denied"
+
+
+@pytest.mark.parametrize("outer_policy", [False, True])
+def test_pr72_review_rejects_policy_collector_inside_generic_wrapper(deps, monkeypatch, outer_policy):
+    current = deps()
+
+    class Wrapper:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self.inner, name)
+
+    collector = Wrapper(PolicyCollector(current.collector, current.policy))
+    if outer_policy:
+        collector = PolicyCollector(collector, current.policy)
+    current = replace(current, collector=collector)
+    monkeypatch.setattr("recon.workflow.graph._build_graph", lambda: pytest.fail("graph must not execute"))
+    result = run_signal(REQUEST, current)
+    assert (result.state.run_status, result.state.reason, result.state.steps) == (
+        "failed", "collector_unsupported", ())

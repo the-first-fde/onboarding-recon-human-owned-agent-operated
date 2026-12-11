@@ -174,7 +174,7 @@ def test_ac10_report_stops_before_reflection(deps, monkeypatch, report, reason):
 
 @pytest.mark.parametrize("module,method,node", [
     (proposals, "to_proposals_report", "judge_rules"),
-    (reflection, "reflect", "verify_reflection"),
+    (reflection, "reflect_report", "verify_reflection"),
 ])
 def test_ac08_result_contract_failure_has_no_exception_payload(deps, monkeypatch, caplog, module, method, node):
     current = deps()
@@ -196,7 +196,7 @@ def test_ac12_scope_passes_same_observed_view_to_adapters(deps, monkeypatch):
     seed_cache(current, json.dumps({"drafts": [candidate()]}, ensure_ascii=False))
     views = []
     originals = [(freshness, "detect_signals", 1), (proposals, "draft_template", 0),
-                 (proposals, "to_proposals_report", 2), (reflection, "reflect", 1)]
+                 (proposals, "to_proposals_report", 2), (reflection, "reflect_report", 1)]
     for module, name, index in originals:
         def spy(*args, original=getattr(module, name), index=index):
             views.append(args[index])
@@ -205,3 +205,91 @@ def test_ac12_scope_passes_same_observed_view_to_adapters(deps, monkeypatch):
     assert graph.run_signal(REQUEST, current).state.reason == "proposals_ready"
     assert len(views) == 4
     assert all(view is views[0] and view is not current.kb for view in views)
+
+
+@pytest.mark.parametrize("scenario,reason,contract_failed", [
+    ("normal", "proposals_ready", False),
+    ("fallback", "proposals_ready", False),
+    ("fallback_failed", "result_contract_failed", True),
+])
+def test_pr72_r1_reflection_real_fallback_paths(deps, monkeypatch, caplog, scenario, reason, contract_failed):
+    from pydantic import ValidationError
+    from recon.output import Reflection
+
+    current = deps()
+    seed_cache(current, json.dumps({"drafts": [candidate()]}, ensure_ascii=False))
+    link, = freshness.detect_signals(current.collector.records, current.kb, AS_OF)
+    draft = DraftItem.model_validate(candidate())
+    proposal, = proposals.to_proposals(link, (draft,), current.kb, current.collector.cases(AS_OF), {}, AS_OF)
+    try:
+        Reflection.model_validate({})
+    except ValidationError as error:
+        contract_error = error
+    calls = []
+    original_check = reflection.check_reflection
+    original_rebuild = reflection._rebuild
+
+    def check(*args):
+        calls.append("check")
+        if scenario != "normal":
+            raise contract_error
+        return original_check(*args)
+
+    def rebuild(*args):
+        calls.append("rebuild")
+        if scenario == "fallback_failed":
+            raise contract_error
+        return original_rebuild(*args)
+
+    monkeypatch.setattr(reflection, "check_reflection", check)
+    monkeypatch.setattr(reflection, "_rebuild", rebuild)
+    args = (proposal, current.kb, current.collector.cases(AS_OF), current.rules, AS_OF, {})
+    report = reflection.reflect_report(*args)
+    report_logs = [record.getMessage() for record in caplog.records if record.name == reflection.__name__]
+    assert report.contract_failed is contract_failed
+    assert calls == ["check", "rebuild"]
+    calls.clear()
+    caplog.clear()
+    assert reflection.reflect(*args) == report.proposal
+    assert [record.getMessage() for record in caplog.records if record.name == reflection.__name__] == report_logs
+    calls.clear()
+    caplog.clear()
+    result = graph.run_signal(REQUEST, current)
+    assert result.state.reason == reason
+    assert result.state.steps[-1].node == "verify_reflection"
+    if contract_failed:
+        assert result.proposals == () and result.state.proposal_ids == ()
+    else:
+        assert len(result.proposals) == 1 and result.proposals[0] == report.proposal
+        if scenario == "fallback":
+            assert result.proposals[0].reflection.status == "확인 필요"
+
+
+def test_pr72_r1_any_failed_reflection_discards_all_results(deps, monkeypatch):
+    from pydantic import ValidationError
+    from recon.output import Reflection
+
+    current = deps()
+    seed_cache(current, json.dumps({"drafts": [candidate()]}, ensure_ascii=False))
+    original_rebuild = reflection._rebuild
+    calls = 0
+
+    def rebuild(*args):
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            Reflection.model_validate({})
+        return original_rebuild(*args)
+
+    original_report = proposals.to_proposals_report
+
+    def duplicate(*args):
+        report = original_report(*args)
+        return replace(report, proposals=report.proposals * 2)
+
+    monkeypatch.setattr(proposals, "to_proposals_report", duplicate)
+    monkeypatch.setattr(reflection, "_rebuild", rebuild)
+    result = graph.run_signal(REQUEST, current)
+    assert calls == 3
+    assert (result.state.run_status, result.state.reason) == ("failed", "result_contract_failed")
+    assert result.proposals == () and result.state.proposal_ids == ()

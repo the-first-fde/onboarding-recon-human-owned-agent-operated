@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 import pytest
 from pydantic import ValidationError
 
-from recon.workflow.state import WorkflowInput, WorkflowState
+from recon.workflow.state import StepResult, WorkflowInput, WorkflowState
 
 
 INPUT = dict(run_id="synthetic-run", signal_ref="synthetic-event", mode="evaluation",
@@ -24,7 +24,7 @@ FAILED = (
     "observed_knowledge_cannot_be_promoted", "observation_precision_invalid",
     "access_policy_unavailable", "dm_not_allowed", "unknown_kind", "model_gate_error",
     "model_input_blocked", "draft_context_rejected", "prompt_read_failed", "dependency_failed",
-    "source_unavailable", "template_access_denied", "result_contract_failed",
+    "source_unavailable", "template_access_denied", "result_contract_failed", "collector_unsupported",
 )
 
 
@@ -89,6 +89,11 @@ def test_ac01_only_invalid_result_can_omit_request():
     assert WorkflowState(run_status="failed", reason="invalid_input").run_id is None
     with pytest.raises(ValidationError):
         WorkflowState(run_status="failed", reason="collection_failed")
+
+
+def test_pr72_r2_collector_unsupported_is_not_a_node_reason():
+    with pytest.raises(ValidationError):
+        StepResult(node="collect", status="failed", reason="collector_unsupported")
 
 
 @pytest.mark.parametrize("value", ["synthetic" + "@" + "example.invalid",
