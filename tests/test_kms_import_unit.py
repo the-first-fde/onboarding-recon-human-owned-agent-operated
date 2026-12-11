@@ -178,6 +178,74 @@ def _patch_import(monkeypatch, *, phase_error=None, sync_error=None, unlock_erro
     return kms
 
 
+def test_y1_syncing_committed_before_read(monkeypatch):
+    kms = _patch_import(monkeypatch)
+    events = []
+    class Conn(_FakeConnection):
+        def begin(self):
+            class Tx:
+                def __enter__(self): events.append('begin')
+                def __exit__(self, *args): events.append('commit')
+            return Tx()
+    original_query = kms._query
+    def query(conn, sql, **kwargs):
+        if 'access_sync_state' in sql and kwargs.get('status') == 'syncing':
+            events.append('syncing')
+        return original_query(conn, sql, **kwargs)
+    monkeypatch.setattr(kms, '_query', query)
+    monkeypatch.setattr(kms, '_read_approval_list', lambda *args: (events.append('read') or {}, 'a'*64))
+    assert kms.import_knowledge(_FakeEngine(Conn()), Path('synthetic'), Path('rules.yaml'), trusted_root=Path('.'))
+    assert events[:4] == ['begin', 'syncing', 'commit', 'read']
+
+
+def test_y2_verify_rejects_boundary_before_walk(monkeypatch, tmp_path):
+    import recon.kms_db as kms
+    root, rules, approval = tmp_path / 'data' / 'knowledge', tmp_path / 'rules' / 'derived.yaml', tmp_path / 'rules' / 'approval.yaml'
+    calls = []
+    def reject(path, trusted):
+        calls.append('boundary')
+        raise KmsImportError('kms_invalid_knowledge')
+    monkeypatch.setattr(kms, '_check_trusted_path', reject)
+    monkeypatch.setattr(kms, '_walk', lambda path: pytest.fail('walk before boundary check'))
+    snapshot = ({}, {}, set(), (), 'a'*64, 'b'*64, None, {}, {}, 'c'*64, approval, tmp_path)
+    with pytest.raises(KmsImportError, match='kms_access_unverifiable'):
+        kms._verify_snapshot(root, rules, snapshot)
+    assert calls == ['boundary']
+
+
+def test_y1_phase_a_never_verifies(monkeypatch):
+    import recon.kms_db as kms
+    calls = []
+    class Result:
+        def mappings(self): return self
+        def all(self): return []
+    monkeypatch.setattr(kms, '_query', lambda conn, sql, **params: calls.append(sql) or Result())
+    snapshot = ({}, {}, set(), (), 'a'*64, 'b'*64, None, {}, {}, 'c'*64)
+    kms._phase_a(object(), snapshot)
+    assert not any('access_sync_state' in sql for sql in calls)
+
+
+@pytest.mark.parametrize('changed', [False, True])
+def test_y1_phase_b_verifies_only_after_recheck(monkeypatch, changed):
+    import recon.kms_db as kms
+    events = []
+    class Result:
+        def mappings(self): return self
+        def first(self): return None if changed else {'index_version_id': 1, 'manifest_digest': 'b'*64}
+        def scalar_one(self): return 2
+        def __iter__(self): return iter(())
+    def query(conn, sql, **params):
+        if 'access_sync_state' in sql:
+            events.append((params['status'], params['manifest']))
+        return Result()
+    monkeypatch.setattr(kms, '_query', query)
+    monkeypatch.setattr(kms, '_sync_relations', lambda *args: None)
+    monkeypatch.setattr(kms, '_verify_snapshot', lambda *args: events.append('rechecked'))
+    snapshot = ({}, {}, set(), (), 'a'*64, 'b'*64, None, {}, {}, 'c'*64)
+    assert kms._phase_b(object(), Path('knowledge'), Path('rules'), snapshot) is changed
+    assert events == ['rechecked', ('verified', 'b'*64)]
+
+
 @pytest.mark.parametrize('cleanup', ['unlock', 'rollback'])
 def test_cleanup_failure_preserves_original_and_closes_connection(monkeypatch, cleanup):
     failure = KmsImportError('kms_input_changed')

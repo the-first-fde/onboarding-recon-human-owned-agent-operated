@@ -123,6 +123,13 @@ def _check_trusted_path(path: Path, trusted_root: Path) -> None:
         raise KmsImportError('kms_invalid_knowledge') from None
 
 
+def _check_input_paths(root, rules_path, approval_path, trusted_root):
+    for path in (root, rules_path, approval_path):
+        _check_trusted_path(path, trusted_root)
+        _safe_path(path)
+    _safe_path(rules_path.parent)
+
+
 class _ApprovalLoader(yaml.SafeLoader):
     def construct_mapping(self, node, deep=False):
         keys = [self.construct_object(key, deep=deep) for key, _ in node.value]
@@ -253,7 +260,7 @@ def _phase_a(conn, snapshot, *, root_failed=False):
             VALUES (1,'failed',now(),NULL) ON CONFLICT (id) DO UPDATE SET
             status='failed',checked_at=now(),manifest_digest=NULL''')
         return
-    docs, failures, duplicates, _, _, manifest, _, _ = snapshot[:8]
+    docs, failures, duplicates, _, _, _, _, _ = snapshot[:8]
     approved, approval_hash = snapshot[8:10]
     rows = _query(conn, '''SELECT d.doc_id,d.version,d.kms_path,d.approval_status,a.access_scope,a.source_file_hash
         FROM recon.knowledge_doc d LEFT JOIN recon.access_current a USING(doc_id,version)''').mappings().all()
@@ -272,21 +279,24 @@ def _phase_a(conn, snapshot, *, root_failed=False):
         elif not invalid and row['access_scope'] == 'llm_allowed' and new_scope == 'code_only':
             _query(conn, "UPDATE recon.access_current SET access_scope='code_only', source_file_hash=:hash,updated_at=now() WHERE doc_id=:id AND version=:version", id=key[0], version=key[1], hash=entry[2])
             _history(conn, 'access', 'access_scope', 'llm_allowed', 'code_only', doc_id=key[0], version=key[1], basis=entry[2])
+
+
+def _set_sync_state(conn, status, manifest=None):
     _query(conn, '''INSERT INTO recon.access_sync_state(id,status,checked_at,manifest_digest)
-        VALUES (1,'verified',now(),:manifest) ON CONFLICT (id) DO UPDATE SET
-        status='verified',checked_at=now(),manifest_digest=excluded.manifest_digest''', manifest=manifest)
+        VALUES (1,:status,now(),:manifest) ON CONFLICT (id) DO UPDATE SET
+        status=excluded.status,checked_at=now(),manifest_digest=excluded.manifest_digest''',
+        status=status, manifest=manifest)
 
 
 def _verify_snapshot(root, rules_path, snapshot):
     hashes = snapshot[7]
+    approval_path, trusted_root = snapshot[10:12]
+    try:
+        _check_input_paths(root, rules_path, approval_path, trusted_root)
+    except (OSError, RuntimeError, ValueError, KnowledgeError, KmsImportError):
+        raise KmsImportError('kms_access_unverifiable') from None
     paths = _walk(root)
     current = {p.relative_to(root).as_posix(): file_hash(p.read_bytes()) for p in paths}
-    _safe_path(rules_path)
-    _safe_path(rules_path.parent)
-    approval_path, trusted_root = snapshot[10:12]
-    for path in (root, rules_path, approval_path):
-        _check_trusted_path(path, trusted_root)
-    _safe_path(approval_path)
     if (current != hashes or file_hash(rules_path.read_bytes()) != snapshot[4]
             or file_hash(approval_path.read_bytes()) != snapshot[9]):
         raise KmsImportError('kms_input_changed')
@@ -314,8 +324,13 @@ def _phase_b(conn, root, rules_path, snapshot, before_commit=None):
                for key, entry in docs.items()):
             try:
                 _verify_snapshot(root, rules_path, snapshot)
-            except (OSError, RuntimeError, ValueError, KmsImportError):
+            except KmsImportError as error:
+                if error.code == 'kms_access_unverifiable':
+                    raise
                 raise KmsImportError('kms_input_changed') from None
+            except (OSError, RuntimeError, ValueError):
+                raise KmsImportError('kms_input_changed') from None
+            _set_sync_state(conn, 'verified', manifest)
             return False
     index_id = _query(conn, "INSERT INTO recon.index_version(status,manifest_digest) VALUES ('building',:manifest) RETURNING index_version_id", manifest=manifest).scalar_one()
     pending_keys = set(docs) - set(approved)
@@ -398,8 +413,13 @@ def _phase_b(conn, root, rules_path, snapshot, before_commit=None):
         before_commit()
     try:
         _verify_snapshot(root, rules_path, snapshot)
-    except (OSError, RuntimeError, ValueError, KmsImportError):
+    except KmsImportError as error:
+        if error.code == 'kms_access_unverifiable':
+            raise
         raise KmsImportError('kms_input_changed') from None
+    except (OSError, RuntimeError, ValueError):
+        raise KmsImportError('kms_input_changed') from None
+    _set_sync_state(conn, 'verified', manifest)
     return True
 
 
@@ -472,9 +492,10 @@ def import_knowledge(engine, root: Path, rules_path: Path, *, trusted_root: Path
             conn.commit()
             if version != '0001_kms_schema':
                 raise KmsImportError('kms_schema_not_ready')
+            with conn.begin():
+                _set_sync_state(conn, 'syncing')
             try:
-                for path in (root, rules_path, approval_path):
-                    _check_trusted_path(path, trusted_root)
+                _check_input_paths(root, rules_path, approval_path, trusted_root)
                 approved, approval_hash = _read_approval_list(approval_path)
                 snapshot = _snapshot(root, rules_path, allow_replay)
                 docs, failures, duplicates, derived, rules_hash, _, error, hashes = snapshot

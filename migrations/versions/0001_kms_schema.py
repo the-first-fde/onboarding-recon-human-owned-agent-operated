@@ -93,7 +93,7 @@ def upgrade():
     op.execute('CREATE INDEX knowledge_history_lookup ON recon.knowledge_history (doc_id, version, field, recorded_at, history_id)')
     op.execute(f"""CREATE TABLE recon.access_sync_state (
         id integer PRIMARY KEY CHECK (id = 1),
-        status text NOT NULL CHECK (status IN ('verified','failed')),
+        status text NOT NULL CHECK (status IN ('verified','syncing','failed')),
         checked_at timestamptz NOT NULL, manifest_digest text CHECK (manifest_digest ~ {_HASH}))""")
     op.execute("""CREATE FUNCTION recon.history_recorded_at() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN NEW.recorded_at := now(); RETURN NEW; END; $$""")

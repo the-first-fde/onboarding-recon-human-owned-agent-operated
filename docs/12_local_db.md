@@ -259,8 +259,8 @@ docker compose up -d --wait && python scripts/db_env.py bootstrap && python scri
 
 **#18 이 넘기는 계약 (2026-12-11)** — 상세는 12절
 
-- **#21 (임베딩 · 청크)**: `knowledge_doc` 의 `approved` 판이면서 `access_current` 가 `llm_allowed` 인 판만 청크 · 임베딩한다. `knowledge_pending` · `withdrawn` · `code_only` 판은 임베딩하지 않는다. 권한이 낮아지거나 빠지면 기존 임베딩도 검색에서 빠져야 한다(권한은 색인 판에 고정하지 않음, ADR-010 결정 9)
-- **#24 (DB 검색)**: 12-3 의 순서(① `access_sync_state` verified ② `access_current` inner join ③ 관측 판정 ④ 판정용 적용 기간)와 관측 판정 계약. `access_sync_state` 확인 없이 검색하면 거부되는지 테스트한다
+- **#21 (임베딩 · 청크)**: 다음을 모두 만족할 때만 본문을 읽어 청크를 만들고 임베딩을 부른다. ① `access_sync_state.status = 'verified'` (행이 없거나 `syncing` · `failed` 면 청크 생성 · 임베딩 호출 금지) ② `knowledge_doc.approval_status = 'approved'` ③ `access_current` 행이 있고 `llm_allowed`. import 가 실패하면 기존 `knowledge_doc` · `access_current` 행이 남아 있을 수 있으므로 ① 을 빼면 안 된다. `knowledge_pending` · `withdrawn` · `code_only` 판은 임베딩하지 않는다. 권한이 낮아지거나 빠지면 기존 임베딩도 검색에서 빠져야 한다(권한은 색인 판에 고정하지 않음, ADR-010 결정 9). #21 테스트 조건: 권한 행이 남아 있어도 상태가 `verified` 가 아니면 외부 임베딩 호출이 0회
+- **#24 (DB 검색)**: 12-3 의 순서(① `access_sync_state` verified ② `access_current` inner join ③ 정밀도별 관측 정책 판정 ④ 판정용 적용 기간)와 관측 판정 계약. `access_sync_state` 확인 없이 검색하면 거부되는지 테스트한다
 - **#27 (사람 승인)**: `pending` · `rejected` · `revoked` 와 그 승인 출처를 쓴다. import 는 이 값들을 바꾸지 않고 `approved` ↔ `withdrawn` 만 바꾼다. 파일 KMS 판의 승인 근거는 승인 목록(PR 리뷰)이며, #27 이 다른 출처를 더하면 출처 종류 CHECK 와 이 계약을 함께 고친다
 
 **공통**: 통합 테스트는 `RECON_DB_TESTS=1` 과 테스트 DB 이름 검사(`recon_test` · `recon_test_*`)를 재사용한다.
@@ -305,22 +305,23 @@ python scripts/kms_consistency.py                          # 표별 행 수 · d
 | `kms_approval_list_invalid` | 승인 목록(`rules/kms_approved_editions.yaml`)이 없거나 형식 · 해시 · 중복 오류. `access_sync_state=failed` | 목록을 고친다 (PR 리뷰) |
 | `kms_approval_mismatch` | 목록에 있는 판의 `content_hash` · `edition_hash` 가 파일과 다르거나 파일 권한이 목록 상한보다 넓음. 그 판 권한 제외 · `access_sync_state=failed` | 판을 올리거나 목록을 고친다 (PR 리뷰) |
 | `kms_lock_timeout` | 다른 import 가 잠금을 오래 잡고 있음 (대기 상한 초과) | 다른 실행이 끝났는지 확인하고 다시 실행 |
-| `kms_access_unverifiable` | KMS 폴더를 읽을 수 없어 권한을 확인하지 못함. `access_sync_state=failed` | 폴더 · 권한 확인 뒤 다시 실행 |
+| `kms_access_unverifiable` | KMS 폴더를 읽을 수 없어 권한을 확인하지 못함. 커밋 직전 재검증에서 입력 경로가 신뢰 경계(링크 · junction · 기대 위치)를 벗어난 경우도 이 코드(최초 읽기에서는 `kms_invalid_knowledge`). `access_sync_state=failed` | 폴더 · 권한 확인 뒤 다시 실행 |
 | `kms_import_failed` | 그 밖의 실패 | 다시 실행. 반복되면 사람이 확인 |
 
-**두 단계 실행 (권한 제한 먼저)**
+**두 단계 실행 (권한 제한 먼저, 검증이 끝나야 검색 허용)**
 
-1. Phase A — 권한 제한만 따로 커밋한다(목록에서 빠진 판의 `withdrawn` 전환 포함): 사라졌거나 읽을 수 없는 판(읽지 못한 파일은 DB 에 기록된 위치 `kms_path` 로 판을 찾는다)과 승인 상태가 `approved` 가 아닌 판은 `access_current` 에서 빼고, `llm_allowed` → `code_only` 로 낮아진 판은 낮춘다. 이어서 `access_sync_state` 를 `verified` 로 쓴다
-2. Phase B — 색인 · 권한 확대 · 관계 · 활성 판 교체를 한 트랜잭션으로 커밋한다
+0. 잠금을 잡은 직후, 입력을 읽기 전에 `access_sync_state` 를 `syncing` 으로 커밋한다. 이때부터 검증이 끝날 때까지 검색 · 재구성은 권한이 없는 것으로 본다
+1. Phase A — 권한 제한만 따로 커밋한다(목록에서 빠진 판의 `withdrawn` 전환 포함): 사라졌거나 읽을 수 없는 판(읽지 못한 파일은 DB 에 기록된 위치 `kms_path` 로 판을 찾는다)과 승인 상태가 `approved` 가 아닌 판은 `access_current` 에서 빼고, `llm_allowed` → `code_only` 로 낮아진 판은 낮춘다. 상태는 `syncing` 그대로 둔다
+2. Phase B — 커밋 직전 입력 재검증, 색인 · 권한 확대 · 관계 · 활성 판 교체, `access_sync_state='verified'` 를 한 트랜잭션으로 커밋한다. 바뀐 것이 없는 실행도 재검증에 성공해야만 `verified` 로 돌아간다
 
-Phase B 가 실패해 롤백돼도 Phase A 에서 막은 권한은 되살아나지 않는다. Phase A 를 커밋한 뒤 Phase B 가 실패하면(입력 변경 포함) `access_sync_state` 를 `failed` 로 바꿔 다음 성공 전까지 검색을 막는다. 재구성 함수도 이 상태에서는 권한을 돌려주지 않는다. import 가 바꾸는 승인 상태는 `approved` ↔ `withdrawn` 뿐이고(승인 목록 · 규칙 파일 기준), `approved` 가 아닌 판에는 권한을 주지 않는다(`pending` · `rejected` · `revoked` 와 사람 승인 · 재승인은 #27). 파일 위치만 바뀐 판(`kms_path`)은 같은 판으로 보고 위치와 이력만 갱신한다.
+Phase B 가 실패해 롤백돼도 Phase A 에서 막은 권한은 되살아나지 않는다. 실패하면(입력 변경 포함) `access_sync_state` 를 `failed` 로 바꾼다. 프로세스가 죽거나 연결이 끊겨 `failed` 를 쓰지 못해도 `syncing` 이 남으므로 검색은 막힌 채다. `verified` 는 정상 import 가 끝나야만 돌아온다. 재구성 함수도 `verified` 가 아니면 권한을 돌려주지 않는다. import 가 바꾸는 승인 상태는 `approved` ↔ `withdrawn` 뿐이고(승인 목록 · 규칙 파일 기준), `approved` 가 아닌 판에는 권한을 주지 않는다(`pending` · `rejected` · `revoked` 와 사람 승인 · 재승인은 #27). 파일 위치만 바뀐 판(`kms_path`)은 같은 판으로 보고 위치와 이력만 갱신한다.
 
 ### 12-3. #24 검색 · #27 승인이 지킬 계약
 
-- **#24 검색**은 다음 순서를 지킨다. ① `access_sync_state.status = 'verified'` 가 아니면 검색하지 않는다(fail-closed) ② `access_current` 와 inner join 한다. 행이 없는 판은 결과에 넣지 않는다 ③ `observed_at <= as_of` ④ 판정용 질의에서만 `effective_from/to` 를 적용한다. 색인 판 구성(`index_version_doc`)에는 승인되지 않은 판도 들어 있으므로, 구성원이라는 사실만으로 검색 대상으로 보지 않는다. `llm_allowed` 가 아닌 판은 LLM 입력에 넣지 않는다
+- **#24 검색**은 다음 순서를 지킨다. ① `access_sync_state.status = 'verified'` 가 아니면 검색하지 않는다(fail-closed) ② `access_current` 와 inner join 한다. 행이 없는 판은 결과에 넣지 않는다 ③ 관측 정책 검증과 정밀도별 관측 가능 여부 판정(아래 「#24 관측 판정 계약」, #17 · #56 · #57 과 같은 규칙). 단순 시각 비교 `observed_at <= as_of` 를 SQL 선행 필터로 써서 정책을 대신하거나, 정책 판정 전에 후보를 지우지 않는다(`day` 정밀도의 같은 날 판이 빠지거나 `month` 정밀도의 `ObservationAmbiguous` 가 묻힌다) ④ 판정용 질의에서만 `effective_from/to` 를 적용한다. 색인 판 구성(`index_version_doc`)에는 승인되지 않은 판도 들어 있으므로, 구성원이라는 사실만으로 검색 대상으로 보지 않는다. `llm_allowed` 가 아닌 판은 LLM 입력에 넣지 않는다
 - **관측 판정은 SQL 시각 비교 하나로 끝나지 않는다.** DB 는 관측 4칸(`observed_at` · `observed_basis` · `observed_precision` · `observed_kind`)을 보존할 뿐이고, 판정 규칙은 런타임 `recon.knowledge.is_observable` · `KnowledgeBase.observable` 과 같아야 한다. #24 는 같은 규칙을 그대로 재사용하거나 같은 결과를 내는지 테스트로 묶는다:
   - `observed_kind='replay_assumption'` 판은 호출자가 명시적으로 허용할 때만 쓴다(`allow_replay`, 기본 거부 `replay_assumption_not_allowed`). `observed` 판은 `observed_precision='second'` 만 유효하다
-  - 정밀도별 판정: `second` 는 `observed_at <= as_of`, `day` 는 KST 날짜 비교(`kst_date(observed_at) <= kst_date(as_of)`), `month` 는 KST 기준 같은 달이면 **판정 불가 `ObservationAmbiguous`(fail-closed)**, 이전 달이면 안 보임, 다음 달 이후면 보임. 날짜만 있는 기준 시점은 KST 그날 0시로 본다. 날짜 경계는 `recon.clock.kst_date` · `daily_cutoff` 를 쓴다
+  - 정밀도별 판정: `second` 는 `observed_at <= as_of`, `day` 는 KST 날짜 비교(`kst_date(observed_at) <= kst_date(as_of)`), `month` 는 KST 기준 기준 시점의 달이 관측 달과 같으면 **판정 불가 `ObservationAmbiguous`(fail-closed)**, 기준 시점이 관측 달보다 앞이면 안 보임, 뒤면 보임(`recon.knowledge` 의 판정 함수와 같음). 날짜만 있는 기준 시점은 KST 그날 0시로 본다. 날짜 경계는 `recon.clock.kst_date` · `daily_cutoff` 를 쓴다
   - 미관측 후속 판에 의한 `effective_to` 노출 방지: 아직 관측되지 않은 다음 판의 시작일로 끝난 `effective_to` 는 숨기고, 관측된 다음 판의 시작일(없으면 열림)로 되돌린다(`KnowledgeBase.observable` 과 같은 결과)
   - 권한은 과거 시점이어도 현재 값(`access_current`)을 쓰고, `access_sync_state` 가 `verified` 가 아니면 쓰지 않는다
 - #24 는 ① 을 빼먹으면 권한 확인에 실패한 상태에서도 `access_current` 를 쓰게 된다. 이 확인이 없으면 검색이 거부되는지를 #24 의 테스트로 둔다 (이번 PR 에는 `access_sync_state` 를 읽는 소비자가 없다)
@@ -347,5 +348,7 @@ Phase B 가 실패해 롤백돼도 Phase A 에서 막은 권한은 되살아나�
 
 ### 12-5. 남은 위험
 
-- Phase A 뒤 `access_sync_state='failed'` 기록마저 실패하면(DB 연결 끊김 등) 이전 `verified` 가 남는다. 이때 CLI 는 실패 코드로 끝나므로, 실패한 import 뒤에는 성공할 때까지 #24 검색을 쓰지 않는다
+- `syncing` 기록 자체가 실패하면(시작 직후 DB 연결 끊김) 이전 상태가 남는다. 이때는 입력을 읽기 전이라 권한이 바뀌지 않았고, CLI 는 실패 코드로 끝난다
+- import 가 도는 동안(`syncing`)에는 바뀐 것이 없어도 검색이 잠시 막힌다. 실행 중 중단되면 다음 정상 import 까지 막힌 채다(fail-closed)
+- 경로 검사(링크 · junction · 기대 위치)와 실제 읽기 사이에 경로를 바꾸는 경쟁은 세 OS 에서 이식 가능한 방법으로 완전히 막지 못한다. 처음 읽기와 커밋 직전 재검증 모두 읽기 전에 경계를 다시 확인하고, 해시가 달라지면 `kms_input_changed` 로 거부해 좁힌다. KMS 폴더 쓰기 권한은 저장소 관리자로 한정한다
 - 앱 역할이 테이블 소유자라 SQL 을 직접 실행하면 트리거를 지우거나 끌 수 있고, `alembic downgrade` 는 추가 전용 이력까지 표째로 지운다. 역할 분리(#68) 전까지는 운영 데이터에 쓰지 않는다

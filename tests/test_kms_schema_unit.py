@@ -25,6 +25,15 @@ def test_revision_uses_shared_item_id_pattern():
     assert revision.down_revision is None
 
 
+def test_y1_syncing_is_a_valid_access_sync_status(monkeypatch):
+    revision = load_revision()
+    statements = []
+    monkeypatch.setattr(revision.op, 'execute', lambda sql: statements.append(str(sql)))
+    revision.upgrade()
+    state = next(sql for sql in statements if 'CREATE TABLE recon.access_sync_state' in sql)
+    assert "'verified','syncing','failed'" in state
+
+
 def test_upgrade_emits_schema_objects_and_downgrade_drops_them(monkeypatch):
     revision = load_revision()
     commands = []

@@ -676,3 +676,104 @@ def test_t_approval_file_hash_changes_manifest(kms):
     after = _rows(engine, "SELECT manifest_digest FROM recon.index_version WHERE status='active'")[0][0]
     assert before != after
     assert not _import_knowledge(engine, root, rules)
+
+
+def test_y1_reconstruction_denies_access_until_commit(kms):
+    from recon.kms_db import reconstruct_at
+    engine, root, rules = kms
+    assert _import_knowledge(engine, root, rules)
+    rules.write_text('docs: []\n# changed\n', encoding='utf-8', newline='\n')
+    observed = []
+    def inspect():
+        observed.append((_rows(engine, 'SELECT status,manifest_digest FROM recon.access_sync_state'),
+                         reconstruct_at(engine, datetime.now(timezone.utc))))
+    assert _import_knowledge(engine, root, rules, before_commit=inspect)
+    assert observed[0][0] == [('syncing', None)]
+    assert observed[0][1]['access_verified'] is False
+    assert observed[0][1]['editions'][('synthetic', 'v1')]['access_scope'] is None
+    assert _rows(engine, 'SELECT status FROM recon.access_sync_state') == [('verified',)]
+
+
+def test_y1_unchanged_is_syncing_during_revalidation(kms, monkeypatch):
+    import recon.kms_db as module
+    engine, root, rules = kms
+    assert _import_knowledge(engine, root, rules)
+    original = module._verify_snapshot
+    seen = []
+    def verify(*args):
+        seen.append((_rows(engine, 'SELECT status,manifest_digest FROM recon.access_sync_state'),
+                     module.reconstruct_at(engine, datetime.now(timezone.utc))))
+        return original(*args)
+    monkeypatch.setattr(module, '_verify_snapshot', verify)
+    assert not _import_knowledge(engine, root, rules)
+    assert seen[0][0] == [('syncing', None)]
+    assert seen[0][1]['access_verified'] is False
+    assert seen[0][1]['editions'][('synthetic', 'v1')]['access_scope'] is None
+    assert _rows(engine, 'SELECT status FROM recon.access_sync_state') == [('verified',)]
+
+
+def test_y1_repeated_failures_require_success_to_verify(kms):
+    from recon.kms_db import KmsImportError
+    engine, root, rules = kms
+    assert _import_knowledge(engine, root, rules)
+    rules.write_text('docs: []\n# force phase B\n', encoding='utf-8', newline='\n')
+    def fail():
+        raise RuntimeError('synthetic')
+    for _ in range(2):
+        with pytest.raises(KmsImportError, match='^kms_import_failed$'):
+            _import_knowledge(engine, root, rules, before_commit=fail)
+        assert _rows(engine, 'SELECT status,manifest_digest FROM recon.access_sync_state') == [('failed', None)]
+    assert _import_knowledge(engine, root, rules)
+    assert _rows(engine, 'SELECT status FROM recon.access_sync_state') == [('verified',)]
+
+
+def test_y1_interruption_after_phase_a_leaves_syncing(kms, monkeypatch):
+    import recon.kms_db as module
+    engine, root, rules = kms
+    assert _import_knowledge(engine, root, rules)
+    def stop(*args):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(module, '_phase_b', stop)
+    with pytest.raises(KeyboardInterrupt):
+        _import_knowledge(engine, root, rules)
+    assert _rows(engine, 'SELECT status,manifest_digest FROM recon.access_sync_state') == [('syncing', None)]
+    assert module.reconstruct_at(engine, datetime.now(timezone.utc))['access_verified'] is False
+
+
+def test_y2_changed_parent_link_is_rejected_before_external_read(kms, monkeypatch):
+    import builtins
+    from recon.kms_db import KmsImportError
+    engine, root, rules = kms
+    assert _import_knowledge(engine, root, rules)
+    rules.write_text('docs: []\n# force phase B\n', encoding='utf-8', newline='\n')
+    outside = root.parent.parent / 'outside'
+    (outside / 'knowledge').mkdir(parents=True)
+    (outside / 'knowledge' / 'external.md').write_bytes(knowledge_bytes())
+    reads = []
+    real_read, real_open = Path.read_bytes, builtins.open
+    def is_external(path):
+        try:
+            return Path(path).resolve().is_relative_to(outside.resolve())
+        except (OSError, TypeError, ValueError):
+            return False
+    def read(path):
+        if is_external(path): reads.append(path)
+        return real_read(path)
+    def opened(path, *args, **kwargs):
+        if is_external(path): reads.append(path)
+        return real_open(path, *args, **kwargs)
+    def replace():
+        data = root.parent
+        link = data.with_name('data-link-probe')
+        try:
+            link.symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip('symbolic link creation unavailable')
+        data.rename(data.with_name('original-data'))
+        link.rename(data)
+        monkeypatch.setattr(Path, 'read_bytes', read)
+        monkeypatch.setattr(builtins, 'open', opened)
+    with pytest.raises(KmsImportError, match='^kms_access_unverifiable$'):
+        _import_knowledge(engine, root, rules, before_commit=replace)
+    assert reads == []
+    assert _rows(engine, 'SELECT status,manifest_digest FROM recon.access_sync_state') == [('failed', None)]
