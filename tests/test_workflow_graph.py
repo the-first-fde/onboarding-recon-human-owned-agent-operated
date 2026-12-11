@@ -19,6 +19,7 @@ from recon.output import Decision
 from recon.reflection import reflect
 from recon.snapshot import CollectionReport, SourceOutcome
 from recon.workflow import graph
+from recon.workflow import scope as scope_module
 from recon.workflow.scope import WorkflowDeps, open_scope
 from recon.workflow.state import WorkflowInput, WorkflowState
 
@@ -72,7 +73,9 @@ def no_network(monkeypatch):
 
 
 @pytest.fixture
-def deps(tmp_path):
+def deps(tmp_path, monkeypatch):
+    monkeypatch.setattr(scope_module, "SUPPORTED_SOURCE_COLLECTORS",
+                        scope_module.SUPPORTED_SOURCE_COLLECTORS | {SyntheticCollector})
     def make(item="ON-57", records=None, *, template_scope="llm_allowed"):
         def doc(id, kind, start, body, ids=(), access="llm_allowed"):
             return KnowledgeDoc(id=id, kind=kind, version="v1", title="Synthetic",

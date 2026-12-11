@@ -8,13 +8,16 @@ from datetime import datetime
 from pathlib import Path
 
 from recon.access import AccessPolicy
-from recon.collectors import Collector, PolicyCollector
+from recon.collectors import Collector, MockCollector, PolicyCollector
 from recon.drafter import CachedClient, Drafter, DraftItem
 from recon.freshness import SignalLink
 from recon.knowledge import KnowledgeBase, KnowledgeDoc
 from recon.models import Case, Event
 from recon.output import ChangeProposal, ChangeSignal, Decision
 from recon.workflow.state import WorkflowInput
+
+
+SUPPORTED_SOURCE_COLLECTORS = frozenset({MockCollector})
 
 
 @dataclass(frozen=True)
@@ -69,15 +72,13 @@ def _collector_for_run(collector: Collector, policy: AccessPolicy) -> PolicyColl
 def open_scope(request: WorkflowInput, deps: WorkflowDeps) -> RunScope:
     collector = deps.collector
     visited = set()
-    passed_other_collector = False
-    while collector is not None and id(collector) not in visited:
+    while type(collector) is PolicyCollector:
+        if id(collector) in visited:
+            raise CollectorUnsupported
         visited.add(id(collector))
-        if isinstance(collector, PolicyCollector):
-            if type(collector) is not PolicyCollector or passed_other_collector:
-                raise CollectorUnsupported
-        else:
-            passed_other_collector = True
-        collector = getattr(collector, "inner", None)
+        collector = collector.inner
+    if type(collector) not in SUPPORTED_SOURCE_COLLECTORS:
+        raise CollectorUnsupported
     return RunScope(
         as_of=request.as_of,
         kb=deps.kb.observable(request.as_of),

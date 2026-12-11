@@ -7,10 +7,11 @@ from threading import Barrier
 
 import pytest
 
-from recon.collectors import PolicyCollector
+from recon.collectors import MockCollector, PolicyCollector
 from recon.workflow import nodes
 from recon.workflow.graph import run_signal
 from recon.workflow.scope import WorkflowDeps, open_scope
+from recon.workflow import scope as scope_module
 from recon.workflow.state import WorkflowInput
 from test_workflow_graph import REQUEST, candidate, deps, event, no_network, seed_cache
 
@@ -130,15 +131,18 @@ def test_pr72_r2_nested_standard_wrappers_refresh_report(deps):
 
 
 @pytest.mark.parametrize("outer_policy", [False, True])
-def test_pr72_review_rejects_policy_collector_inside_generic_wrapper(deps, monkeypatch, outer_policy):
+@pytest.mark.parametrize("delegation", ["inner", "delegate"])
+def test_pr72_review_rejects_policy_collector_inside_generic_wrapper(deps, monkeypatch, outer_policy, delegation):
     current = deps()
 
     class Wrapper:
         def __init__(self, inner):
-            self.inner = inner
+            self._delegate = inner
+            if delegation == "inner":
+                self.inner = inner
 
         def __getattr__(self, name):
-            return getattr(self.inner, name)
+            return getattr(self._delegate, name)
 
     collector = Wrapper(PolicyCollector(current.collector, current.policy))
     if outer_policy:
@@ -148,3 +152,44 @@ def test_pr72_review_rejects_policy_collector_inside_generic_wrapper(deps, monke
     result = run_signal(REQUEST, current)
     assert (result.state.run_status, result.state.reason, result.state.steps) == (
         "failed", "collector_unsupported", ())
+
+
+def test_pr72_second_review_supported_sources_are_explicit():
+    assert scope_module.SUPPORTED_SOURCE_COLLECTORS == frozenset({MockCollector})
+
+
+@pytest.mark.parametrize("source_type", ["unknown", "mock_subclass"])
+def test_pr72_second_review_rejects_unsupported_source_before_nodes(deps, monkeypatch, source_type):
+    current = deps()
+    class UnsupportedSource:
+        pass
+    class MockSubclass(MockCollector):
+        pass
+    source = UnsupportedSource() if source_type == "unknown" else object.__new__(MockSubclass)
+    current = replace(current, collector=source)
+    monkeypatch.setattr("recon.workflow.graph._build_graph", lambda: pytest.fail("graph must not execute"))
+    result = run_signal(REQUEST, current)
+    assert (result.state.run_status, result.state.reason, result.state.steps) == (
+        "failed", "collector_unsupported", ())
+
+
+def test_pr72_second_review_mock_collector_runs_with_synthetic_files(deps, monkeypatch, tmp_path):
+    current = deps()
+    mock_dir = tmp_path / "mock-input"
+    mock_dir.mkdir()
+    case = current.collector.cases(REQUEST["as_of"])[0]
+    records = {
+        "cases.json": json.dumps([case.model_dump(mode="json")], ensure_ascii=False),
+        "events.jsonl": json.dumps(event().model_dump(mode="json"), ensure_ascii=False) + "\n",
+        "distractors.jsonl": "",
+        "checklist.jsonl": "",
+    }
+    for name, contents in records.items():
+        (mock_dir / name).write_text(contents, encoding="utf-8", newline="\n")
+    monkeypatch.setattr(scope_module, "SUPPORTED_SOURCE_COLLECTORS", frozenset({MockCollector}))
+    current = replace(current, collector=MockCollector(mock_dir, policy=current.policy))
+    result = run_signal(REQUEST, current)
+    assert (result.state.run_status, result.state.reason) == ("completed", "draft_cache_miss")
+    assert [step.node for step in result.state.steps] == [
+        "collect", "classify_signal", "select_template", "draft",
+    ]
