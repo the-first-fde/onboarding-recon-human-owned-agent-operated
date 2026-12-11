@@ -45,7 +45,7 @@ v1 이력(BACKLOG E0 ~ E8)과 병합 PR 은 그대로 두고, v2 이슈가 재�
 | API | FastAPI · uvicorn | 0.165.1 · 0.55.0 | 기존 | ADR-008 |
 | DB | PostgreSQL + pgvector (Docker 이미지 `pgvector/pgvector:0.8.7-pg18-trixie`, 루트 `compose.yaml`. CI coverage job 도 같은 compose 파일로 띄운다) | PostgreSQL 18 · pgvector 0.8.7 | E11-01 #14 (도입됨, 실행 · 복구는 `12_local_db.md`) | ADR-010 |
 | DB 접근 | SQLAlchemy · Alembic · psycopg(3, `psycopg[binary]`) · pgvector(Python) — 선택 설치 그룹 `db` | 2.1.10 · 1.20.1 · 3.3.9 · 0.5.1 | E11-01 (설치 · 연결 기반) · 02 (Alembic 골격 · 스키마) | ADR-010 |
-| 워크플로 | LangGraph · langgraph-checkpoint-postgres (+ psycopg-pool 3.2 이상, 체크포인터 의존) | 1.2.25 · 3.2.1 | E13-01 · 02 | ADR-011 |
+| 워크플로 | LangGraph · langgraph-checkpoint-postgres (+ psycopg-pool 3.2 이상, 체크포인터 의존) — 선택 설치 그룹 `workflow` (E13-01 은 `langgraph` 만. 전이 의존 langgraph-checkpoint 4.3.2 · langgraph-prebuilt 1.1.3 · langgraph-sdk 0.4.16 · ormsgpack 1.13.1 · meteorjson 3.13.0, 2026-12-11 설치 확인) | 1.2.25 · 3.2.1 | E13-01 (도입됨) · 02 | ADR-011 |
 | LLM | anthropic · langchain-anthropic (선택) | 2.14.0 · 1.7.13 | 기존 | ADR-004 · 007 |
 | 추적 | LangSmith (선택) | 0.16.5 | 기존 · E15-03 | — |
 | Notion 읽기 | claude-agent-sdk (선택) | 0.2.189 | 기존 | ADR-006 |

@@ -23,6 +23,7 @@ onboarding-recon-human-owned-agent-operated/
 ├─ rules/                     판정 엔진의 입력 규칙 (YAML). sources.yaml = 수집 허용 목록(채널 × kind, E10-01, docs/04 S4). kms_approved_editions.yaml = DB 색인에 승인 판으로 넣을 파일 KMS 판 목록(doc_id · version · content_hash, PR 리뷰로 승인, E11-02, docs/12 12-3)
 ├─ prompts/                   LLM 프롬프트. 파일 하나 = 프롬프트 한 버전. 출력 스키마를 프롬프트에 넣는 판은 그 판에 고정한 스키마를 `{목적}.v{N}.schema.json` 으로 함께 둔다 (출력 모델이 바뀌어도 프롬프트 · 캐시 키가 바뀌지 않게, ADR-012)
 ├─ src/recon/                 에이전트 코드 (패키지)
+│  └─ workflow/               LangGraph 실행 흐름 (E13-01, ADR-011). 기존 판정 모듈을 부르는 얇은 어댑터 · 상태 계약 · 분기만. 판정 로직을 여기 쓰지 않는다. 기존 모듈은 이 패키지를 import 하지 않는다 (선택 설치 `workflow`)
 ├─ schemas/                   출력 계약 JSON Schema. 생성물 (scripts/export_schemas.py), 직접 고치지 않음
 ├─ ui/                        로컬 리플레이 뷰어 (E7). out/ JSON을 읽기만 한다 (ADR-005)
 ├─ eval/                      리플레이 · 채점 코드
