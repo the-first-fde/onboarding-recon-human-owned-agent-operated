@@ -59,7 +59,7 @@ python scripts/db_run.py runtime -- python scripts/db_env.py check
 python scripts/db_run.py runtime -- python scripts/kms_import.py
 ```
 
-- 실행기는 부모 환경에서 DB 자격 증명 키(`POSTGRES_PASSWORD` · `RECON_DB_ADMIN_URL` · `RECON_DB_MIGRATION_URL` · `RECON_DB_MIGRATION_PASSWORD` · `RECON_DB_APP_PASSWORD` · `RECON_DATABASE_URL` · `RECON_DB_APP_ROLE` · `PG*`)를 **모두 지우고**, 역할 파일(`admin`=`.env`, `migration`=`.env.migration`, `runtime`=`.env.runtime`, `--env-file` 로 바꿀 수 있음)의 허용 키만 넣어 셸 없이 실행한다. `--env-file` 은 현재 작업 디렉터리 안의, 이름이 `.env` 로 시작하는 일반 파일만 받는다(심링크 · 디렉터리 · 밖의 경로 거부). 파일은 `KEY=VALUE` 와 `#` 주석만 받고, 허용 밖 키 · 중복 키 · 빈 값은 거부한다. 오류에 값은 넣지 않는다
+- 실행기는 부모 환경에서 DB 자격 증명 키(`POSTGRES_PASSWORD` · `RECON_DB_ADMIN_URL` · `RECON_DB_MIGRATION_URL` · `RECON_DB_MIGRATION_PASSWORD` · `RECON_DB_APP_PASSWORD` · `RECON_DATABASE_URL` · `RECON_DB_APP_ROLE` · `PG*`)를 **모두 지우고**, 역할 파일(`admin`=`.env`, `migration`=`.env.migration`, `runtime`=`.env.runtime`, `--env-file <이름>` 으로 바꿀 수 있음)의 허용 키만 넣어 셸 없이 실행한다. `--env-file` 은 현재 작업 디렉터리 바로 아래의, 이름이 `.env` 로 시작하는 일반 파일의 **이름만** 받는다(경로 구분자 · `..` · 심링크 · 디렉터리 거부). 파일은 `KEY=VALUE` 와 `#` 주석만 받고, 허용 밖 키 · 중복 키 · 빈 값은 거부한다. 오류에 값은 넣지 않는다
 - 프로세스도 스스로 확인한다: `check` · `kms_import` · `kms_consistency` 는 환경에 관리 · 마이그레이션 키(`POSTGRES_PASSWORD` · `RECON_DB_ADMIN_URL` · `RECON_DB_MIGRATION_URL` · `RECON_DB_MIGRATION_PASSWORD`)나 libpq 자격 증명 키(`PGPASSWORD` · `PGPASSFILE`)가 있으면 `DbConfigError`(종료 코드 2)로 멈춘다. `alembic` 은 관리 키와 libpq 자격 증명 키가 있으면 멈춘다. 키 이름은 대소문자를 가리지 않고 비교한다. 실행기를 쓰지 않고 `.env` 를 불러온 셸에서 돌리면 여기서 걸린다
 - 컨테이너 · 서비스로 띄울 때도 같은 원칙이다: 런타임 프로세스에는 `RECON_DATABASE_URL` 만 넘긴다
 

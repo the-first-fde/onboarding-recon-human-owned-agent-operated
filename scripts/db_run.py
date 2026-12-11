@@ -19,21 +19,16 @@ ROLE_FILES = {"admin": ".env", "migration": ".env.migration", "runtime": ".env.r
 CREDENTIAL_KEYS = ROLE_KEYS["admin"] - {"POSTGRES_USER", "POSTGRES_DB", "RECON_DB_PORT", "RECON_DB_TESTS"}
 
 
-def _read_role_file(path: Path, allowed: frozenset[str]) -> dict[str, str]:
-    root = Path.cwd().resolve()
-    candidate = path if path.is_absolute() else root / path
-    if not path.name.startswith('.env') or not candidate.resolve().is_relative_to(root):
+def _read_role_file(name: str, allowed: frozenset[str]) -> dict[str, str]:
+    if not name.startswith('.env') or any(part in name for part in ('/', '\\', '..')):
         raise ValueError
-    relative = candidate.relative_to(root)
-    current = root
-    for part in relative.parts:
-        current = current / part
-        if current.is_symlink() or (hasattr(current, 'is_junction') and current.is_junction()):
-            raise ValueError
-    if not candidate.is_file():
+    candidate = next((entry for entry in Path.cwd().iterdir() if entry.name == name), None)
+    if (candidate is None or candidate.is_symlink()
+            or (hasattr(candidate, 'is_junction') and candidate.is_junction())
+            or not candidate.is_file()):
         raise ValueError
     entries = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in candidate.read_text(encoding="utf-8").splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         key, separator, value = line.partition("=")
@@ -47,7 +42,7 @@ def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     parser = argparse.ArgumentParser(usage="%(prog)s {admin,migration,runtime} [--env-file PATH] -- COMMAND ...")
     parser.add_argument("role", choices=ROLE_KEYS)
-    parser.add_argument("--env-file", type=Path)
+    parser.add_argument("--env-file")
     if args == ["--help"] or args == ["-h"]:
         parser.print_help()
         return 0
@@ -59,7 +54,8 @@ def main(argv: list[str] | None = None) -> int:
     if not command:
         parser.error("A command after -- is required")
     try:
-        entries = _read_role_file(options.env_file or Path(ROLE_FILES[options.role]), ROLE_KEYS[options.role])
+        name = ROLE_FILES[options.role] if options.env_file is None else options.env_file
+        entries = _read_role_file(name, ROLE_KEYS[options.role])
     except (OSError, ValueError, RuntimeError):
         print("Invalid database environment file", file=sys.stderr)
         return 2

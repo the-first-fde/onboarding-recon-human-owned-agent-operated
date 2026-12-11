@@ -63,7 +63,7 @@ def test_launcher_rejects_unsafe_env_file(tmp_path, symlink_or_skip, kind):
         symlink_or_skip(link, directory, target_is_directory=True)
         path = link / '.env.runtime'
     result = subprocess.run(
-        [sys.executable, str(LAUNCHER), 'runtime', '--env-file', str(path), '--',
+        [sys.executable, str(LAUNCHER), 'runtime', '--env-file', os.path.relpath(path, work), '--',
          sys.executable, '-c', 'print("unexpected launch")'],
         capture_output=True, text=True, encoding='utf-8', cwd=work)
     assert result.returncode == 2
@@ -71,16 +71,23 @@ def test_launcher_rejects_unsafe_env_file(tmp_path, symlink_or_skip, kind):
     assert result.stderr.strip() == 'Invalid database environment file'
 
 
-def test_launcher_accepts_nested_env_file(tmp_path):
+@pytest.mark.parametrize('name', ['nested/.env.runtime', './.env.runtime', '.env..runtime', '.env\\runtime', '', 'absolute'])
+def test_launcher_rejects_pathlike_env_file(tmp_path, name):
     directory = tmp_path / 'nested'
     directory.mkdir()
     (directory / '.env.runtime').write_text('RECON_DATABASE_URL=runtime-marker\n', encoding='utf-8', newline='\n')
+    (tmp_path / '.env.runtime').write_text('RECON_DATABASE_URL=runtime-marker\n', encoding='utf-8', newline='\n')
+    if '..' in name:
+        (tmp_path / name).write_text('RECON_DATABASE_URL=runtime-marker\n', encoding='utf-8', newline='\n')
+    if name == 'absolute':
+        name = str(tmp_path / '.env.runtime')
     result = subprocess.run(
-        [sys.executable, str(LAUNCHER), 'runtime', '--env-file', str(Path('nested') / '.env.runtime'), '--',
+        [sys.executable, str(LAUNCHER), 'runtime', '--env-file', name, '--',
          sys.executable, '-c', 'import os; print(os.environ["RECON_DATABASE_URL"])'],
         capture_output=True, text=True, encoding='utf-8', cwd=tmp_path)
-    assert result.returncode == 0
-    assert result.stdout.strip() == 'runtime-marker'
+    assert result.returncode == 2
+    assert result.stdout == ''
+    assert result.stderr.strip() == 'Invalid database environment file'
 
 
 @pytest.mark.parametrize(('role', 'entries'), [
@@ -97,7 +104,7 @@ def test_launcher_isolates_child_environment(tmp_path, role, entries):
             'sys.exit(7)')
     parent = dict(os.environ, **dict.fromkeys(DB_KEYS, 'parent-credential-marker'), KEEP_ME='safe')
     result = subprocess.run(
-        [sys.executable, str(LAUNCHER), role, '--env-file', str(path), '--', sys.executable,
+        [sys.executable, str(LAUNCHER), role, '--env-file', path.name, '--', sys.executable,
          '-c', code, json.dumps([*DB_KEYS, *entries, 'KEEP_ME'])],
         capture_output=True, text=True, encoding='utf-8', env=parent, cwd=tmp_path)
     assert result.returncode == 7, result.stderr
@@ -114,7 +121,7 @@ def test_launcher_rejects_invalid_role_file_without_leaking_values(tmp_path, con
     path = tmp_path / '.env.runtime'
     path.write_text(content, encoding='utf-8', newline='\n')
     result = subprocess.run(
-        [sys.executable, str(LAUNCHER), 'runtime', '--env-file', str(path), '--',
+        [sys.executable, str(LAUNCHER), 'runtime', '--env-file', path.name, '--',
          sys.executable, '-c', 'print("unexpected launch")'],
         capture_output=True, text=True, encoding='utf-8', cwd=tmp_path)
     assert result.returncode == 2
@@ -210,7 +217,7 @@ def test_launcher_removes_credential_key_variants(tmp_path, key):
     parent[key] = 'credential-marker'
     code = 'import json, os; print(json.dumps(dict(os.environ)))'
     result = subprocess.run(
-        [sys.executable, str(LAUNCHER), 'runtime', '--env-file', str(path), '--', sys.executable, '-c', code],
+        [sys.executable, str(LAUNCHER), 'runtime', '--env-file', path.name, '--', sys.executable, '-c', code],
         capture_output=True, text=True, encoding='utf-8', env=parent, cwd=tmp_path)
     assert result.returncode == 0
     child = json.loads(result.stdout)
