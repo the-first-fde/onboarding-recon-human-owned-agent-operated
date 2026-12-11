@@ -7,7 +7,7 @@ from threading import Event
 import time
 
 import pytest
-from test_db_integration import isolated_objects  # noqa: F401
+from test_db_integration import isolated_objects, run_migration  # noqa: F401
 from test_kms_import_unit import knowledge_bytes
 
 pytestmark = pytest.mark.skipif(os.environ.get('RECON_DB_TESTS') != '1', reason='RECON_DB_TESTS is not enabled')
@@ -25,7 +25,7 @@ def kms(isolated_objects, monkeypatch, tmp_path):
     bootstrap(ctx['env'])
     for key in ('RECON_DATABASE_URL', 'RECON_DB_MIGRATION_URL', 'RECON_DB_APP_ROLE'):
         monkeypatch.setenv(key, ctx['env'][key])
-    command.upgrade(Config(str(ROOT / 'alembic.ini')), 'head')
+    run_migration(command.upgrade, Config(str(ROOT / 'alembic.ini')), 'head')
     engine = create_engine(load_settings())
     root = tmp_path / 'data' / 'knowledge'
     root.mkdir(parents=True)

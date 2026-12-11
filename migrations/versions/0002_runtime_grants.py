@@ -30,11 +30,17 @@ def _role(conn):
         raise RuntimeError('RECON_DB_APP_ROLE is required')
     valid = conn.execute(text("""WITH RECURSIVE memberships(member, roleid) AS (
         SELECT member, roleid FROM pg_auth_members
-        UNION SELECT m.member, p.roleid FROM memberships m JOIN pg_auth_members p ON p.member=m.roleid)
+        UNION SELECT m.member, p.roleid FROM memberships m JOIN pg_auth_members p ON p.member=m.roleid),
+        schema_usage AS (
+            SELECT DISTINCT a.grantee
+            FROM pg_namespace n CROSS JOIN LATERAL aclexplode(n.nspacl) a
+            WHERE n.nspname='recon' AND a.privilege_type='USAGE' AND a.grantee<>n.nspowner)
         SELECT EXISTS (
         SELECT 1 FROM pg_roles r WHERE r.rolname=:role AND r.rolcanlogin
         AND NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls)
         AND r.rolname <> current_user
+        AND has_database_privilege(r.oid, current_database(), 'CONNECT')
+        AND (SELECT array_agg(grantee) FROM schema_usage) = ARRAY[r.oid]
         AND EXISTS (SELECT 1 FROM pg_roles migrator_role WHERE migrator_role.rolname=current_user AND migrator_role.rolcanlogin
             AND NOT (migrator_role.rolsuper OR migrator_role.rolcreatedb OR migrator_role.rolcreaterole OR migrator_role.rolreplication OR migrator_role.rolbypassrls)
             AND NOT EXISTS (SELECT 1 FROM pg_auth_members WHERE member=migrator_role.oid))

@@ -1,16 +1,22 @@
 """Report KMS table digests and sequence state without document contents."""
 import json
+import os
 from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'src'))
 sys.path.insert(0, str(ROOT))
-from recon.db import DbError, DbConfigError, DbAuthError, DbConnectionError, DbExtensionError, classify_error, create_engine, load_settings
+from recon.db import DbError, DbConfigError, DbAuthError, DbConnectionError, DbExtensionError, assert_runtime_environment, classify_error, create_engine, load_settings
 from recon.kms_db import KmsImportError, consistency, is_dbapi_error
 
 
 def main():
+    try:
+        assert_runtime_environment(os.environ)
+    except DbConfigError as error:
+        print(f'DbConfigError: {error}', file=sys.stderr)
+        return 2
     engine = None
     try:
         engine = create_engine(load_settings())

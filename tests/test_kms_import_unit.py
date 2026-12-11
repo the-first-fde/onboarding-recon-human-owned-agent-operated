@@ -80,7 +80,13 @@ def test_no_trigger_bypass_in_application_code():
         assert 'disable trigger' not in source and 'session_replication_role' not in source
 
 
-def test_cli_error_does_not_echo_secrets(capsys):
+@pytest.fixture
+def runtime_cli_environment(monkeypatch):
+    for key in ('POSTGRES_PASSWORD', 'RECON_DB_ADMIN_URL', 'RECON_DB_MIGRATION_URL', 'RECON_DB_MIGRATION_PASSWORD'):
+        monkeypatch.delenv(key, raising=False)
+
+
+def test_cli_error_does_not_echo_secrets(capsys, runtime_cli_environment):
     from scripts.kms_import import main
     assert main(['--private-secret-token']) == 2
     err = capsys.readouterr().err
@@ -104,7 +110,7 @@ def test_replay_assumption_requires_explicit_opt_in():
     assert parse_knowledge_bytes(Path('synthetic.md'), data, allow_replay=True).observed_kind == 'replay_assumption'
 
 
-def test_cli_masks_unexpected_error_text(monkeypatch, capsys):
+def test_cli_masks_unexpected_error_text(monkeypatch, capsys, runtime_cli_environment):
     from scripts import kms_import
     class Engine:
         def dispose(self):
@@ -353,7 +359,7 @@ def test_review_v10_does_not_use_sys_exc_info():
 @pytest.mark.parametrize('error,code,name', [
     ('auth', 3, 'DbAuthError'), ('connection', 4, 'DbConnectionError'),
     ('extension', 5, 'DbExtensionError'), ('unexpected', 2, 'kms_consistency_failed')])
-def test_review_v11_consistency_cli_errors(monkeypatch, capsys, error, code, name):
+def test_review_v11_consistency_cli_errors(monkeypatch, capsys, error, code, name, runtime_cli_environment):
     from scripts import kms_consistency as cli
     from recon.db import DbAuthError, DbConnectionError, DbExtensionError
     types = {'auth': DbAuthError, 'connection': DbConnectionError, 'extension': DbExtensionError, 'unexpected': RuntimeError}
@@ -519,7 +525,7 @@ def test_role_check_stops_before_lock_or_writes(monkeypatch):
     assert events == ['role check']
 
 
-def test_consistency_cli_role_error(monkeypatch, capsys):
+def test_consistency_cli_role_error(monkeypatch, capsys, runtime_cli_environment):
     from scripts import kms_consistency as cli
     from recon.kms_db import KmsImportError
     monkeypatch.setattr(cli, 'load_settings', lambda: (_ for _ in ()).throw(KmsImportError('kms_role_not_separated')))
@@ -527,7 +533,7 @@ def test_consistency_cli_role_error(monkeypatch, capsys):
     assert capsys.readouterr().err == 'kms_role_not_separated\n'
 
 
-def test_review_v11_consistency_cli_classifies_dbapi(monkeypatch, capsys):
+def test_review_v11_consistency_cli_classifies_dbapi(monkeypatch, capsys, runtime_cli_environment):
     from scripts import kms_consistency as cli
     from recon.db import DbAuthError
     def fail():

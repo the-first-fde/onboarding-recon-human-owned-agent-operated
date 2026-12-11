@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from test_db_integration import isolated_objects  # noqa: F401 -- shared safe fixture
+from test_db_integration import isolated_objects, run_migration  # noqa: F401 -- shared safe fixture
 
 pytestmark = pytest.mark.skipif(os.environ.get('RECON_DB_TESTS') != '1', reason='RECON_DB_TESTS is not enabled')
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,7 +47,7 @@ def test_migration_lifecycle_and_constraints(isolated_objects, monkeypatch):
     config = Config(str(ROOT / 'alembic.ini'))
     engine = create_engine(load_migration_settings())
     try:
-        command.upgrade(config, '0001_kms_schema')
+        run_migration(command.upgrade, config, '0001_kms_schema')
         with engine.connect() as conn:
             first = _catalog(conn)
             assert conn.exec_driver_sql("SELECT version_num FROM recon.alembic_version").scalar_one() == '0001_kms_schema'
@@ -62,7 +62,7 @@ def test_migration_lifecycle_and_constraints(isolated_objects, monkeypatch):
             assert columns
             for _, name, data_type in columns:
                 assert data_type == ('date' if name in {'effective_from', 'effective_to'} else 'timestamp with time zone')
-        command.upgrade(config, '0001_kms_schema')
+        run_migration(command.upgrade, config, '0001_kms_schema')
         with engine.connect() as conn:
             assert _catalog(conn) == first
         with engine.begin() as conn:
@@ -136,10 +136,10 @@ def test_migration_lifecycle_and_constraints(isolated_objects, monkeypatch):
             rejected("UPDATE recon.knowledge_history SET basis='other'")
             rejected('DELETE FROM recon.knowledge_history')
             rejected('TRUNCATE recon.knowledge_history')
-        command.downgrade(config, 'base')
+        run_migration(command.downgrade, config, 'base')
         with engine.connect() as conn:
             assert conn.exec_driver_sql("SELECT to_regclass('recon.knowledge_doc')").scalar_one() is None
-        command.upgrade(config, '0001_kms_schema')
+        run_migration(command.upgrade, config, '0001_kms_schema')
         with engine.connect() as conn:
             assert _catalog(conn) == first
     finally:
@@ -157,7 +157,7 @@ def test_review_v4_v7_integrity_in_real_postgres(isolated_objects, monkeypatch):
     bootstrap(ctx['env'])
     for key in ('RECON_DB_MIGRATION_URL', 'RECON_DB_APP_ROLE'):
         monkeypatch.setenv(key, ctx['env'][key])
-    command.upgrade(Config(str(ROOT / 'alembic.ini')), '0001_kms_schema')
+    run_migration(command.upgrade, Config(str(ROOT / 'alembic.ini')), '0001_kms_schema')
     engine = create_engine(load_migration_settings())
     try:
         with engine.begin() as conn:
@@ -174,34 +174,56 @@ def test_review_v4_v7_integrity_in_real_postgres(isolated_objects, monkeypatch):
         engine.dispose()
 
 
-@pytest.mark.parametrize('role_case', ['missing', 'migrator', 'admin', 'quoted'])
+@pytest.mark.parametrize('role_case', ['missing', 'migrator', 'admin', 'quoted', 'unrelated', 'two_usage_grantees'])
 def test_runtime_revision_validates_role(isolated_objects, monkeypatch, role_case):
     from urllib.parse import urlsplit, unquote
     from alembic import command
     from alembic.config import Config
     from psycopg import sql
+    from recon.db import DbSettings, connect_psycopg
     from scripts.db_env import bootstrap
     ctx = isolated_objects
     ctx['created_dbs'].update((ctx['db'], ctx['staging']))
     bootstrap(ctx['env'])
     monkeypatch.setenv('RECON_DB_MIGRATION_URL', ctx['env']['RECON_DB_MIGRATION_URL'])
     config = Config(str(ROOT / 'alembic.ini'))
-    command.upgrade(config, '0001_kms_schema')
+    run_migration(command.upgrade, config, '0001_kms_schema')
     role = {'missing': 'missing_role_' + ctx['role'], 'migrator': ctx['migrator'],
             'admin': unquote(urlsplit(ctx['env']['RECON_DB_ADMIN_URL']).username),
-            'quoted': 'Quoted % " Role ' + ctx['role'][-10:]}[role_case]
-    if role_case == 'quoted':
-        ctx['create_role'](role)
+            'quoted': 'Quoted % " Role ' + ctx['role'][-10:],
+            'unrelated': ctx['group'], 'two_usage_grantees': ctx['role']}[role_case]
+    if role_case in {'quoted', 'unrelated', 'two_usage_grantees'}:
+        extra = role if role_case == 'quoted' else ctx['group']
+        ctx['create_role'](extra)
+        ctx['conn'].execute(sql.SQL('GRANT CONNECT ON DATABASE {} TO {}').format(
+            sql.Identifier(ctx['db']), sql.Identifier(extra)))
+        admin = DbSettings(ctx['env']['RECON_DB_ADMIN_URL'])
+        with connect_psycopg(admin, dbname=ctx['db']) as conn:
+            if role_case == 'quoted':
+                conn.execute(sql.SQL('REVOKE USAGE ON SCHEMA recon FROM {}').format(sql.Identifier(ctx['role'])))
+            if role_case != 'unrelated':
+                conn.execute(sql.SQL('GRANT USAGE ON SCHEMA recon TO {}').format(sql.Identifier(extra)))
     monkeypatch.setenv('RECON_DB_APP_ROLE', role)
+    migrator = DbSettings(ctx['env']['RECON_DB_MIGRATION_URL'])
     if role_case == 'quoted':
-        command.upgrade(config, 'head')
-        from recon.db import DbSettings, connect_psycopg
-        with connect_psycopg(DbSettings(ctx['env']['RECON_DB_MIGRATION_URL'])) as conn:
+        run_migration(command.upgrade, config, 'head')
+        with connect_psycopg(migrator) as conn:
             assert conn.execute("SELECT has_table_privilege(%s, 'recon.knowledge_doc', 'SELECT')", (role,)).fetchone() == (True,)
             assert conn.execute("SELECT has_table_privilege(%s, 'recon.knowledge_doc', 'DELETE')", (role,)).fetchone() == (False,)
     else:
+        def snapshot():
+            with connect_psycopg(migrator) as conn:
+                return conn.execute("""SELECT 'class', c.oid, 0, c.relacl::text
+                    FROM pg_class c WHERE c.relnamespace='recon'::regnamespace
+                    UNION ALL SELECT 'column', c.oid, a.attnum, a.attacl::text
+                    FROM pg_class c JOIN pg_attribute a ON a.attrelid=c.oid
+                    WHERE c.relnamespace='recon'::regnamespace AND a.attnum>0
+                    UNION ALL SELECT 'function', p.oid, 0, p.proacl::text
+                    FROM pg_proc p WHERE p.pronamespace='recon'::regnamespace ORDER BY 1,2,3""").fetchall()
+
+        before = snapshot()
         with pytest.raises(RuntimeError, match='Invalid runtime role'):
-            command.upgrade(config, 'head')
-        from recon.db import DbSettings, connect_psycopg
-        with connect_psycopg(DbSettings(ctx['env']['RECON_DB_MIGRATION_URL'])) as conn:
+            run_migration(command.upgrade, config, 'head')
+        assert snapshot() == before
+        with connect_psycopg(migrator) as conn:
             assert conn.execute('SELECT version_num FROM recon.alembic_version').fetchone() == ('0001_kms_schema',)

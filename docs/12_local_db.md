@@ -33,23 +33,35 @@
 | `RECON_DATABASE_URL` | `recon.db` · `check` · `kms_import` · `kms_consistency` · 이후 #19 · #21 · #24 | 실행 역할 접속 주소 `postgresql+psycopg://recon_app:…@127.0.0.1:<포트>/recon` |
 | `RECON_DB_MIGRATION_URL` | `alembic` · `bootstrap`(로그인 확인) | 마이그레이션 역할 접속 주소 `postgresql+psycopg://recon_migrator:…@127.0.0.1:<포트>/recon`. 앱 실행 경로는 이 변수를 읽지 않는다 (13절) |
 | `RECON_DB_MIGRATION_PASSWORD` | `bootstrap` | 마이그레이션 역할을 **새로 만들 때만** 쓰는 비밀번호. `RECON_DB_MIGRATION_URL` 의 비밀번호와 같아야 한다 |
-| `RECON_DB_APP_ROLE` | `alembic`(0002) · `bootstrap` | 실행 역할 이름(비밀 아님). `RECON_DATABASE_URL` 의 사용자와 같아야 한다 |
+| `RECON_DB_APP_ROLE` | `alembic`(0002) · `bootstrap` | 실행 역할 이름(비밀 아님). `RECON_DATABASE_URL` 의 사용자와 같아야 한다. 0002 는 이 역할이 `recon` 스키마 USAGE 를 받은 **유일한** 비소유자 역할이고 DB CONNECT 를 가졌는지 확인한다 — 둘 다 관리 역할(`bootstrap` · 13-2)이 준 것이므로, 다른 LOGIN 역할을 잘못 적으면 권한을 주기 전에 실패한다 |
 | `RECON_DB_TESTS` | 통합 테스트 | `1` 일 때만 실 DB 통합 테스트를 돌린다 (4-4절) |
 
-`bootstrap` 은 관리 · 실행 · 마이그레이션 비밀번호가 `change-me` 로 시작하거나 12자 미만이면 거부한다. 세 주소는 같은 서버여야 하고, 실행 · 마이그레이션 주소는 같은 DB 를 가리키며, 세 역할 이름은 서로 달라야 한다 (예시 값을 그대로 쓰는 것 방지). 관리 접속 주소의 DB 는 `postgres` 여야 한다 (동시 실행 잠금이 DB 단위라서).
+`bootstrap` 은 관리 · 실행 · 마이그레이션 비밀번호가 `change-me` 로 시작하거나 12자 미만이면 거부하고, **세 비밀번호가 서로 같으면 거부한다**(한 역할의 비밀번호로 다른 역할에 접속하지 못하게, 역할마다 따로 만든다). 세 주소는 같은 서버여야 하고, 실행 · 마이그레이션 주소는 같은 DB 를 가리키며, 세 역할 이름은 서로 달라야 한다 (예시 값을 그대로 쓰는 것 방지). 관리 접속 주소의 DB 는 `postgres` 여야 한다 (동시 실행 잠금이 DB 단위라서).
 
-compose 는 `.env` 를 스스로 읽지만 Python 은 읽지 않는다. 같은 셸에 불러온다.
+### 3-1. 역할별 환경 파일과 실행기 (#68 리뷰 H-1)
+
+코드가 맞는 주소를 고르는 것과, 실행 프로세스 환경에 상위 역할 자격 증명이 **없는** 것은 별개의 조건이다. 런타임 코드가 침해돼도 환경 변수에서 관리 · 마이그레이션 자격 증명을 얻지 못하게, 역할마다 파일을 나누고 명령마다 그 파일만 넣는다.
+
+| 파일 (예시) | 담는 것 | 쓰는 명령 |
+|---|---|---|
+| `.env` (`.env.example`) | 위 표 전부 | compose, `bootstrap`, 실 DB 통합 테스트 — 관리 작업만 |
+| `.env.migration` | `RECON_DB_MIGRATION_URL` · `RECON_DB_APP_ROLE` | `alembic` |
+| `.env.runtime` | `RECON_DATABASE_URL` | `check` · `kms_import` · `kms_consistency` · 이후 런타임(#19 · #21 · #24) |
+
+`.env.migration` · `.env.runtime` 은 `.env.example` 끝의 주석 예시대로 `.env` 와 같은 주소로 만든다(예시 파일을 따로 두지 않는다 — 저장소의 개인정보 경로 검사가 `.env.example` 만 허용한다). 셋 다 커밋되지 않는다(`.gitignore` 의 `.env.*`).
+
+`.env` 를 셸에 불러오지 않는다(`set -a; . ./.env` 금지). 명령은 실행기 `scripts/db_run.py` 로 돌린다. macOS · Linux · Windows PowerShell 모두 같은 명령이다.
 
 ```bash
-# macOS · Linux (bash · zsh)
-set -a; . ./.env; set +a
+python scripts/db_run.py admin -- python scripts/db_env.py bootstrap
+python scripts/db_run.py migration -- python -m alembic upgrade head
+python scripts/db_run.py runtime -- python scripts/db_env.py check
+python scripts/db_run.py runtime -- python scripts/kms_import.py
 ```
 
-```powershell
-# Windows PowerShell
-Get-Content .env | Where-Object { $_ -match '^\s*[^#].*=' } | ForEach-Object {
-  $k, $v = $_ -split '=', 2; Set-Item "env:$($k.Trim())" $v.Trim() }
-```
+- 실행기는 부모 환경에서 DB 자격 증명 키(`POSTGRES_PASSWORD` · `RECON_DB_ADMIN_URL` · `RECON_DB_MIGRATION_URL` · `RECON_DB_MIGRATION_PASSWORD` · `RECON_DB_APP_PASSWORD` · `RECON_DATABASE_URL` · `RECON_DB_APP_ROLE` · `PG*`)를 **모두 지우고**, 역할 파일(`admin`=`.env`, `migration`=`.env.migration`, `runtime`=`.env.runtime`, `--env-file` 로 바꿀 수 있음)의 허용 키만 넣어 셸 없이 실행한다. 파일은 `KEY=VALUE` 와 `#` 주석만 받고, 허용 밖 키 · 중복 키 · 빈 값은 거부한다. 오류에 값은 넣지 않는다
+- 프로세스도 스스로 확인한다: `check` · `kms_import` · `kms_consistency` 는 환경에 관리 · 마이그레이션 키(`POSTGRES_PASSWORD` · `RECON_DB_ADMIN_URL` · `RECON_DB_MIGRATION_URL` · `RECON_DB_MIGRATION_PASSWORD`)나 libpq 자격 증명 키(`PGPASSWORD` · `PGPASSFILE`)가 있으면 `DbConfigError`(종료 코드 2)로 멈춘다. `alembic` 은 관리 키와 libpq 자격 증명 키가 있으면 멈춘다. 키 이름은 대소문자를 가리지 않고 비교한다. 실행기를 쓰지 않고 `.env` 를 불러온 셸에서 돌리면 여기서 걸린다
+- 컨테이너 · 서비스로 띄울 때도 같은 원칙이다: 런타임 프로세스에는 `RECON_DATABASE_URL` 만 넘긴다
 
 접속 주소 규칙 (`recon.db.DbSettings`, 어기면 `DbConfigError`):
 
@@ -61,18 +73,34 @@ Get-Content .env | Where-Object { $_ -match '^\s*[^#].*=' } | ForEach-Object {
 
 ## 4. 실행 · 확인 · 종료
 
-### 4-1. 기동과 초기화
+### 4-1. 기동과 초기화 · 갱신 · 이전
+
+볼륨 상태에 따라 절차가 다르다. 어느 경우인지 먼저 확인한다 — `bootstrap` 이 `Single-role schema detected` 로 멈추면 C · D, `Application schema revision is not ready` 로 멈추면 B 다.
+
+**A. 새 볼륨 초기화** (버전 표가 아직 없음)
 
 ```bash
-docker compose up -d --wait          # healthy 가 될 때까지 기다린다
-python scripts/db_env.py bootstrap   # 관리 역할: 두 역할 · DB · 스키마 · 확장 맞추기 (몇 번 돌려도 같다)
-alembic upgrade head                 # 마이그레이션 역할: 표 · 트리거(0001) · 실행 역할 권한(0002)
-python scripts/db_env.py check       # 실행 역할: 버전 · 확장 · 시간대 · 리비전 · 권한 매트릭스 · 벡터 연산 확인
+docker compose up -d --wait                                          # healthy 가 될 때까지 기다린다
+python scripts/db_run.py admin -- python scripts/db_env.py bootstrap      # 관리: 세 역할 · DB · 스키마 · 확장 (몇 번 돌려도 같다)
+python scripts/db_run.py migration -- python -m alembic upgrade head      # 마이그레이션: 표 · 트리거(0001) · 실행 역할 권한(0002)
+python scripts/db_run.py runtime -- python scripts/db_env.py check        # 실행: 버전 · 확장 · 시간대 · 리비전 · 소유자 · 권한 · 벡터 연산
 ```
 
-`check` 는 스키마 리비전이 기대 리비전(`recon.db.EXPECTED_SCHEMA_REVISION`, 지금 `0002_runtime_grants`)이 아니면 실패한다. 그래서 새 DB 는 `alembic upgrade head` 뒤에 `check` 한다.
+**B. 이미 역할이 분리된 볼륨에 새 리비전 적용** (2026-12-11 사람 승인) — `upgrade` → `bootstrap` → `check`
 
-`bootstrap` 도 `recon.alembic_version` 이 이미 있으면(마이그레이션을 한 번이라도 한 DB) 같은 리비전 · 권한 매트릭스 검사를 한다(#68 리뷰 RV-3). 그래서 **새 리비전이 들어온 코드로 기존 볼륨을 올릴 때는 `alembic upgrade head` → `bootstrap` → `check` 순서**로 한다. 먼저 `bootstrap` 하면 `Application schema revision is not ready` 로 멈추며, 이때 바뀐 것은 없다. 새 볼륨은 위 순서 그대로다(아직 버전 표가 없어 이 검사를 건너뛴다).
+```bash
+python scripts/db_run.py migration -- python -m alembic upgrade head
+python scripts/db_run.py admin -- python scripts/db_env.py bootstrap
+python scripts/db_run.py runtime -- python scripts/db_env.py check
+```
+
+`bootstrap` 은 `recon.alembic_version` 이 있으면(한 번이라도 마이그레이션한 DB) 기대 리비전 · 소유자 · 권한 매트릭스까지 검사한다(#68 리뷰 RV-3). 그래서 새 리비전이 들어온 코드로 A 순서를 따르면 `bootstrap` 이 `Application schema revision is not ready` 로 멈춘다 — 바뀐 것은 없으니 B 순서로 다시 한다. 새 볼륨은 버전 표가 없어 이 검사를 건너뛴다.
+
+**C. 기존 단일 역할 볼륨(13절 이전에 만든 볼륨) 이전** — 13-2. 사람이 관리 역할로 실행한다. 자동으로 하지 않는다
+
+**D. 단일 역할 볼륨의 백업을 새 볼륨에 복구** — 전체 백업은 5-1 전체 복구 뒤 13-2(기존 마이그레이션 역할 재사용 경로), 데이터 전용 백업(리비전 0001, 버전 행 포함)은 13-6
+
+`check` 는 스키마 리비전이 기대 리비전(`recon.db.EXPECTED_SCHEMA_REVISION`, 지금 `0002_runtime_grants`)이 아니면 실패한다.
 
 `check` 성공 출력 예: `PostgreSQL 18.7, vector 0.8.7, timezone UTC: OK`. 검사는 트랜잭션 안의 임시 테이블로 하고 롤백하므로 개발 DB 에 흔적을 남기지 않는다.
 
@@ -127,10 +155,18 @@ export RECON_DB_ADMIN_URL="postgresql+psycopg://postgres:${POSTGRES_PASSWORD}@12
 export RECON_DATABASE_URL="postgresql+psycopg://recon_app:${RECON_DB_APP_PASSWORD}@127.0.0.1:55433/recon_test"
 export RECON_DB_MIGRATION_URL="postgresql+psycopg://recon_migrator:${RECON_DB_MIGRATION_PASSWORD}@127.0.0.1:55433/recon_test"
 export RECON_DB_APP_ROLE=recon_app RECON_DB_TESTS=1
-docker compose up -d --wait && python scripts/db_env.py bootstrap && alembic upgrade head && python scripts/db_env.py check
+# 테스트 전용 역할 파일을 만든다 (커밋 금지, .gitignore 의 .env.*)
+printf 'RECON_DB_MIGRATION_URL=%s\nRECON_DB_APP_ROLE=recon_app\n' "$RECON_DB_MIGRATION_URL" > .env.e11test.migration
+printf 'RECON_DATABASE_URL=%s\n' "$RECON_DATABASE_URL" > .env.e11test.runtime
+docker compose up -d --wait && python scripts/db_env.py bootstrap
+python scripts/db_run.py migration --env-file .env.e11test.migration -- python -m alembic upgrade head
+python scripts/db_run.py runtime --env-file .env.e11test.runtime -- python scripts/db_env.py check
 python -m pytest tests/test_db_integration.py tests/test_db_roles_integration.py tests/test_kms_schema_integration.py tests/test_kms_import_integration.py
 docker compose down -v        # 이 테스트 전용 프로젝트(e11test)만 지운다
+rm .env.e11test.migration .env.e11test.runtime
 ```
+
+통합 테스트 프로세스 자체는 격리 객체를 만들고 지우는 관리 작업이라 관리 자격 증명을 가진다. 테스트 안에서 마이그레이션 · 런타임 경로를 부를 때는 그 경로에 맞게 환경 변수를 뺀다.
 
 `RECON_DB_TESTS=1` 이면 연결 실패 · 설정 누락은 skip 이 아니라 실패다. 통합 테스트는 관리 · 앱 주소가 같은 호스트 · 포트인지 확인하고, 자기가 만든 `recon_test_` 객체만 정리한다.
 
@@ -176,16 +212,18 @@ docker compose exec -T db pg_dump -U postgres -d recon -Fc --data-only --exclude
    ```
 
    `--single-transaction` 이라 도중에 오류가 나면 전부 롤백되고 일부만 복구된 상태가 남지 않는다. 확장을 지우고 다시 만들고 소유자를 마이그레이션 역할로, 실행 역할 권한을 0002 상태로 돌려야 하므로 관리 역할(superuser)로 실행한다
-4. `python scripts/db_env.py bootstrap` → `python scripts/db_env.py check`. 단일 역할 구성(13절 이전 전) 볼륨에서 만든 전체 백업은 실행 역할 소유로 복구되므로 `bootstrap` 이 단일 역할 구성으로 멈춘다 — 13-2 이전 절차를 이어서 한다. 복구된 소유자 · 권한 · 확장 버전이 기대와 다르면 여기서 `DbConfigError` · `DbExtensionError` 로 멈춘다(고치지 않는다, 6절)
+4. `bootstrap` → `check` (3-1 실행기). 단일 역할 구성(13절 이전 전) 볼륨에서 만든 전체 백업은 실행 역할 소유로 복구되므로 `bootstrap` 이 단일 역할 구성으로 멈춘다 — 13-2 이전 절차를 이어서 한다. 이때 마이그레이션 역할은 1 의 `bootstrap` 이 이미 만들었으므로 13-2 의 3 은 「있는 역할 확인 후 재사용」 경로다. 복구된 소유자 · 권한 · 확장 버전이 기대와 다르면 여기서 `DbConfigError` · `DbExtensionError` 로 멈춘다(고치지 않는다, 6절)
 
 **데이터 전용 복구**
 
-1. 새 볼륨에서 `up` → `bootstrap` → 마이그레이션 역할로 백업 당시와 같은 리비전까지 `alembic upgrade`. 대상 테이블이 비어 있어야 한다. 단일 역할 구성 볼륨의 데이터 전용 백업(리비전 0001)은 0001 까지 올려 복구한 뒤 `alembic upgrade head` 로 0002 를 적용한다
+1. 새 볼륨에서 `up` → `bootstrap` → 마이그레이션 역할로 백업 당시와 같은 리비전까지 `alembic upgrade`. 대상 테이블이 비어 있어야 한다. 단일 역할 구성 볼륨의 데이터 전용 백업(리비전 0001, 대개 버전 행 포함)은 13-6 절차를 따른다
 2. 관리 역할로 한 트랜잭션 · 첫 오류에서 중단
 
    ```bash
-   # 일반 SQL
-   docker compose exec -T db psql -U postgres -d recon -v ON_ERROR_STOP=1 --single-transaction < backups/recon-2026-12-10.data.dump.sql
+   # 일반 SQL — 컨테이너에 복사해 컨테이너 안 경로로 실행한다(모든 OS 같은 명령). 끝나면 컨테이너 안 사본을 지운다
+   docker compose cp backups/recon-2026-12-10.data.dump.sql db:/tmp/restore.data.sql
+   docker compose exec -T db psql -U postgres -d recon -v ON_ERROR_STOP=1 --single-transaction -f /tmp/restore.data.sql
+   docker compose exec -T db rm -f /tmp/restore.data.sql
    # 사용자 정의 형식
    docker compose exec -T db pg_restore -U postgres -d recon --data-only --disable-triggers --single-transaction --exit-on-error < backups/recon-2026-12-10.data.dump
    ```
@@ -193,6 +231,7 @@ docker compose exec -T db pg_dump -U postgres -d recon -Fc --data-only --exclude
    이미 행이 있어 키가 겹치는 등 오류가 나면 전부 롤백된다. `ON_ERROR_STOP=1` 이 없으면 `psql` 은 오류 뒤에도 다음 문장을 실행해 일부만 들어간 상태가 남을 수 있다
 3. `bootstrap` → `check` 로 상태를 확인한다
 
+- #68 리뷰 반영(2026-12-11) 뒤 13절 이전 코드로 만든 단일 역할 볼륨의 실제 `pg_dump` 로 다시 시험했다: 전체 백업(`-Fc`)을 새 볼륨 `bootstrap` 뒤 `--clean` 복구 → `bootstrap` 이 단일 역할로 멈춤 → 13-2(기존 마이그레이션 역할 재사용) → `kms_consistency` 원본과 같음 · 같은 입력 import `unchanged` · 실행 역할 이력 UPDATE 42501. 데이터 전용 백업(버전 행 포함, `--disable-triggers` 없음, 일반 SQL · `-Fc`)을 13-6 으로 복구 → consistency 같음 · import `unchanged`. 데이터 끝에 오류를 넣으면 버전 행 삭제까지 전부 롤백됨
 - #68 역할 분리 구성에서 2026-12-11 PG 18.7 로 다시 시험했다: 전체 복구(`-Fc --clean`) · 데이터 전용 복구(일반 SQL · `-Fc`, 모두 `--disable-triggers`) 뒤 `bootstrap` · `check` 통과, `kms_consistency` 출력(행 수 · digest · 활성 판 · 동기화 상태 · identity 시퀀스)이 원본과 같음, 복구 뒤 실행 역할의 이력 UPDATE 는 42501. 대조 실험: `--disable-triggers` 없이 데이터 전용 복구하면 `recorded_at` 이 덮어써져 digest 가 달라진다
 - 위 절차는 2026-12-10 PG 18.7 에서 시험했다(전체 복구 · 데이터 전용 복구 · 일반 SQL 전체 덤프의 충돌 중단 · 중복 키 롤백 · 복구 뒤 `bootstrap` · `check` 통과). KMS 색인 표의 복구는 2026-12-10 #18 에서 시험했다(전체 복구 · `--disable-triggers` 데이터 전용 복구 모두 `kms_consistency` 출력이 원본과 같음). KMS 이력 표가 있는 DB 의 데이터 전용 복구는 12-4 의 추가 옵션을 따른다
 
@@ -530,7 +569,39 @@ SELECT 'unexpected schema privilege', n.nspname || ':' || a.privilege_type
    AND NOT (n.nspname = 'recon' AND a.privilege_type = 'USAGE' AND NOT a.is_grantable);
 ```
 
-3. 마이그레이션 역할을 만들고 DB 접속만 준다. 비밀번호는 `\password` 로 넣어 평문이 서버 로그에 남지 않게 한다
+3. 마이그레이션 역할을 준비한다. 먼저 `SELECT 1 FROM pg_roles WHERE rolname = 'recon_migrator'` 로 있는지 본다
+   - **없으면** 만들고 DB 접속만 준다(아래 `create-migrator`). 비밀번호는 `\password` 로 넣어 평문이 서버 로그에 남지 않게 한다
+   - **있으면**(예: 새 볼륨의 `bootstrap` 뒤 전체 백업을 복구한 경우, 5-1) 만들지 않는다. 아래 `existing-migrator-check` 를 `migrator_role=recon_migrator` 로 실행해 **0행일 때만** 재사용한다 — 로그인 가능 · 관리 속성 없음 · 멤버십 없음(양방향) · 이 DB 와 공유 객체에서 소유물 없음 · 현재 DB CONNECT 외 권한 없음 · 기본 권한 없음. 0행이 아니면 멈추고 사람이 원인을 확인한다. 기존 역할을 자동으로 지우거나 다시 만들지 않는다. 자격 증명은 6 의 `alembic upgrade` 가 `.env.migration` 의 주소로 실제 로그인하는 것으로 확인한다
+
+<!-- e1106:existing-migrator-check -->
+```sql
+WITH m AS (SELECT * FROM pg_roles WHERE rolname = :'migrator_role')
+SELECT 'missing role', :'migrator_role' WHERE NOT EXISTS (SELECT 1 FROM m)
+UNION ALL
+SELECT 'role attribute', rolname FROM m
+ WHERE NOT rolcanlogin OR rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls
+UNION ALL
+SELECT 'membership', r.rolname FROM pg_auth_members a JOIN m ON a.member = m.oid JOIN pg_roles r ON r.oid = a.roleid
+UNION ALL
+SELECT 'member', r.rolname FROM pg_auth_members a JOIN m ON a.roleid = m.oid JOIN pg_roles r ON r.oid = a.member
+UNION ALL
+SELECT 'owned object', coalesce(d.datname, '(shared)') || ':' || s.classid::regclass::text
+  FROM pg_shdepend s JOIN m ON s.refobjid = m.oid LEFT JOIN pg_database d ON d.oid = s.dbid
+ WHERE s.refclassid = 'pg_authid'::regclass AND s.deptype = 'o'
+UNION ALL
+SELECT 'privilege', coalesce(d.datname, '(shared)') || ':' || s.classid::regclass::text || ':' || s.objid::text
+  FROM pg_shdepend s JOIN m ON s.refobjid = m.oid LEFT JOIN pg_database d ON d.oid = s.dbid
+ WHERE s.refclassid = 'pg_authid'::regclass AND s.deptype = 'a' AND s.classid <> 'pg_database'::regclass
+UNION ALL
+SELECT 'database privilege', d.datname || ':' || a.privilege_type
+  FROM pg_database d, aclexplode(d.datacl) a, m
+ WHERE a.grantee = m.oid
+   AND NOT (d.datname = current_database() AND a.privilege_type = 'CONNECT' AND NOT a.is_grantable)
+UNION ALL
+SELECT 'default privileges', defaclobjtype::text FROM pg_default_acl, m WHERE defaclrole = m.oid;
+```
+
+   새로 만들 때:
 
 <!-- e1106:create-migrator -->
 ```sql
@@ -567,8 +638,8 @@ GRANT USAGE ON SCHEMA recon TO :"app_role";
 ```
 
 5. 사후 확인: 2 의 질의를 `owner_role=recon_migrator` 로 실행해 0행인지, `owner_role=recon_app` 으로 실행해 「빠진 객체」 · 「스키마 소유자 다름」 외의 행이 없는지 본다
-6. `.env` 에 `RECON_DB_MIGRATION_URL` · `RECON_DB_MIGRATION_PASSWORD` · `RECON_DB_APP_ROLE` 을 넣고 마이그레이션 역할로 `alembic upgrade head`. 0002 가 실행 역할 · `PUBLIC` 의 남은 권한(소유자였던 시기의 칸 단위 권한 포함)을 회수하고 매트릭스만 준다. 권한 정리가 자동이라고 가정하지 않는다 — 7 이 확인한다
-7. `python scripts/db_env.py bootstrap` → `python scripts/db_env.py check` → `python scripts/kms_consistency.py` 출력이 1 의 출력과 같은지(행 수 · digest · 활성 판 · 동기화 상태 · 시퀀스) → `python scripts/kms_import.py` 가 `unchanged`
+6. `.env` 에 `RECON_DB_MIGRATION_PASSWORD` · `RECON_DB_MIGRATION_URL` · `RECON_DB_APP_ROLE` 을, `.env.migration` · `.env.runtime` 에 3-1 의 키를 넣고(세 비밀번호는 서로 달라야 한다) `python scripts/db_run.py migration -- python -m alembic upgrade head`. 0002 가 실행 역할 · `PUBLIC` 의 남은 권한(소유자였던 시기의 칸 단위 권한 포함)을 회수하고 매트릭스만 준다. 권한 정리가 자동이라고 가정하지 않는다 — 7 이 확인한다
+7. 3-1 실행기로 `bootstrap`(admin) → `check`(runtime) → `kms_consistency.py`(runtime) 출력이 1 의 출력과 같은지(행 수 · digest · 활성 판 · 동기화 상태 · 시퀀스) → `kms_import.py`(runtime) 가 `unchanged`
 
 ### 13-3. 롤백
 
@@ -605,7 +676,40 @@ SELECT pg_advisory_unlock(4985820345547836755);
 
 ### 13-5. 후속 이슈 인계
 
+- **자격 증명 격리 (모든 후속 런타임)**: 새 런타임 진입점은 시작할 때 `recon.db.assert_runtime_environment()` 를 부르고 3-1 실행기의 `runtime` 역할로 돈다. 런타임 환경에 관리 · 마이그레이션 자격 증명을 두지 않는다
 - **공통**: 새 표 · 권한은 각 이슈의 Alembic 리비전으로 마이그레이션 역할이 만든다. 같은 PR 에서 ① 그 리비전에서 실행 역할에 필요한 최소 권한만 부여(`RECON_DB_APP_ROLE`, 식별자 인용) ② `recon.db.RUNTIME_PRIVILEGES` · `RUNTIME_SEQUENCES` ③ `recon.db.EXPECTED_SCHEMA_REVISION`(import · `check` 가 함께 씀) ④ 13-1 매트릭스 ⑤ 이전 허용 목록이 바뀌면 13-2 질의를 고친다. 미래 기능을 예상해 권한을 미리 주지 않는다
 - **#19 체크포인터**: 체크포인트 표는 마이그레이션 역할이 리비전으로 만든다. `setup()` 같은 DDL 을 실행 역할 런타임에서 부르지 않는다(필요하면 앱 경로 밖의 초기화 명령을 마이그레이션 역할로). 실행 역할에는 체크포인트 표 DML 만 준다. 체크포인트(삭제 · 덮어쓰기 가능)와 감사 이력(추가 전용)은 같은 표에 두지 않는다
 - **#21 임베딩 · #24 검색**: 검색은 SELECT 만 필요할 가능성이 높다 — 쓰기 권한을 미리 주지 않는다. 12-3 · 11절 계약(`access_sync_state` 확인 · 운영 멈춤)은 그대로다
 - **#27 사람 승인**: `pending` · `rejected` · `revoked` 와 승인 기록 쓰기는 지금 실행 역할의 `approval_status` · `approval_source_*` 칸 UPDATE 로 기술적으로 가능하다. 사람 승인 경로를 별도 역할로 나눌지는 #27 에서 정한다
+
+### 13-6. 단일 역할 볼륨의 데이터 전용 백업(리비전 0001) 복구
+
+13절 이전에 만든 데이터 전용 백업에는 대개 `recon.alembic_version` 행(`0001_kms_schema`)이 들어 있고, `--disable-triggers` 없이 만들었을 수도 있다. 새 볼륨에 그대로 넣으면 버전 행 키가 겹쳐 전체가 롤백되거나(5-1), 이력 트리거가 `recorded_at` 을 덮어쓴다.
+
+1. 기준값: 백업을 만든 볼륨에서 **이전 커밋의 코드**로 `kms_consistency.py` 출력을 저장해 둔다(없으면 그 볼륨의 전체 백업을 먼저 만든다)
+2. 새 볼륨: `up` → `bootstrap`(admin) → `python scripts/db_run.py migration -- python -m alembic upgrade 0001_kms_schema` (0002 는 아직 적용하지 않는다)
+3. 관리 역할로 **한 트랜잭션** 안에서 아래 준비 SQL 뒤에 데이터를 넣는다. `session_replication_role = replica` 는 이 트랜잭션에서 사용자 트리거(이력 `recorded_at` 덮어쓰기 · 불변 보호)와 외래 키 트리거를 끄므로 `--disable-triggers` 없이 만든 백업에도 같다. superuser 만 할 수 있다. 버전 행은 지운 뒤 백업의 행(`0001_kms_schema`)으로 다시 들어간다
+
+<!-- e1106:legacy-data-restore-prepare -->
+```sql
+SET session_replication_role = replica;
+DELETE FROM recon.alembic_version;
+```
+
+   백업 파일을 컨테이너에 복사한 뒤 컨테이너 안 경로로만 다룬다. 호스트 셸의 `<` · `>` · 파이프를 쓰지 않으므로 macOS · Linux · Windows PowerShell 모두 같은 명령이고 인코딩 변환도 없다.
+
+   ```bash
+   # 사용자 정의 형식(.data.dump)이면: 넣고 → SQL 로 뽑는다. 종료 코드가 0 이 아니면 여기서 멈춘다 (bash: $?, PowerShell: $LASTEXITCODE)
+   docker compose cp backups/recon-legacy.data.dump db:/tmp/legacy.data.dump
+   docker compose exec -T db pg_restore --data-only -f /tmp/legacy.data.sql /tmp/legacy.data.dump
+   # 일반 SQL(.data.dump.sql)이면 그대로 넣는다
+   docker compose cp backups/recon-legacy.data.dump.sql db:/tmp/legacy.data.sql
+   # 준비 SQL(-c 두 개)과 데이터(-f)를 한 트랜잭션으로. 순서대로 실행되고 첫 오류에서 버전 행 삭제까지 전부 롤백된다
+   docker compose exec -T db psql -U postgres -d recon -v ON_ERROR_STOP=1 --single-transaction -c "SET session_replication_role = replica" -c "DELETE FROM recon.alembic_version" -f /tmp/legacy.data.sql
+   # 컨테이너 안 사본을 지운다
+   docker compose exec -T db rm -f /tmp/legacy.data.dump /tmp/legacy.data.sql
+   ```
+
+   `pg_restore` 와 `psql` 을 파이프로 바로 잇지 않는다 — 앞 단계가 도중에 실패해도 `psql` 은 받은 만큼을 커밋할 수 있다
+4. `SELECT version_num FROM recon.alembic_version` 이 `0001_kms_schema` 한 행인지 확인한다. 아니면 멈춘다(백업 리비전이 다름)
+5. `python scripts/db_run.py migration -- python -m alembic upgrade head` → `bootstrap`(admin) → `check`(runtime) → `kms_consistency.py`(runtime) 출력이 1 과 같은지 확인한다

@@ -155,6 +155,20 @@ class DbSettings:
         return _SecretConninfo(make_conninfo(**params))
 
 
+_ADMIN_ENV_KEYS = frozenset({"POSTGRES_PASSWORD", "RECON_DB_ADMIN_URL", "PGPASSWORD", "PGPASSFILE"})
+_PRIVILEGED_ENV_KEYS = _ADMIN_ENV_KEYS | {"RECON_DB_MIGRATION_URL", "RECON_DB_MIGRATION_PASSWORD"}
+
+
+def assert_runtime_environment(environ: Mapping[str, str]) -> None:
+    if any(key.upper() in _PRIVILEGED_ENV_KEYS for key in environ):
+        raise DbConfigError("Runtime environment contains privileged database credentials")
+
+
+def assert_migration_environment(environ: Mapping[str, str]) -> None:
+    if any(key.upper() in _ADMIN_ENV_KEYS for key in environ):
+        raise DbConfigError("Migration environment contains administrative credentials")
+
+
 def load_settings(environ: Mapping[str, str] | None = None) -> DbSettings:
     """Load and validate the application connection from the environment."""
     env = os.environ if environ is None else environ
@@ -280,6 +294,27 @@ def check_runtime_privileges(conn: SAConnection) -> None:
     if not all(role):
         reject()
     _check_app_schema(conn)
+    unsafe_boundary = conn.exec_driver_sql("""WITH schema_owner AS (
+        SELECT n.oid, r.oid AS owner, r.rolname, r.rolsuper, r.rolcreaterole
+        FROM pg_namespace n JOIN pg_roles r ON r.oid=n.nspowner WHERE n.nspname='recon'
+    ), objects AS (
+        SELECT 'pg_class'::regclass AS catalog, c.oid, c.relowner AS owner
+          FROM pg_class c JOIN schema_owner n ON c.relnamespace=n.oid
+        UNION ALL SELECT 'pg_proc'::regclass, p.oid, p.proowner
+          FROM pg_proc p JOIN schema_owner n ON p.pronamespace=n.oid
+        UNION ALL SELECT 'pg_type'::regclass, t.oid, t.typowner
+          FROM pg_type t JOIN schema_owner n ON t.typnamespace=n.oid
+    )
+    SELECT EXISTS (SELECT 1 FROM pg_database WHERE has_database_privilege(oid,'CREATE'))
+        OR EXISTS (SELECT 1 FROM pg_namespace
+                   WHERE nspname !~ '^pg_(toast_)?temp_' AND has_schema_privilege(oid,'CREATE'))
+        OR EXISTS (SELECT 1 FROM schema_owner WHERE rolname=current_user OR rolsuper OR rolcreaterole)
+        OR EXISTS (SELECT 1 FROM objects o CROSS JOIN schema_owner n
+                   WHERE o.owner<>n.owner AND NOT EXISTS (
+                       SELECT 1 FROM pg_depend d WHERE d.classid=o.catalog AND d.objid=o.oid
+                         AND d.objsubid=0 AND d.refclassid='pg_extension'::regclass AND d.deptype='e'))""").scalar_one()
+    if unsafe_boundary:
+        reject()
     relations = conn.exec_driver_sql("""SELECT c.oid,c.relname,c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
         WHERE n.nspname='recon' AND c.relkind IN ('r','p','v','m','f','S')""").all()
     tables = {name: oid for oid, name, kind in relations if kind != 'S'}
@@ -309,17 +344,27 @@ def check_runtime_privileges(conn: SAConnection) -> None:
     if conn.exec_driver_sql("""SELECT EXISTS (SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
         WHERE n.nspname='recon' AND has_function_privilege(p.oid,'EXECUTE'))""").scalar_one():
         reject()
-    bad_acl = conn.exec_driver_sql("""WITH acls AS (
-        SELECT n.nspacl acl, acldefault('n',n.nspowner) def FROM pg_namespace n WHERE n.nspname='recon'
-        UNION ALL SELECT c.relacl, acldefault(CASE WHEN c.relkind='S' THEN 's'::"char" ELSE 'r'::"char" END,c.relowner)
+    # Implicit table row and array types lack independent default grants.
+    bad_acl = conn.exec_driver_sql("""WITH schema_owner AS (
+        SELECT oid, nspowner, nspacl FROM pg_namespace WHERE nspname='recon'
+    ), runtime AS (SELECT oid FROM pg_roles WHERE rolname=current_user), acls AS (
+        SELECT nspowner AS owner, coalesce(nspacl, acldefault('n',nspowner)) AS acl FROM schema_owner
+        UNION ALL SELECT c.relowner, coalesce(c.relacl, acldefault(CASE WHEN c.relkind='S' THEN 's'::"char" ELSE 'r'::"char" END,c.relowner))
           FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='recon' AND c.relkind IN ('r','p','v','m','f','S')
-        UNION ALL SELECT a.attacl, NULL::aclitem[] FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid
+        UNION ALL SELECT c.relowner, a.attacl FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid
           JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='recon' AND a.attnum>0 AND NOT a.attisdropped
-        UNION ALL SELECT p.proacl, acldefault('f',p.proowner) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='recon')
-        SELECT EXISTS (SELECT 1 FROM acls CROSS JOIN LATERAL aclexplode(coalesce(acl,def)) x
-          WHERE x.grantee=0 OR (x.grantee=(SELECT oid FROM pg_roles WHERE rolname=current_user) AND x.is_grantable))
-        OR EXISTS (SELECT 1 FROM pg_default_acl d WHERE d.defaclnamespace=(SELECT oid FROM pg_namespace WHERE nspname='recon')
-          OR d.defaclrole=(SELECT oid FROM pg_roles WHERE rolname=current_user))""").scalar_one()
+        UNION ALL SELECT p.proowner, coalesce(p.proacl, acldefault('f',p.proowner))
+          FROM pg_proc p JOIN schema_owner n ON n.oid=p.pronamespace
+        UNION ALL SELECT t.typowner, coalesce(t.typacl, CASE
+              WHEN NOT (t.typcategory='A' AND t.typelem<>0) AND (t.typrelid=0 OR c.relkind='c')
+              THEN acldefault('T',t.typowner) END)
+          FROM pg_type t JOIN schema_owner n ON n.oid=t.typnamespace LEFT JOIN pg_class c ON c.oid=t.typrelid
+    )
+    SELECT EXISTS (SELECT 1 FROM acls CROSS JOIN LATERAL aclexplode(acl) x CROSS JOIN runtime r
+          WHERE x.grantee<>owner AND (x.grantee<>r.oid OR x.is_grantable))
+        OR EXISTS (SELECT 1 FROM pg_default_acl d CROSS JOIN schema_owner n CROSS JOIN runtime r
+          WHERE d.defaclnamespace=n.oid OR d.defaclrole IN (n.nspowner,r.oid)
+             OR EXISTS (SELECT 1 FROM aclexplode(d.defaclacl) a WHERE a.grantee=r.oid))""").scalar_one()
     if bad_acl:
         reject()
 

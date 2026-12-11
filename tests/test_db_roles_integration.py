@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from test_db_integration import isolated_objects  # noqa: F401
+from test_db_integration import isolated_objects, run_migration  # noqa: F401
 
 ROOT = Path(__file__).resolve().parents[1]
 DB_TEST = pytest.mark.skipif(os.environ.get('RECON_DB_TESTS') != '1', reason='RECON_DB_TESTS is not enabled')
@@ -37,7 +37,8 @@ def _render_sql(statement, **variables):
 
 
 @pytest.mark.parametrize('name', ['ownership-precheck', 'create-migrator', 'ownership-transfer',
-                                  'grant-schema-usage', 'operational-hold'])
+                                  'grant-schema-usage', 'operational-hold', 'existing-migrator-check',
+                                  'legacy-data-restore-prepare'])
 def test_documented_sql_block_is_present(name):
     assert _doc_sql(name).strip()
 
@@ -179,7 +180,7 @@ def test_alembic_rejects_runtime_credentials(kms, isolated_objects, monkeypatch,
         check_runtime_privileges(conn)
     monkeypatch.setenv('RECON_DB_MIGRATION_URL', ctx['env']['RECON_DATABASE_URL'])
     with pytest.raises(RuntimeError, match='^Invalid runtime role$') as caught:
-        command.downgrade(Config(str(ROOT / 'alembic.ini')), '0001_kms_schema')
+        run_migration(command.downgrade, Config(str(ROOT / 'alembic.ini')), '0001_kms_schema')
     with engine.connect() as conn:
         assert conn.exec_driver_sql('SELECT version_num FROM recon.alembic_version').scalars().all() == before
         check_runtime_privileges(conn)
@@ -188,7 +189,12 @@ def test_alembic_rejects_runtime_credentials(kms, isolated_objects, monkeypatch,
 
 
 @pytest.fixture
-def legacy_database(isolated_objects, monkeypatch, tmp_path):
+def legacy_migrator_exists(request):
+    return getattr(request, 'param', False)
+
+
+@pytest.fixture
+def legacy_database(isolated_objects, monkeypatch, tmp_path, legacy_migrator_exists):
     from alembic import command
     from alembic.config import Config
     from psycopg import sql
@@ -205,13 +211,14 @@ def legacy_database(isolated_objects, monkeypatch, tmp_path):
     admin = DbSettings(ctx['env']['RECON_DB_ADMIN_URL'])
     with connect_psycopg(admin, dbname=ctx['db'], autocommit=True) as conn:
         conn.execute('DROP SCHEMA recon')
-        conn.execute(sql.SQL('REVOKE CONNECT ON DATABASE {} FROM {}').format(sql.Identifier(ctx['db']), sql.Identifier(ctx['migrator'])))
-        conn.execute(sql.SQL('DROP ROLE {}').format(sql.Identifier(ctx['migrator'])))
+        if not legacy_migrator_exists:
+            conn.execute(sql.SQL('REVOKE CONNECT ON DATABASE {} FROM {}').format(sql.Identifier(ctx['db']), sql.Identifier(ctx['migrator'])))
+            conn.execute(sql.SQL('DROP ROLE {}').format(sql.Identifier(ctx['migrator'])))
         conn.execute(sql.SQL('CREATE SCHEMA recon AUTHORIZATION {}').format(sql.Identifier(ctx['role'])))
     monkeypatch.setenv('RECON_DB_MIGRATION_URL', ctx['env']['RECON_DATABASE_URL'])
     monkeypatch.setenv('RECON_DB_APP_ROLE', ctx['role'])
     config = Config(str(ROOT / 'alembic.ini'))
-    command.upgrade(config, '0001_kms_schema')
+    run_migration(command.upgrade, config, '0001_kms_schema')
     engine = create_engine(DbSettings(ctx['env']['RECON_DATABASE_URL']))
     root = tmp_path / 'data' / 'knowledge'
     root.mkdir(parents=True)
@@ -249,18 +256,23 @@ def _precheck(conn, role):
     return conn.execute(_render_sql(_doc_sql('ownership-precheck'), owner_role=role)).fetchall()
 
 
+def _existing_migrator_check(conn, role):
+    return conn.execute(_render_sql(_doc_sql('existing-migrator-check'), migrator_role=role)).fetchall()
+
+
 def _create_migrator(conn, ctx):
     from psycopg import sql
     block = _doc_sql('create-migrator')
     assert block.count('DATABASE recon') == 1
     block = block.replace('DATABASE recon', 'DATABASE :"target_db"')
     conn.execute(_render_sql(block, migrator_role=ctx['migrator'], target_db=ctx['db']))
-    encrypted = conn.pgconn.encrypt_password(ctx['password'].encode(), ctx['migrator'].encode(), b'scram-sha-256').decode()
+    encrypted = conn.pgconn.encrypt_password(ctx['env']['RECON_DB_MIGRATION_PASSWORD'].encode(), ctx['migrator'].encode(), b'scram-sha-256').decode()
     conn.execute(sql.SQL('ALTER ROLE {} PASSWORD {}').format(sql.Identifier(ctx['migrator']), sql.Literal(encrypted)))
 
 
 @DB_TEST
-def test_documented_legacy_migration_and_rollback(legacy_database, monkeypatch):
+@pytest.mark.parametrize('legacy_migrator_exists', [False, True], ids=['create_migrator', 'existing_migrator'], indirect=True)
+def test_documented_legacy_migration_and_rollback(legacy_database, monkeypatch, legacy_migrator_exists):
     from alembic import command
     from psycopg import sql
     from sqlalchemy.exc import DBAPIError
@@ -271,12 +283,15 @@ def test_documented_legacy_migration_and_rollback(legacy_database, monkeypatch):
     before = _legacy_import_and_consistency(engine, root, rules, monkeypatch)
     with connect_psycopg(admin, dbname=ctx['db'], autocommit=True) as conn:
         assert _precheck(conn, ctx['role']) == []
-        _create_migrator(conn, ctx)
+        if legacy_migrator_exists:
+            assert _existing_migrator_check(conn, ctx['migrator']) == []
+        else:
+            _create_migrator(conn, ctx)
         conn.execute(_render_sql(_doc_sql('ownership-transfer'), new_owner=ctx['migrator']))
         conn.execute(_render_sql(_doc_sql('grant-schema-usage'), app_role=ctx['role']))
         assert _precheck(conn, ctx['migrator']) == []
     monkeypatch.setenv('RECON_DB_MIGRATION_URL', ctx['env']['RECON_DB_MIGRATION_URL'])
-    command.upgrade(config, 'head')
+    run_migration(command.upgrade, config, 'head')
     bootstrap(ctx['env'])
     check_database(engine)
     with connect_psycopg(admin, dbname=ctx['db'], autocommit=True) as conn:
@@ -288,7 +303,7 @@ def test_documented_legacy_migration_and_rollback(legacy_database, monkeypatch):
             conn.exec_driver_sql('UPDATE recon.knowledge_history SET basis=basis')
         assert caught.value.orig.sqlstate == '42501'
     rollback_before = consistency(engine)
-    command.downgrade(config, '0001_kms_schema')
+    run_migration(command.downgrade, config, '0001_kms_schema')
     with connect_psycopg(admin, dbname=ctx['db'], autocommit=True) as conn:
         assert _precheck(conn, ctx['migrator']) == []
         conn.execute(_render_sql(_doc_sql('ownership-transfer'), new_owner=ctx['role']))
@@ -296,6 +311,71 @@ def test_documented_legacy_migration_and_rollback(legacy_database, monkeypatch):
         conn.execute(sql.SQL('DROP ROLE {}').format(sql.Identifier(ctx['migrator'])))
         assert _precheck(conn, ctx['role']) == []
     assert _old_consistency(engine, monkeypatch) == rollback_before
+
+
+@DB_TEST
+@pytest.mark.parametrize('legacy_migrator_exists', [True], indirect=True)
+@pytest.mark.parametrize(('mutation', 'problem'), [
+    ('ALTER ROLE {migrator} CREATEDB', 'role attribute'),
+    ('GRANT CREATE ON DATABASE {database} TO {migrator}', 'database privilege'),
+])
+def test_documented_existing_migrator_check_rejects_drift(legacy_database, mutation, problem):
+    from psycopg import sql
+    from recon.db import connect_psycopg
+
+    ctx, admin, *_ = legacy_database
+    with connect_psycopg(admin, dbname=ctx['db'], autocommit=True) as conn:
+        assert _existing_migrator_check(conn, ctx['migrator']) == []
+        conn.execute(sql.SQL(mutation).format(migrator=sql.Identifier(ctx['migrator']),
+                                              database=sql.Identifier(ctx['db'])))
+        assert any(row[0] == problem for row in _existing_migrator_check(conn, ctx['migrator']))
+
+
+@DB_TEST
+def test_documented_legacy_data_only_restore(legacy_database, monkeypatch):
+    from alembic import command
+    from psycopg import sql
+    from recon.db import DbSettings, check_database, connect_psycopg, create_engine
+    from recon.kms_db import consistency
+    from scripts.db_env import bootstrap
+
+    ctx, admin, legacy_engine, root, rules, config = legacy_database
+    before = _legacy_import_and_consistency(legacy_engine, root, rules, monkeypatch)
+    assert before['tables']['knowledge_history']['count'] > 0
+    target_db = ctx['db'] + '_restore'
+    target_env = dict(ctx['env'])
+    for key in ('RECON_DATABASE_URL', 'RECON_DB_MIGRATION_URL'):
+        target_env[key] = target_env[key].rsplit('/', 1)[0] + '/' + target_db
+    ctx['created_dbs'].update((target_db, target_db + '__bootstrap'))
+    bootstrap(target_env)
+    monkeypatch.setenv('RECON_DB_MIGRATION_URL', target_env['RECON_DB_MIGRATION_URL'])
+    run_migration(command.upgrade, config, '0001_kms_schema')
+
+    with connect_psycopg(admin, dbname=ctx['db']) as source, connect_psycopg(admin, dbname=target_db) as target:
+        target.execute(_doc_sql('legacy-data-restore-prepare'))
+        for table in ('alembic_version', *before['tables']):
+            column_names = source.execute("""SELECT a.attname FROM pg_attribute a
+                WHERE a.attrelid=%s::regclass AND a.attnum>0 AND NOT a.attisdropped AND a.attgenerated=''
+                ORDER BY a.attnum""", (f'recon.{table}',)).fetchall()
+            columns = sql.SQL(', ').join(sql.Identifier(name) for name, in column_names)
+            header = sql.SQL('COPY {} ({})').format(sql.Identifier('recon', table), columns)
+            with source.cursor().copy(header + sql.SQL(' TO STDOUT')) as dump:
+                with target.cursor().copy(header + sql.SQL(' FROM STDIN')) as restore:
+                    for block in dump:
+                        restore.write(block)
+        for name, state in before['sequences'].items():
+            target.execute('SELECT setval(%s::regclass, %s, %s)', (
+                f'recon.{name}', state['last_value'], state['is_called']))
+        assert target.execute('SELECT version_num FROM recon.alembic_version').fetchall() == [('0001_kms_schema',)]
+
+    run_migration(command.upgrade, config, 'head')
+    bootstrap(target_env)
+    engine = create_engine(DbSettings(target_env['RECON_DATABASE_URL']))
+    try:
+        check_database(engine)
+        assert consistency(engine) == before
+    finally:
+        engine.dispose()
 
 
 @DB_TEST

@@ -1,6 +1,8 @@
 """Alembic uses the validated migration connection settings."""
+import os
+
 from alembic import context
-from recon.db import create_engine, load_migration_settings
+from recon.db import assert_migration_environment, create_engine, load_migration_settings
 
 
 def run_migrations_offline():
@@ -21,6 +23,7 @@ def run_migrations_online():
         engine.dispose()
 
 
+assert_migration_environment(os.environ)
 if context.is_offline_mode():
     run_migrations_offline()
 else:

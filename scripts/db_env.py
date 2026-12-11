@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 from recon.db import (APP_SCHEMA, EXPECTED_SCHEMA_REVISION, EXPECTED_VECTOR_VERSION, DbAuthError, DbConfigError,
                       DbConnectionError, DbError, DbExtensionError, DbSettings,
-                      check_database, check_runtime_privileges, classify_error, connect_psycopg, create_engine, load_settings,
+                      assert_runtime_environment, check_database, check_runtime_privileges, classify_error, connect_psycopg, create_engine, load_settings,
                       load_migration_settings)
 
 BOOTSTRAP_LOCK_ID = 1160851501
@@ -187,6 +187,10 @@ def _config(environ: Mapping[str, str]) -> BootstrapConfig:
         raise DbConfigError("Application database or role name is invalid or too long")
     if b["password"] != password:
         raise DbConfigError("Application URL password and bootstrap password differ")
+    migration_password = str(m["password"])
+    if (len({str(a["password"]), password, migration_password}) != 3
+            or environ.get("POSTGRES_PASSWORD") in {password, migration_password}):
+        raise DbConfigError("Database role passwords must be distinct")
     if any(len(p) < 12 or p.lower().startswith("change-me") for p in (password, str(a["password"]), str(m["password"]))):
         raise DbConfigError("Admin and application passwords must be non-placeholder and at least 12 characters")
     return BootstrapConfig(admin, app, migration, migration_role, role, dbname, staging)
@@ -432,6 +436,7 @@ def main(argv: list[str] | None = None) -> int:
             bootstrap()
             print("Bootstrap complete")
         else:
+            assert_runtime_environment(os.environ)
             engine = create_engine(load_settings())
             try:
                 health = check_database(engine)

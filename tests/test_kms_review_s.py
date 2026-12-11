@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import pytest
 from recon.kms_db import KmsImportError
+from test_kms_import_unit import runtime_cli_environment  # noqa: F401
 
 
 def test_s2_all_components_must_remain_inside_trusted_root(monkeypatch, tmp_path):
@@ -193,7 +194,7 @@ def test_s2_outside_trusted_root_is_rejected(tmp_path):
         _check_trusted_path(tmp_path / 'outside' / 'knowledge', trusted)
 
 
-def test_s3_cli_uses_repository_trusted_root(monkeypatch, capsys):
+def test_s3_cli_uses_repository_trusted_root(monkeypatch, capsys, runtime_cli_environment):
     from scripts import kms_import
     seen = []
     class Engine:

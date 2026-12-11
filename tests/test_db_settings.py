@@ -60,6 +60,8 @@ def test_alembic_uses_only_migration_settings(monkeypatch):
         is_offline_mode=lambda: False, configure=lambda **kw: None,
         begin_transaction=Transaction, run_migrations=lambda: None))
     monkeypatch.delenv('RECON_DATABASE_URL', raising=False)
+    monkeypatch.delenv('POSTGRES_PASSWORD', raising=False)
+    monkeypatch.delenv('RECON_DB_ADMIN_URL', raising=False)
     monkeypatch.setenv('RECON_DB_MIGRATION_URL', 'postgresql+psycopg://migrator:secret@127.0.0.1:5432/recon')
     monkeypatch.setattr(recon.db, 'create_engine', lambda settings: called.append(settings) or Engine())
     runpy.run_path(str(ROOT / 'migrations' / 'env.py'))
@@ -197,7 +199,8 @@ def test_check_cli_hides_secret_on_connection_failure():
     pytest.importorskip('sqlalchemy')
     pytest.importorskip('psycopg')
     env = dict(os.environ, RECON_DATABASE_URL='postgresql+psycopg://user:unique-secret@127.0.0.1:1/recon')
-    for key in ('PGHOST', 'PGHOSTADDR', 'PGSERVICE', 'PGSERVICEFILE', 'PGOPTIONS'):
+    for key in ('PGHOST', 'PGHOSTADDR', 'PGSERVICE', 'PGSERVICEFILE', 'PGOPTIONS',
+                'POSTGRES_PASSWORD', 'RECON_DB_ADMIN_URL', 'RECON_DB_MIGRATION_URL', 'RECON_DB_MIGRATION_PASSWORD'):
         env.pop(key, None)
     result = subprocess.run([sys.executable, str(Path('scripts') / 'db_env.py'), 'check'], capture_output=True, text=True, encoding='utf-8', env=env, cwd=ROOT)
     assert result.returncode == 4
