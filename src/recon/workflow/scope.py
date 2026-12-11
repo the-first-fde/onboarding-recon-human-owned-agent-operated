@@ -1,0 +1,72 @@
+"""Per-execution dependencies and working data, supplied as graph context."""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from copy import deepcopy
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+from recon.access import AccessPolicy
+from recon.collectors import Collector, PolicyCollector
+from recon.drafter import CachedClient, Drafter, DraftItem
+from recon.freshness import SignalLink
+from recon.knowledge import KnowledgeBase, KnowledgeDoc
+from recon.models import Case, Event
+from recon.output import ChangeProposal, ChangeSignal, Decision
+from recon.workflow.state import WorkflowInput
+
+
+@dataclass(frozen=True)
+class WorkflowDeps:
+    collector: Collector
+    rules: dict
+    rules_version: str
+    kb: KnowledgeBase
+    policy: AccessPolicy
+    decisions: Mapping[str, Decision]
+    llm_cache_dir: Path
+
+
+@dataclass
+class RunScope:
+    as_of: datetime
+    kb: KnowledgeBase
+    rules: dict
+    policy: AccessPolicy
+    decisions: Mapping[str, Decision]
+    collector: PolicyCollector
+    llm_cache_dir: Path
+    cases: tuple[Case, ...] = ()
+    events: tuple[Event, ...] = ()
+    requested_event: Event | None = None
+    future_ref_returned: bool = False
+    link: SignalLink | None = None
+    signal: ChangeSignal | None = None
+    template: KnowledgeDoc | None = None
+    drafts: tuple[DraftItem, ...] = ()
+    candidates: tuple[ChangeProposal, ...] = ()
+    proposals: tuple[ChangeProposal, ...] = ()
+
+
+def evaluation_drafter(cache_dir: Path) -> Drafter:
+    return Drafter(CachedClient(None, cache_dir))
+
+
+def _collector_for_run(collector: Collector, policy: AccessPolicy) -> PolicyCollector:
+    # Keep existing policy layers but give each layer a fresh reporting cache.
+    if type(collector) is PolicyCollector:
+        collector = _collector_for_run(collector.inner, collector.policy)
+    return PolicyCollector(collector, policy)
+
+
+def open_scope(request: WorkflowInput, deps: WorkflowDeps) -> RunScope:
+    return RunScope(
+        as_of=request.as_of,
+        kb=deps.kb.observable(request.as_of),
+        rules=deepcopy(deps.rules),
+        policy=deps.policy,
+        decisions={key: decision.model_copy(deep=True) for key, decision in deps.decisions.items()},
+        collector=_collector_for_run(deps.collector, deps.policy),
+        llm_cache_dir=deps.llm_cache_dir,
+    )

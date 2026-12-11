@@ -105,6 +105,8 @@ pip install -e ".[ui]" && streamlit run ui/app.py   # 뷰어: 자료 최신화 �
 
 위 파일 기반 경로는 DB · Docker 없이 돈다. v2 PostgreSQL · pgvector 개발 환경(선택 설치 `.[db]` + `docker compose`)은 [`docs/12_local_db.md`](docs/12_local_db.md) 를 본다.
 
+v2 LangGraph 워크플로(`src/recon/workflow/`, 공지 한 건 단위 실행 · 평가 모드 저장 응답만)는 선택 설치 `.[workflow]` 가 필요하다. 전체 테스트(`pytest`)는 이 그룹을 설치한 환경을 전제로 한다 — CI 는 `.[dev,ui,llm,langchain,observe,db,workflow]` 를 설치한다. 기존 경로(`pipeline.run` · `eval.replay` · API · 뷰어)는 LangGraph 없이 돈다 (ADR-011).
+
 ## 데이터 주의 (public 레포)
 
 이 레포는 public입니다. **데이터팩 원본과 거기서 만든 파일(`data/raw` · `data/mock` · `data/ground_truth`)은 커밋하지 않습니다.** 모두 `.gitignore` 와 pre-commit 훅으로 막혀 있고, 각자 로컬에서 스크립트로 다시 만듭니다. 문서에 나오는 사람 이름(채다온 · 남궁별 등)은 데이터팩의 가명입니다.

@@ -1,0 +1,95 @@
+import json
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import fields, replace
+from threading import Barrier
+
+from recon.collectors import PolicyCollector
+from recon.workflow import nodes
+from recon.workflow.graph import run_signal
+from recon.workflow.scope import WorkflowDeps, open_scope
+from recon.workflow.state import WorkflowInput
+from test_workflow_graph import REQUEST, candidate, deps, event, no_network, seed_cache
+
+
+def test_ac11_ac14_scope_allocates_and_pins_inputs(deps):
+    current = replace(deps(), rules={"items": [{"id": "ON-57"}]})
+    request = WorkflowInput(**REQUEST)
+    one, two = open_scope(request, current), open_scope(request, current)
+    current.rules["items"].clear()
+    assert one.rules == two.rules == {"items": [{"id": "ON-57"}]}
+    assert one is not two and one.collector is not two.collector
+    assert one.kb is not two.kb and one.llm_cache_dir == two.llm_cache_dir == current.llm_cache_dir
+    assert {field.name for field in fields(WorkflowDeps)} == {
+        "collector", "rules", "rules_version", "kb", "policy", "decisions", "llm_cache_dir",
+    }
+
+
+def test_ac11_ac14_draft_node_creates_a_fresh_read_only_client_per_execution(deps, monkeypatch):
+    current = deps()
+    original = nodes.evaluation_drafter
+    created = []
+
+    def capture(cache_dir):
+        assert cache_dir == current.llm_cache_dir
+        drafter = original(cache_dir)
+        created.append(drafter)
+        return drafter
+
+    monkeypatch.setattr(nodes, "evaluation_drafter", capture)
+    assert run_signal(REQUEST | {"signal_ref": "unknown"}, current).state.reason == "signal_not_collected"
+    assert not created
+    assert run_signal(REQUEST, current).state.reason == "draft_cache_miss"
+    assert run_signal(REQUEST, current).state.reason == "draft_cache_miss"
+    first, second = created
+    assert first is not second and first.client is not second.client
+    assert first.client.inner is second.client.inner is None
+
+
+def test_ac14_interleaved_and_repeated_executions_do_not_share_results(deps, monkeypatch):
+    successful = deps()
+    seed_cache(successful, json.dumps({"drafts": [candidate()]}, ensure_ascii=False))
+    excluded = deps(records=[event(ref="alternate", channel="calendar", kind="event_created")])
+    alternate = REQUEST | {"run_id": "alternate-run", "signal_ref": "alternate"}
+    expected = run_signal(REQUEST, successful)
+    assert expected.state.reason == "proposals_ready"
+    original = [item.collector.events for item in (successful, excluded)]
+    barrier = Barrier(2)
+
+    def synchronize(method):
+        def collect(*args):
+            barrier.wait(timeout=5)
+            return method(*args)
+        return collect
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as executor:
+        for current, method in zip((successful, excluded), original, strict=True):
+            patch.setattr(current.collector, "events", synchronize(method))
+        first = executor.submit(run_signal, REQUEST, successful)
+        second = executor.submit(run_signal, alternate, excluded)
+        assert first.result(timeout=10) == expected
+        other = second.result(timeout=10)
+    assert (other.state.run_id, other.state.reason, other.proposals) == (
+        "alternate-run", "not_signal_kind", ())
+    assert other.state.draft_attempts == 0
+    assert run_signal(REQUEST, successful) == expected
+
+
+def test_ac14_reusing_a_wrapped_collector_does_not_reuse_a_cached_report(deps):
+    current = deps()
+    collector = current.collector
+    current = replace(current, collector=PolicyCollector(collector, current.policy))
+    assert run_signal(REQUEST, current).state.reason == "draft_cache_miss"
+    collector.status = "access_denied"
+    assert run_signal(REQUEST, current).state.reason == "access_denied"
+
+
+def test_ac16_legacy_entry_points_do_not_import_langgraph():
+    program = (
+        "import sys; import recon.pipeline, recon.proposals, eval.replay, recon.api, ui.app; "
+        "assert not any(name == 'langgraph' or name.startswith('langgraph.') for name in sys.modules)"
+    )
+    completed = subprocess.run([sys.executable, "-B", "-c", program], capture_output=True,
+                               encoding="utf-8", check=False)
+    assert completed.returncode == 0, completed.stderr

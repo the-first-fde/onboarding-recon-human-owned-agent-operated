@@ -164,30 +164,45 @@ def _proposal(signal, draft, impact, template, cases, rules, kb, as_of, anchor):
                               observed=None, new_item_id=None, reason=None, decision=None))
 
 
-def _draft_template(kb: KnowledgeBase, source: KnowledgeDoc, as_of: datetime) -> KnowledgeDoc:
+def draft_template(kb: KnowledgeBase, source: KnowledgeDoc, as_of: datetime) -> KnowledgeDoc:
     """Draft against the source's effective-day edition, observed by execution time."""
     visible = kb.observable(as_of)
     if not any((doc.id, doc.version) == (source.id, source.version) for doc in visible.docs) or source.effective_from > as_of.astimezone(KST).date():
         raise KnowledgeError('proposal_source_unavailable')
-    template = visible.effective('onboarding-checklist', source.effective_from)
+    try:
+        template = visible.effective('onboarding-checklist', source.effective_from)
+    except KnowledgeError:
+        raise KnowledgeError('proposal_template_not_effective') from None
     if template.access_scope != 'llm_allowed':
         raise KnowledgeError('proposal_template_access_denied')
     return template
 
 
-def to_proposals(signal: SignalLink | _KnowledgeLink, drafts: Sequence[DraftItem], kb, cases, rules,
-                 as_of: datetime) -> tuple[ChangeProposal, ...]:
+_draft_template = draft_template
+
+
+@dataclass(frozen=True)
+class ProposalReport:
+    proposals: tuple[ChangeProposal, ...]
+    no_impact: int = 0
+    contract_rejected: int = 0
+    template_unavailable: bool = False
+
+
+def to_proposals_report(signal: SignalLink | _KnowledgeLink, drafts: Sequence[DraftItem],
+                        kb, cases, rules, as_of: datetime) -> ProposalReport:
     if as_of.tzinfo is None or as_of.utcoffset() is None:
         raise ValueError("as_of must be timezone-aware")
     kb = kb.observable(as_of)
     if signal.knowledge is None or signal.judgement != "확정":
-        return ()
+        return ProposalReport(())
     try:
         template = _draft_template(kb, signal.knowledge, as_of)
     except KnowledgeError:
         _LOG.warning("proposal_template_unavailable")
-        return ()
+        return ProposalReport((), template_unavailable=True)
     proposals, seen, new_number = [], set(), 0
+    no_impact = contract_rejected = 0
     ordered = sorted(drafts, key=lambda d: (
         d.op, d.section or "", d.item_id or "",
         tuple(sorted(normalize_text(word) for word in d.check.keywords))))
@@ -202,6 +217,7 @@ def to_proposals(signal: SignalLink | _KnowledgeLink, drafts: Sequence[DraftItem
                                     draft.item_id, draft.section, draft.op, "candidate", signal.evidence_refs)
         impacts = judge_impacts([candidate], kb, as_of)
         if not impacts:
+            no_impact += 1
             _LOG.warning("proposal_no_impact")
             continue
         impact = impacts[0]
@@ -215,15 +231,23 @@ def to_proposals(signal: SignalLink | _KnowledgeLink, drafts: Sequence[DraftItem
         try:
             proposals.append(_proposal(signal, draft, impact, template, cases, rules, kb, as_of, anchor))
         except ValidationError as error:
+            contract_rejected += 1
             fields = sorted({".".join(str(part) for part in entry["loc"])
                              for entry in error.errors(include_input=False)})
             _LOG.warning("proposal_contract_rejected fields=%s", fields)
         except (ValueError, TypeError):
+            contract_rejected += 1
             _LOG.warning("proposal_contract_rejected")
-    return guard_remove_replacements(sorted(proposals, key=lambda p: p.proposal_id), kb, as_of)
+    guarded = guard_remove_replacements(sorted(proposals, key=lambda p: p.proposal_id), kb, as_of)
+    return ProposalReport(guarded, no_impact, contract_rejected)
 
 
-def _change_signal(link: SignalLink) -> ChangeSignal:
+def to_proposals(signal: SignalLink | _KnowledgeLink, drafts: Sequence[DraftItem], kb, cases, rules,
+                 as_of: datetime) -> tuple[ChangeProposal, ...]:
+    return to_proposals_report(signal, drafts, kb, cases, rules, as_of).proposals
+
+
+def change_signal(link: SignalLink) -> ChangeSignal:
     event = link.event
     return ChangeSignal(
         signal_id=event.ref, channel=event.channel, kind=event.kind,
@@ -232,6 +256,9 @@ def _change_signal(link: SignalLink) -> ChangeSignal:
         actor=redact(event.actor) if event.actor else event.actor,
         knowledge=KnowledgeRef.of(link.knowledge) if link.knowledge else None,
         judgement=link.judgement, reason=link.reason)
+
+
+_change_signal = change_signal
 
 
 def _new_proposals(link, kb, cases, rules, as_of, drafter):
