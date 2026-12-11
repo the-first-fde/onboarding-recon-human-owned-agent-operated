@@ -14,6 +14,7 @@ from typing import Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from recon.item_ids import ITEM_ID_EXTRACT
 from recon.access import FailClosedError, GuardedClient, ModelInputBlocked, enforce_model_input
 from recon.answer_markers import DOC_ANSWER_MARKERS, has_doc_answer_marker
 from recon.context import ContextError
@@ -29,7 +30,7 @@ KEYWORD_MAX_CHARS = 12
 DRAFT_MODEL = "claude-sonnet-5-5"
 DRAFT_MAX_TOKENS = 4096
 _LOG = logging.getLogger(__name__)
-_ROW = re.compile(r"^\|\s*(ON-\d{2})\s*\|")
+_ROW = re.compile(rf"^\|\s*({ITEM_ID_EXTRACT.pattern})\s*\|")
 ANSWER_MARKERS = DOC_ANSWER_MARKERS
 _CONTEXT_CODES = frozenset({"knowledge_access_denied", "future_knowledge", "answer_markers",
                             "private_template_columns"})
@@ -168,15 +169,20 @@ def build_draft_context(source: KnowledgeDoc, template: KnowledgeDoc, *,
     prompt = Path(__file__).resolve().parents[2] / "prompts" / f"{PROMPT_VERSION}.md"
     instructions, examples = prompt.read_text(encoding="utf-8").split("\n[S2: Few-shot Examples]\n", 1)
     system = f"[S1: Instructions]\n{instructions}\n\n[S3: Output Schema]\n"
-    system += json.dumps(DraftResult.model_json_schema(), ensure_ascii=False, sort_keys=True)
+    prompt_schema = json.loads(prompt.with_suffix(".schema.json").read_text(encoding="utf-8"))
+    system += json.dumps(prompt_schema, ensure_ascii=False, sort_keys=True)
     selected = {"id": template.id, "version": template.version, "headers": headers,
                 "rows": template_rows(template),
                 "sections": [{"section": name, "item_ids": items}
                              for name, items in template_sections(template)]}
+    selected_text = json.dumps(selected, ensure_ascii=False)
+    if any(int(match.group()[3:]) >= 100
+           for text in (source.body, selected_text) for match in ITEM_ID_EXTRACT.finditer(text)):
+        raise ContextError("unsupported_prompt_item_id")
     user = f"[S2: Few-shot Examples]\n{examples.strip()}\n\n[S4: Authorized History]\n[]"
     user += "\n\n[S5: Retrieved Knowledge]\n" + json.dumps(
         {"id": source.id, "version": source.version, "body": redact(source.body)}, ensure_ascii=False)
-    user += "\n\n[S6: Redacted Input]\n" + redact(json.dumps(selected, ensure_ascii=False))
+    user += "\n\n[S6: Redacted Input]\n" + redact(selected_text)
     return system, redact(user)
 
 
@@ -294,6 +300,11 @@ class Drafter:
         try:
             system, user = build_draft_context(source, template, as_of=as_of, allow_replay=allow_replay)
         except ContextError as error:
+            if str(error) == "unsupported_prompt_item_id":
+                self.failures += 1
+                record("unsupported_prompt_item_id")
+                _LOG.warning("draft_context_rejected code=unsupported_prompt_item_id")
+                return DraftOutcome((), (), self.client.model, PROMPT_VERSION, 0)
             code = str(error) if str(error) in _CONTEXT_CODES else "context_error"
             _LOG.warning("draft_context_rejected code=%s exception=%s", code, type(error).__name__)
             return DraftOutcome((), (), self.client.model, PROMPT_VERSION, 0)

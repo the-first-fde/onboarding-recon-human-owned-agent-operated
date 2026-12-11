@@ -16,6 +16,7 @@ from zoneinfo import ZoneInfo
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, field_validator
 
+from recon.item_ids import ITEM_ID_EXTRACT, is_item_id
 from recon.knowledge import KnowledgeContent, KnowledgeDoc, load_knowledge
 from recon.access import KnowledgePolicyError
 
@@ -228,7 +229,12 @@ def to_knowledge_text(fetch: NotionFetch, entry: AllowEntry) -> str:
         if parser.stack:
             raise ValueError
         body = "".join(parser.parts)
-        ids = tuple(dict.fromkeys(re.findall(r"(?m)^\|\s*(ON-\d+)\s*\|", body))) if entry.kind == "template" else ()
+        if entry.kind == "template":
+            for line in body.splitlines():
+                match = re.match(r"^\|\s*(ON-[^|\s]+)\s*\|", line)
+                if match and not is_item_id(match[1]):
+                    raise ValueError
+        ids = tuple(dict.fromkeys(re.findall(rf"(?m)^\|\s*({ITEM_ID_EXTRACT.pattern})\s*\|", body))) if entry.kind == "template" else ()
         meta = {"id": entry.doc_id, "kind": entry.kind, "title": props.title,
                 "source": f"notion:{entry.doc_id}", "version": props.version,
                 "effective_from": props.effective_from.isoformat(), "item_ids": list(ids),

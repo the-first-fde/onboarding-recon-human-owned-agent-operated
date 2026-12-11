@@ -9,6 +9,7 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
+from recon.item_ids import ITEM_ID_EXTRACT
 from recon.drafter import TITLE_FIELD, VERSION_SUMMARY_FIELD, row_cells, template_rows
 from recon.freshness import (
     DIFF_AMBIGUOUS_REASON, ITEM_METADATA_MISSING_REASON, Impact, ImpactCandidate,
@@ -160,7 +161,7 @@ def _section_body(template, section) -> str | None:
 def section_items(template, section) -> tuple[str, ...]:
     body = _section_body(template, section)
     return tuple(match[1] for line in (body or '').splitlines()
-                 if (match := re.match(r'^\|\s*(ON-\d{2})\s*\|', line))
+                 if (match := re.match(rf'^\|\s*({ITEM_ID_EXTRACT.pattern})\s*\|', line))
                  and match[1] in template.item_ids)
 
 
@@ -280,7 +281,7 @@ def _new_check(proposal, kb, day, template):
         return _result(day, template, status='확인 필요', reason='대상 구역 없음')
     def row_ids(body):
         return [match[1] for line in body.splitlines()
-                if (match := re.match(r'^\|\s*(ON-\d{2})\s*\|', line))]
+                if (match := re.match(rf'^\|\s*({ITEM_ID_EXTRACT.pattern})\s*\|', line))]
     old_ids = set(row_ids(old.body))
     added = [item for item in row_ids(observed) if item not in old_ids]
     matches, unreadable, best = [], False, 0

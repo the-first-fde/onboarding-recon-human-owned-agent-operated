@@ -9,8 +9,10 @@ import yaml
 from pydantic import ValidationError
 
 import recon.knowledge as knowledge
+from eval.item_ids import DATAPACK_ITEM_IDS
+from recon.item_ids import is_item_id
 from recon.knowledge import (
-    ACCESS_SCOPES, ITEM_ID_RANGE, KIND_VALUES, KnowledgeError,
+    ACCESS_SCOPES, KIND_VALUES, KnowledgeError,
     load_knowledge, parse_knowledge_file,
 )
 
@@ -68,7 +70,7 @@ def test_allowed_enums(tmp_path, kind, scope):
     assert doc.kind == kind
     assert doc.access_scope == scope
     assert kind in KIND_VALUES and scope in ACCESS_SCOPES
-    assert set(ITEM_ID_RANGE) == {f"ON-{n:02d}" for n in range(1, 57)}
+    assert all(is_item_id(f"ON-{n:02d}") for n in range(1, 57))
 
 
 @pytest.mark.parametrize("field", [key for key in META if key != "effective_to"])
@@ -86,7 +88,7 @@ def test_required_fields(tmp_path, field):
     ("effective_from", "2026-01-01T00:00:00"), ("effective_from", 0),
     ("effective_from", None), ("effective_to", "2026/02/01"),
     ("effective_to", "2026-01-01"), ("effective_to", "2025-12-31"),
-    ("item_ids", ["ON-57"]), ("item_ids", ["ON-00"]),
+    ("item_ids", ["ON-057"]), ("item_ids", ["ON-00"]),
     ("item_ids", ["ON-1"]), ("item_ids", "ON-01"), ("item_ids", [1]),
 ])
 def test_invalid_metadata(tmp_path, field, value):
@@ -286,7 +288,7 @@ def test_module_has_only_local_parsing_dependencies():
             imports.add(node.module)
     assert imports <= {
         "__future__", "re", "dataclasses", "datetime", "pathlib", "typing", "yaml", "pydantic",
-        "recon.clock", "recon.snapshot", "recon.models", "recon.answer_markers", "recon.access",
+        "recon.clock", "recon.snapshot", "recon.models", "recon.item_ids", "recon.answer_markers", "recon.access",
     }
 
 
@@ -326,7 +328,7 @@ def checklist_knowledge(tmp_path):
     ]:
         write_doc(tmp_path, f"{version}.md", id="onboarding-checklist", kind="template",
                   version=version, effective_from=start, effective_to=end,
-                  item_ids=sorted(set(ITEM_ID_RANGE) - omitted))
+                  item_ids=sorted(DATAPACK_ITEM_IDS - omitted))
     return load_knowledge(tmp_path)
 
 

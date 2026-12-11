@@ -14,6 +14,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Literal
 
+from recon.item_ids import item_id_sort_key
 from recon.clock import KST, kst_date
 from recon.output import (OUT_MISMATCHES, OUT_STATUSES, Bundle, CaseStatus, ItemStatus, Phase, ScoreFile,
                           StatusFile)
@@ -197,7 +198,7 @@ def digest_items(items: list[ItemStatus]) -> list[ItemStatus]:
     """제안(suggestion)이 있는 항목. 불일치 종류 순(07 4절 값 순서) → 틀린 날 많은 순 → 항목 ID."""
     def key(i: ItemStatus):
         first = min((OUT_MISMATCHES.index(m) for m in i.mismatch), default=len(OUT_MISMATCHES))
-        return first, -i.days_wrong, i.item_id
+        return first, -i.days_wrong, item_id_sort_key(i.item_id)
     return sorted((i for i in items if i.suggestions), key=key)
 
 

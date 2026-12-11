@@ -10,6 +10,7 @@ from typing import Literal, get_args
 import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError, ValidationInfo, field_validator
 
+from recon.item_ids import is_item_id
 from recon.answer_markers import has_doc_answer_marker
 from recon.clock import template_version_on, KST, kst_date, aware
 from recon.access import KnowledgePolicyError
@@ -21,7 +22,6 @@ KnowledgeKind = Literal["policy", "procedure", "rule", "template", "history", "g
 AccessScope = Literal["llm_allowed", "code_only"]
 KIND_VALUES = get_args(KnowledgeKind)
 ACCESS_SCOPES = get_args(AccessScope)
-ITEM_ID_RANGE = tuple(f"ON-{number:02d}" for number in range(1, 57))
 CHECKLIST_DOC_ID = "onboarding-checklist"
 DATE_PATTERN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
@@ -124,8 +124,8 @@ class KnowledgeContent(BaseModel):
     @field_validator("item_ids")
     @classmethod
     def _known_items(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        if any(item not in ITEM_ID_RANGE for item in value):
-            raise ValueError("item_ids must be ON-01 through ON-56")
+        if any(not is_item_id(item) for item in value):
+            raise ValueError("item_ids must be ON-01 through ON-9999")
         return value
 
 
@@ -172,6 +172,10 @@ def _split_document(path: Path) -> tuple[dict, str]:
         lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
     except (OSError, UnicodeError):
         raise KnowledgeError(f"{path}: file: cannot read UTF-8 knowledge") from None
+    return _split_document_lines(path, lines)
+
+
+def _split_document_lines(path: Path, lines: list[str]) -> tuple[dict, str]:
     if not lines or lines[0].strip() != "---":
         raise KnowledgeError(f"{path}: front_matter: missing opening delimiter")
     end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
@@ -191,6 +195,23 @@ def parse_knowledge_file(path: Path, *, allow_replay: bool = False,
     """front matter를 검증하고 본문을 보존한다. 오류에 본문을 포함하지 않는다."""
     _check_path(path)
     metadata, body = _split_document(path)
+    return _parse_document(path, metadata, body, allow_replay=allow_replay, observation_times=observation_times)
+
+
+def parse_knowledge_bytes(path: Path, data: bytes, *, allow_replay: bool = False,
+                          observation_times: dict[str, datetime] | None = None) -> KnowledgeDoc:
+    """Parse one immutable UTF-8 byte snapshot with the normal loader validation."""
+    _check_path(path)
+    try:
+        text = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeError:
+        raise KnowledgeError(f"{path}: file: cannot read UTF-8 knowledge") from None
+    metadata, body = _split_document_lines(path, text.splitlines(keepends=True))
+    return _parse_document(path, metadata, body, allow_replay=allow_replay, observation_times=observation_times)
+
+
+def _parse_document(path: Path, metadata: dict, body: str, *, allow_replay: bool,
+                    observation_times: dict[str, datetime] | None) -> KnowledgeDoc:
     unknown = set(metadata) - FRONT_MATTER_FIELDS
     if unknown:
         fields = ", ".join(sorted(str(key) for key in unknown))

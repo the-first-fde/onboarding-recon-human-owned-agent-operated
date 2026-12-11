@@ -74,7 +74,7 @@
 
 | 칸 | 뜻 | 쓰는 곳 |
 |---|---|---|
-| `observed_at` | 시스템이 **그 판**을 처음 관측(수집 · 등록)한 시각. 판마다 한 번 정하고 재생성 · 재수집 · 재색인에서 바꾸지 않는다 | 「기준 시각에 볼 수 있는 판인가」: `observed_at ≤ as_of` |
+| `observed_at` | 시스템이 **그 판**을 처음 관측(수집 · 등록)한 시각. 판마다 한 번 정하고 재생성 · 재수집 · 재색인에서 바꾸지 않는다 | 「기준 시각에 볼 수 있는 판인가」: `observed_precision` 별 판정(`second` 는 `observed_at ≤ as_of`, `day` 는 KST 날짜, `month` 는 같은 달이면 판정 불가). `recon.knowledge.is_observable` · ADR-010 「보완: 관측 판정」 |
 | `effective_from` · `effective_to` | 그 판의 업무상 적용 기간 `[from, to)`. 소급 판은 `effective_from < observed_at` 일 수 있다 | 「그날 적용되는 판인가」: 볼 수 있는 판 중 `effective_from ≤ day < effective_to` |
 
 - 기준 시각에 관측할 수 없던 판은 적용일이 과거여도 그날의 판정 · 검색 · 초안 · 반영 확인 입력에 들어가지 않는다. 비교는 KST 로 맞춘 시각으로 한다.

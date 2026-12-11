@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from recon.item_ids import item_id_sort_key
 from recon.answer_markers import has_doc_answer_marker
 from recon.knowledge import KnowledgeBase, KnowledgeDoc, KnowledgeKind, is_observable
 from recon.mapper import redact
@@ -194,7 +195,7 @@ def rank_documents(docs, query: RetrievalQuery, *, as_of: date, purpose: Purpose
             doc_id=doc.id, kind=doc.kind, title=doc.title, source=doc.source,
             version=doc.version, effective_from=doc.effective_from,
             effective_to=doc.effective_to,
-            matched_item_ids=tuple(sorted(set(doc.item_ids) & set(query.item_ids))),
+            matched_item_ids=tuple(sorted(set(doc.item_ids) & set(query.item_ids), key=item_id_sort_key)),
             score=score, ref=f"kms:{doc.id}@{doc.version}", quote=_quote(doc.body, query.keywords),
         ))
     candidates.sort(key=lambda candidate: (

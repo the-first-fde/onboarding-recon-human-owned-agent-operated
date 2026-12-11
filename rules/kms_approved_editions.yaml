@@ -1,0 +1,33 @@
+# 파일 KMS 승인 판 목록 (E11-02 #18, ADR-010 「보완」, docs/12 12-3).
+# 여기 든 판만 DB 색인에 approved 로 적재된다. 목록 변경은 PR 리뷰로 승인한다. 생성 도구 · import 는 이 파일을 고치지 않는다.
+# content_hash: recon.kms_db.content_hash (식별 · 제목 · 출처 · 판 · 항목 · 정규화 본문).
+# edition_hash: recon.kms_db.edition_hash (doc_id · version · content_hash · 적용 기간 · 관측 4칸).
+# access_scope: 허용 상한 (code_only < llm_allowed). 파일은 같거나 좁아야 한다.
+# 새 판을 더해 이전 판의 effective_to 가 바뀌면 이전 판의 edition_hash 도 같은 PR 에서 고친다.
+# 본문 · 개인정보 · 로컬 절대 경로는 넣지 않는다. 초기 목록: 2026-12-11 데이터팩 파일 KMS 5판.
+editions:
+  - doc_id: ai-security-guide
+    version: "2026-11-18"
+    content_hash: 2343f6bc05afe9dac1b077af31b7ca2b5b2de86aba557bda3d46964262ce6463
+    access_scope: llm_allowed
+    edition_hash: 0c3c1b18c98d8ea8d8e5023df1e3ab08e98c34aef005e913225c6d5003cc8563
+  - doc_id: ga-procedure
+    version: "2026-08-27"
+    content_hash: 213e57e29c19e1f9adc0a760ebffc80a57b2571c51391b7a6f9c0d74393d6e51
+    access_scope: llm_allowed
+    edition_hash: d2a234d336feafceb2ce79124a36817ab8aecbe8bb4ad0880b17c424df6ef4d4
+  - doc_id: onboarding-checklist
+    version: "v3"
+    content_hash: 756c969b0434b84e70dc9bebc8a3e4f741175e9b1fd8def8bc88af4f2a9ae275
+    access_scope: llm_allowed
+    edition_hash: 8e4920e56392ef977c694d70aba68bb2160c6d5e0275a1065194476e0fe3d837
+  - doc_id: onboarding-checklist
+    version: "v3.1"
+    content_hash: fdfce971a0a90731c3d68d96d171799f6bdc3d764a378bbcbacfeee7942a52ef
+    access_scope: llm_allowed
+    edition_hash: 96d5bcb0a580bbe66af3e0e8a7f512deff8e1dd79a955be7cd9ca8603960ed21
+  - doc_id: onboarding-checklist
+    version: "v3.2"
+    content_hash: cec58853eb32718a0887bfeac680b7bd16192ae7a8901f903d100d8356424e33
+    access_scope: llm_allowed
+    edition_hash: 1fa39838a3c4fec2fb27b881adda26df02b04dfa0e23471b06631bb222f1cd46

@@ -13,7 +13,8 @@ import yaml
 
 from eval import mapper_eval as ev
 from recon import context
-from recon.knowledge import CHECKLIST_DOC_ID, ITEM_ID_RANGE, KnowledgeBase, KnowledgeDoc
+from eval.item_ids import DATAPACK_ITEM_IDS
+from recon.knowledge import CHECKLIST_DOC_ID, KnowledgeBase, KnowledgeDoc
 from recon.mapper import Mapper, should_map
 from recon.models import Event
 
@@ -36,7 +37,7 @@ def template_kb():
     """기존 검증용 합성 양식: 모든 테스트 항목이 활성인 첫 판."""
     return KnowledgeBase((KnowledgeDoc(observed_at="2000-01-01T00:00:00+09:00",
         id=CHECKLIST_DOC_ID, kind="template", title="합성 양식", source="synthetic:template",
-        version="v3", effective_from="2026-08-01", item_ids=ITEM_ID_RANGE,
+        version="v3", effective_from="2026-08-01", item_ids=tuple(sorted(DATAPACK_ITEM_IDS)),
         access_scope="code_only", body="합성 양식 항목 목록", path=Path("synthetic-template.md"), observed_basis='manifest', observed_precision='second', observed_kind='observed'),))
 
 

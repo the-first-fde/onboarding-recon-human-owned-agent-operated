@@ -22,6 +22,7 @@ from typing import Sequence
 
 import yaml
 
+from recon.item_ids import item_id_sort_key
 from recon.access import FailClosedError, GuardedClient, ModelInputBlocked
 from recon.collectors import MockCollector
 from recon import notion_normalize
@@ -750,7 +751,7 @@ def _validated_response(raw, source, template) -> dict:
                   for item in envelope.drafts)
     return {"schema": not any(reason == "item_schema" for _, reason in rejected),
             "count": len(drafts), "operations": sorted({item.op for item in drafts}),
-            "items": sorted({item.item_id for item in drafts if item.item_id in allowed}),
+            "items": sorted({item.item_id for item in drafts if item.item_id in allowed}, key=item_id_sort_key),
             "unknown_item": unknown, "checks": sorted({item.check.method for item in drafts}),
             "target": _digest(template.id), "validated": validated,
             # Deliberately retain 1-based candidate positions for matching a

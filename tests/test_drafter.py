@@ -788,3 +788,55 @@ def test_schema_failure_then_empty_records_empty(kb):
     drafter.draft(source, kb.get('onboarding-checklist')[0], as_of=synthetic_cutoff(date(2026,2,10)))
     assert drafter.attempt_status(source.id, source.version, mark) == 'empty'
     assert drafter.rejected_only == 0
+
+
+def test_v5_prompt_and_cache_key_match_previous_contract(kb):
+    import hashlib
+    source = kb.get('sample-policy')[0]
+    template = kb.get('onboarding-checklist')[0]
+    system, user = build_draft_context(source, template, as_of=date(2026, 2, 10))
+    schema_text = system.split('[S3: Output Schema]\n', 1)[1]
+    assert len(schema_text) == 1808
+    assert hashlib.sha256(schema_text.encode('utf-8')).hexdigest() == 'f2965d55c78959b576becf4c0111c64212f79413d05fca3f323d408c7f6689b3'
+    assert hashlib.sha256(system.encode('utf-8')).hexdigest() == '490ccc9e4aee05db0f661528950262d794f7b1513adbcc64dd7538a0f080d5e4'
+    payload = json.dumps(['synthetic-model', 'draft_change.v5', system, user], ensure_ascii=False)
+    assert hashlib.sha256(payload.encode('utf-8')).hexdigest() == 'b7caf60429c38273f657f1e138d868857528a26c091afe8800abc3be668c116f'
+
+
+@pytest.mark.parametrize('where', ['row', 'section', 'source'])
+def test_v5_unsupported_item_defers_without_call(kb, caplog, where):
+    source = kb.get('sample-policy')[0]
+    template = kb.get('onboarding-checklist')[0]
+    if where == 'row':
+        template = template.model_copy(update={'item_ids': ('ON-01', 'ON-100'),
+                                                'body': template.body + '| ON-100 | Synthetic | HR |\n'})
+    elif where == 'section':
+        template = template.model_copy(update={'body': template.body.replace('Synthetic section', 'Synthetic ON-100 section')})
+    else:
+        source = source.model_copy(update={'body': source.body + ' Candidate ON-100'})
+    client = FakeClient()
+    drafter = Drafter(client)
+    mark = drafter.attempt_mark()
+    result = drafter.draft(source, template, as_of=date(2026, 2, 10))
+    assert result.drafts == () and result.attempts == 0
+    assert client.calls == [] and drafter.failures == 1
+    assert drafter.attempt_status(source.id, source.version, mark) == 'unsupported_prompt_item_id'
+    assert 'unsupported_prompt_item_id' in caplog.text
+    from eval.replay import _run_summary
+    summary = _run_summary(date(2026, 8, 10), date(2026, 11, 23), '18:00',
+                           'pipeline', None, drafter, 'cached', [])
+    assert 'draft_failed' in summary.limits
+
+
+def test_v5_on57_draft_still_works(kb):
+    source = kb.get('sample-policy')[0]
+    template = kb.get('onboarding-checklist')[0]
+    template = template.model_copy(update={'item_ids': ('ON-57',), 'body': template.body.replace('ON-01', 'ON-57')})
+    client = FakeClient(json.dumps({'drafts': [draft(item_id='ON-57', check=check(item_id='ON-57'))]}))
+    outcome = Drafter(client).draft(source, template, as_of=date(2026, 2, 10))
+    assert len(client.calls) == 1 and outcome.drafts[0].item_id == 'ON-57'
+
+
+def test_v5_prompt_does_not_narrow_runtime_response_schema():
+    result = DraftResult(drafts=[draft(item_id='ON-100', check=check(item_id='ON-100'))])
+    assert result.drafts[0].check.item_id == 'ON-100'

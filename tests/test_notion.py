@@ -1272,3 +1272,11 @@ def test_real_sdk_options_only(monkeypatch):
     assert isinstance(options, sdk.ClaudeAgentOptions)
     assert set(disallowed) <= set(options.disallowed_tools)
     assert not {QUERY, FETCH} & set(options.disallowed_tools)
+
+
+@pytest.mark.parametrize('invalid_id', ['ON-00', 'ON-057', 'ON-10000'])
+def test_review_v12_invalid_on_table_row_fails_closed(invalid_id):
+    body = f"판 v1\n## 4. 체크리스트\n### 준비\n| ID | 항목 |\n| --- | --- |\n| {invalid_id} | 합성 |\n## 5. 끝\n"
+    with pytest.raises(NotionReadError) as caught:
+        to_knowledge_text(NotionFetch.from_response(raw(body), ENTRY.doc_id), ENTRY)
+    assert caught.value.code == 'invalid_knowledge'

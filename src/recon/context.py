@@ -8,8 +8,9 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from recon.item_ids import is_item_id, item_id_sort_key
 from recon.answer_markers import has_event_answer_marker
-from recon.knowledge import ITEM_ID_RANGE, KnowledgeBase
+from recon.knowledge import KnowledgeBase
 from recon.mapper import redact
 from recon.models import Case, Event
 from recon.retriever import QUOTE_MAX, RetrievalQuery, retrieve
@@ -188,8 +189,8 @@ def build_context(
         raise ContextError("current event is outside allowed case names")
     ids = [candidate.item_id for candidate in candidates]
     if (not 1 <= len(ids) <= MAX_CANDIDATES or len(ids) != len(set(ids))
-            or any(id_ not in ITEM_ID_RANGE for id_ in ids)):
-        raise ContextError("candidates must contain 1..15 unique ON-01..56 items")
+            or any(not is_item_id(id_) for id_ in ids)):
+        raise ContextError("candidates must contain 1..15 unique ON-01..9999 items")
     if not isinstance(output_model, type) or not issubclass(output_model, BaseModel):
         raise ContextError("output_model must be a Pydantic model")
 
@@ -207,7 +208,7 @@ def build_context(
         _slot("S2", _dump({
             "cases": sorted({redact(case.name) for case in cases}),
             "items": [_redact_fields(candidate.model_dump()) for candidate in sorted(
-                candidates, key=lambda candidate: candidate.item_id)],
+                candidates, key=lambda candidate: item_id_sort_key(candidate.item_id))],
         })),
         knowledge, prior,
         _slot("S5", _dump(current), (event.ref,)),

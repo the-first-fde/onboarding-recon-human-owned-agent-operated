@@ -12,6 +12,7 @@ onboarding-recon-human-owned-agent-operated/
 ├─ .github/workflows/         CI (E15-07). push(main) · PR 마다 pytest(3 OS) · 계약 · 개인정보 검사 · 커버리지 → SonarCloud. 시크릿은 SONAR_TOKEN 하나, 외부 LLM · Notion 호출 없음
 ├─ sonar-project.properties   SonarCloud CI 분석 설정 (E15-07)
 ├─ compose.yaml               로컬 PostgreSQL + pgvector 컨테이너 하나 (E11-01, ADR-010). 루프백 포트만. 실행 · 복구는 docs/12_local_db.md
+├─ alembic.ini · migrations/  DB 스키마 마이그레이션 (E11-02, Alembic). 리비전은 migrations/versions/. 버전 표는 recon.alembic_version. 실행 · 복구는 docs/12_local_db.md
 ├─ .env.example               DB 접속 설정 예시 (개발 전용 자리표시). 실제 값은 .env (커밋 금지)
 ├─ backups/                   로컬 DB 백업 전용 (Git 제외 · 커밋 금지, .gitignore · pii_scan 이 막는다). 이름 규칙은 docs/12_local_db.md 5절
 ├─ .streamlit/                뷰어 설정. Deploy 버튼 · 사용 통계 끔 (ADR-005)
@@ -19,8 +20,8 @@ onboarding-recon-human-owned-agent-operated/
 │  ├─ decisions/              ADR. 한 번 결정하면 고치지 않고 새 ADR로 뒤집는다
 │  └─ samples/                계약 예시 파일 (작은 JSON). 실행 결과는 넣지 않는다. freshness/<날짜>/ 는 scripts/build_freshness_samples.py 로 만든다
 ├─ conventions/               팀 작업 규칙 (이 문서 포함)
-├─ rules/                     판정 엔진의 입력 규칙 (YAML). sources.yaml = 수집 허용 목록(채널 × kind, E10-01, docs/04 S4)
-├─ prompts/                   LLM 프롬프트. 파일 하나 = 프롬프트 한 버전
+├─ rules/                     판정 엔진의 입력 규칙 (YAML). sources.yaml = 수집 허용 목록(채널 × kind, E10-01, docs/04 S4). kms_approved_editions.yaml = DB 색인에 승인 판으로 넣을 파일 KMS 판 목록(doc_id · version · content_hash, PR 리뷰로 승인, E11-02, docs/12 12-3)
+├─ prompts/                   LLM 프롬프트. 파일 하나 = 프롬프트 한 버전. 출력 스키마를 프롬프트에 넣는 판은 그 판에 고정한 스키마를 `{목적}.v{N}.schema.json` 으로 함께 둔다 (출력 모델이 바뀌어도 프롬프트 · 캐시 키가 바뀌지 않게, ADR-012)
 ├─ src/recon/                 에이전트 코드 (패키지)
 ├─ schemas/                   출력 계약 JSON Schema. 생성물 (scripts/export_schemas.py), 직접 고치지 않음
 ├─ ui/                        로컬 리플레이 뷰어 (E7). out/ JSON을 읽기만 한다 (ADR-005)

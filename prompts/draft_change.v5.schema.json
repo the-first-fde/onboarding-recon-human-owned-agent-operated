@@ -1,0 +1,178 @@
+{
+  "$defs": {
+    "DraftItem": {
+      "additionalProperties": false,
+      "properties": {
+        "item_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Item Id"
+        },
+        "section": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Section"
+        },
+        "op": {
+          "enum": [
+            "modify",
+            "add",
+            "remove"
+          ],
+          "title": "Op",
+          "type": "string"
+        },
+        "proposed": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Proposed"
+        },
+        "check": {
+          "$ref": "#/$defs/ReflectionCheck"
+        },
+        "quote": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Quote"
+        }
+      },
+      "required": [
+        "item_id",
+        "section",
+        "op",
+        "proposed",
+        "check",
+        "quote"
+      ],
+      "title": "DraftItem",
+      "type": "object"
+    },
+    "ReflectionCheck": {
+      "additionalProperties": false,
+      "description": "반영 확인 기준 (ADR-006 4 · 07 9절). 문자열은 normalize_text 뒤에 비교한다.",
+      "properties": {
+        "method": {
+          "enum": [
+            "item_presence",
+            "new_item",
+            "field_values",
+            "field_contains",
+            "template_version",
+            "text"
+          ],
+          "title": "Method",
+          "type": "string"
+        },
+        "item_id": {
+          "anyOf": [
+            {
+              "pattern": "^ON-\\d{2}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Item Id"
+        },
+        "expect_present": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Expect Present"
+        },
+        "keywords": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Keywords",
+          "type": "array"
+        },
+        "fields": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Fields",
+          "type": "object"
+        },
+        "version": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Version"
+        },
+        "text": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Text"
+        }
+      },
+      "required": [
+        "method",
+        "item_id",
+        "expect_present",
+        "keywords",
+        "fields",
+        "version",
+        "text"
+      ],
+      "title": "ReflectionCheck",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "drafts": {
+      "items": {
+        "$ref": "#/$defs/DraftItem"
+      },
+      "title": "Drafts",
+      "type": "array"
+    }
+  },
+  "required": [
+    "drafts"
+  ],
+  "title": "DraftResult",
+  "type": "object"
+}
