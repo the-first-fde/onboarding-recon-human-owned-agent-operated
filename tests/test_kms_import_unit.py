@@ -82,8 +82,8 @@ def test_no_trigger_bypass_in_application_code():
 
 @pytest.fixture
 def runtime_cli_environment(monkeypatch):
-    for key in ('POSTGRES_PASSWORD', 'RECON_DB_ADMIN_URL', 'RECON_DB_MIGRATION_URL', 'RECON_DB_MIGRATION_PASSWORD'):
-        monkeypatch.delenv(key, raising=False)
+    from conftest import clear_db_credentials
+    clear_db_credentials(monkeypatch)
 
 
 def test_cli_error_does_not_echo_secrets(capsys, runtime_cli_environment):

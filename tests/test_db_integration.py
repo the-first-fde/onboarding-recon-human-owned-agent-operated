@@ -21,9 +21,9 @@ def settings():
 
 
 def run_migration(action, config, revision):
+    from conftest import clear_db_credentials
     with pytest.MonkeyPatch.context() as patch:
-        patch.delenv('POSTGRES_PASSWORD', raising=False)
-        patch.delenv('RECON_DB_ADMIN_URL', raising=False)
+        clear_db_credentials(patch, migration=True)
         action(config, revision)
 
 

@@ -14,13 +14,82 @@ DB_KEYS = ('POSTGRES_PASSWORD', 'RECON_DB_ADMIN_URL', 'RECON_DB_MIGRATION_URL',
            'RECON_DB_APP_ROLE', 'PGPASSWORD', 'PGHOST', 'PGFUTURE')
 
 
+@pytest.fixture(autouse=True)
+def isolated_credentials(monkeypatch):
+    from conftest import clear_db_credentials
+    clear_db_credentials(monkeypatch)
+
+
+@pytest.mark.parametrize('migration', [False, True])
+def test_test_environment_cleanup_preserves_migration_credentials_when_needed(monkeypatch, migration):
+    from conftest import clear_db_credentials
+
+    keys = ('POSTGRES_PASSWORD', 'RECON_DB_ADMIN_URL', 'PGPASSWORD', 'PGPASSFILE',
+            'RECON_DB_MIGRATION_URL', 'RECON_DB_MIGRATION_PASSWORD')
+    for key in keys:
+        monkeypatch.setenv(key.swapcase(), 'synthetic-marker')
+    clear_db_credentials(monkeypatch, migration=migration)
+    remaining = {key.upper() for key in os.environ}
+    assert not remaining.intersection(keys[:4])
+    assert remaining.intersection(keys[4:]) == (set(keys[4:]) if migration else set())
+
+
+@pytest.mark.parametrize('kind', ['outside', 'wrong_name', 'directory', 'symlink', 'symlink_parent', 'symlink_loop'])
+def test_launcher_rejects_unsafe_env_file(tmp_path, symlink_or_skip, kind):
+    work = tmp_path / 'work'
+    work.mkdir()
+    good = work / '.env.runtime'
+    good.write_text('RECON_DATABASE_URL=secret-marker\n', encoding='utf-8', newline='\n')
+    if kind == 'outside':
+        path = tmp_path / '.env.outside'
+        path.write_text('RECON_DATABASE_URL=secret-marker\n', encoding='utf-8', newline='\n')
+    elif kind == 'wrong_name':
+        path = work / 'runtime'
+        path.write_text('RECON_DATABASE_URL=secret-marker\n', encoding='utf-8', newline='\n')
+    elif kind == 'directory':
+        path = work / '.env.directory'
+        path.mkdir()
+    elif kind == 'symlink':
+        path = work / '.env.link'
+        symlink_or_skip(path, good)
+    elif kind == 'symlink_loop':
+        path = work / '.env.loop'
+        symlink_or_skip(path, path)
+    else:
+        directory = work / 'directory'
+        directory.mkdir()
+        (directory / '.env.runtime').write_text('RECON_DATABASE_URL=secret-marker\n', encoding='utf-8', newline='\n')
+        link = work / 'link'
+        symlink_or_skip(link, directory, target_is_directory=True)
+        path = link / '.env.runtime'
+    result = subprocess.run(
+        [sys.executable, str(LAUNCHER), 'runtime', '--env-file', str(path), '--',
+         sys.executable, '-c', 'print("unexpected launch")'],
+        capture_output=True, text=True, encoding='utf-8', cwd=work)
+    assert result.returncode == 2
+    assert result.stdout == ''
+    assert result.stderr.strip() == 'Invalid database environment file'
+
+
+def test_launcher_accepts_nested_env_file(tmp_path):
+    directory = tmp_path / 'nested'
+    directory.mkdir()
+    (directory / '.env.runtime').write_text('RECON_DATABASE_URL=runtime-marker\n', encoding='utf-8', newline='\n')
+    result = subprocess.run(
+        [sys.executable, str(LAUNCHER), 'runtime', '--env-file', str(Path('nested') / '.env.runtime'), '--',
+         sys.executable, '-c', 'import os; print(os.environ["RECON_DATABASE_URL"])'],
+        capture_output=True, text=True, encoding='utf-8', cwd=tmp_path)
+    assert result.returncode == 0
+    assert result.stdout.strip() == 'runtime-marker'
+
+
 @pytest.mark.parametrize(('role', 'entries'), [
     ('runtime', {'RECON_DATABASE_URL': 'runtime=a#b'}),
     ('migration', {'RECON_DB_MIGRATION_URL': 'migration-marker', 'RECON_DB_APP_ROLE': 'test-role'}),
     ('admin', {'POSTGRES_PASSWORD': 'admin-marker', 'RECON_DB_PORT': '55433', 'RECON_DB_TESTS': '0'}),
 ])
 def test_launcher_isolates_child_environment(tmp_path, role, entries):
-    path = tmp_path / 'role file'
+    path = tmp_path / '.env.role file'
     path.write_text('# example\n\n' + ''.join(f'{key}={value}\n' for key, value in entries.items()),
                     encoding='utf-8', newline='\n')
     code = ('import json, os, sys; '
@@ -30,7 +99,7 @@ def test_launcher_isolates_child_environment(tmp_path, role, entries):
     result = subprocess.run(
         [sys.executable, str(LAUNCHER), role, '--env-file', str(path), '--', sys.executable,
          '-c', code, json.dumps([*DB_KEYS, *entries, 'KEEP_ME'])],
-        capture_output=True, text=True, encoding='utf-8', env=parent, cwd=ROOT)
+        capture_output=True, text=True, encoding='utf-8', env=parent, cwd=tmp_path)
     assert result.returncode == 7, result.stderr
     assert json.loads(result.stdout) == {**entries, 'KEEP_ME': 'safe'}
 
@@ -42,12 +111,12 @@ def test_launcher_isolates_child_environment(tmp_path, role, entries):
     'export RECON_DATABASE_URL=secret-marker\n',
 ])
 def test_launcher_rejects_invalid_role_file_without_leaking_values(tmp_path, content):
-    path = tmp_path / 'runtime'
+    path = tmp_path / '.env.runtime'
     path.write_text(content, encoding='utf-8', newline='\n')
     result = subprocess.run(
         [sys.executable, str(LAUNCHER), 'runtime', '--env-file', str(path), '--',
          sys.executable, '-c', 'print("unexpected launch")'],
-        capture_output=True, text=True, encoding='utf-8', cwd=ROOT)
+        capture_output=True, text=True, encoding='utf-8', cwd=tmp_path)
     assert result.returncode == 2
     assert result.stdout == ''
     assert result.stderr.strip() == 'Invalid database environment file'
@@ -135,14 +204,14 @@ def test_runtime_entry_points_reject_migration_key_variants(monkeypatch, capsys,
 def test_launcher_removes_credential_key_variants(tmp_path, key):
     if os.name == 'nt' and key != key.upper():
         pytest.skip('Windows normalizes environment keys to uppercase')
-    path = tmp_path / 'runtime'
+    path = tmp_path / '.env.runtime'
     path.write_text('RECON_DATABASE_URL=runtime-marker\n', encoding='utf-8', newline='\n')
     parent = dict(os.environ)
     parent[key] = 'credential-marker'
     code = 'import json, os; print(json.dumps(dict(os.environ)))'
     result = subprocess.run(
         [sys.executable, str(LAUNCHER), 'runtime', '--env-file', str(path), '--', sys.executable, '-c', code],
-        capture_output=True, text=True, encoding='utf-8', env=parent, cwd=ROOT)
+        capture_output=True, text=True, encoding='utf-8', env=parent, cwd=tmp_path)
     assert result.returncode == 0
     child = json.loads(result.stdout)
     assert key.upper() not in {name.upper() for name in child}

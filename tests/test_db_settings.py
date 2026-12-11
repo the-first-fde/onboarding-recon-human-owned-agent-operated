@@ -41,6 +41,8 @@ def test_bootstrap_role_configuration():
 
 
 def test_alembic_uses_only_migration_settings(monkeypatch):
+    from conftest import clear_db_credentials
+    clear_db_credentials(monkeypatch, migration=True)
     import runpy
     from types import SimpleNamespace
     import alembic
@@ -199,9 +201,11 @@ def test_check_cli_hides_secret_on_connection_failure():
     pytest.importorskip('sqlalchemy')
     pytest.importorskip('psycopg')
     env = dict(os.environ, RECON_DATABASE_URL='postgresql+psycopg://user:unique-secret@127.0.0.1:1/recon')
-    for key in ('PGHOST', 'PGHOSTADDR', 'PGSERVICE', 'PGSERVICEFILE', 'PGOPTIONS',
-                'POSTGRES_PASSWORD', 'RECON_DB_ADMIN_URL', 'RECON_DB_MIGRATION_URL', 'RECON_DB_MIGRATION_PASSWORD'):
-        env.pop(key, None)
+    for key in list(env):
+        if key.upper() in {'PGHOST', 'PGHOSTADDR', 'PGSERVICE', 'PGSERVICEFILE', 'PGOPTIONS',
+                           'PGPASSWORD', 'PGPASSFILE', 'POSTGRES_PASSWORD', 'RECON_DB_ADMIN_URL',
+                           'RECON_DB_MIGRATION_URL', 'RECON_DB_MIGRATION_PASSWORD'}:
+            env.pop(key)
     result = subprocess.run([sys.executable, str(Path('scripts') / 'db_env.py'), 'check'], capture_output=True, text=True, encoding='utf-8', env=env, cwd=ROOT)
     assert result.returncode == 4
     assert 'unique-secret' not in result.stdout + result.stderr

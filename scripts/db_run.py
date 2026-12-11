@@ -20,6 +20,18 @@ CREDENTIAL_KEYS = ROLE_KEYS["admin"] - {"POSTGRES_USER", "POSTGRES_DB", "RECON_D
 
 
 def _read_role_file(path: Path, allowed: frozenset[str]) -> dict[str, str]:
+    root = Path.cwd().resolve()
+    candidate = path if path.is_absolute() else root / path
+    if not path.name.startswith('.env') or not candidate.resolve().is_relative_to(root):
+        raise ValueError
+    relative = candidate.relative_to(root)
+    current = root
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink() or (hasattr(current, 'is_junction') and current.is_junction()):
+            raise ValueError
+    if not candidate.is_file():
+        raise ValueError
     entries = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
@@ -48,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("A command after -- is required")
     try:
         entries = _read_role_file(options.env_file or Path(ROLE_FILES[options.role]), ROLE_KEYS[options.role])
-    except (OSError, ValueError):
+    except (OSError, ValueError, RuntimeError):
         print("Invalid database environment file", file=sys.stderr)
         return 2
 
