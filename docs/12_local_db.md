@@ -260,7 +260,12 @@ docker compose up -d --wait && python scripts/db_env.py bootstrap && python scri
 **#18 이 넘기는 계약 (2026-12-11)** — 상세는 12절
 
 - **#21 (임베딩 · 청크)**: 다음을 모두 만족할 때만 본문을 읽어 청크를 만들고 임베딩을 부른다. ① `access_sync_state.status = 'verified'` (행이 없거나 `syncing` · `failed` 면 청크 생성 · 임베딩 호출 금지) ② `knowledge_doc.approval_status = 'approved'` ③ `access_current` 행이 있고 `llm_allowed`. import 가 실패하면 기존 `knowledge_doc` · `access_current` 행이 남아 있을 수 있으므로 ① 을 빼면 안 된다. `knowledge_pending` · `withdrawn` · `code_only` 판은 임베딩하지 않는다. 권한이 낮아지거나 빠지면 기존 임베딩도 검색에서 빠져야 한다(권한은 색인 판에 고정하지 않음, ADR-010 결정 9). #21 테스트 조건: 권한 행이 남아 있어도 상태가 `verified` 가 아니면 외부 임베딩 호출이 0회
+  - ① 만으로는 부족한 경우가 있다. `syncing` 기록 자체가 실패한 import 뒤에는 이전 `verified` 가 남는다(12-2 「실패한 import 뒤 운영 보호」). 임베딩 작업은 직전 import 의 정상 완료(종료 코드 0, `imported` · `unchanged`)를 확인한 뒤에만 시작하고, 운영 멈춤 중에는 시작하지 않는다
+  - 추가 테스트 조건: 상태 기록에 실패한 import 를 흉내 내어 `verified` 와 `llm_allowed` 를 남긴 경우에도, 그 import 가 실패로 끝났으면 외부 임베딩 호출과 본문 읽기가 0회
 - **#24 (DB 검색)**: 12-3 의 순서(① `access_sync_state` verified ② `access_current` inner join ③ 정밀도별 관측 정책 판정 ④ 판정용 적용 기간)와 관측 판정 계약. `access_sync_state` 확인 없이 검색하면 거부되는지 테스트한다
+  - 단순 `observed_at <= as_of` 를 SQL 선행 필터로 쓰지 않는다(ADR-010 「보완: 관측 판정」). 테스트 조건: `day` 정밀도의 KST 같은 날 판이 결과에 나온다. `month` 정밀도에서 기준 시점과 관측 달이 같으면 `ObservationAmbiguous` 로 멈춘다. 결과가 `recon.knowledge.is_observable` 과 같다
+  - 검색 경로에 운영 멈춤 수단을 둔다. 실패한 import 뒤에는 정상 import 가 끝날 때까지, 상태가 `verified` 여도 검색 · Context Builder 입력 · 본문 읽기를 하지 않는다. 테스트 조건: 이 상태에서 검색 결과와 Context Builder 입력이 0건
+- **#68 (역할 분리)**: 실패한 import 뒤의 운영 절차를 역할 구성에 맞춰 정한다. 관리 역할이 `access_sync_state` 를 `failed` 로 바꿔 DB 쪽에서도 막는 절차와 그 권한 범위를 정한다. 실행 역할이 상태 표에 쓸 수 있는 범위도 정한다. import 실패(종료 코드 0 아님 · 출력 없는 종료)를 운영자가 알아채는 확인 방법(`kms_consistency.py` 의 `checked_at` 비교 포함)도 docs/12 에 둔다
 - **#27 (사람 승인)**: `pending` · `rejected` · `revoked` 와 그 승인 출처를 쓴다. import 는 이 값들을 바꾸지 않고 `approved` ↔ `withdrawn` 만 바꾼다. 파일 KMS 판의 승인 근거는 승인 목록(PR 리뷰)이며, #27 이 다른 출처를 더하면 출처 종류 CHECK 와 이 계약을 함께 고친다
 
 **공통**: 통합 테스트는 `RECON_DB_TESTS=1` 과 테스트 DB 이름 검사(`recon_test` · `recon_test_*`)를 재사용한다.
@@ -316,6 +321,25 @@ python scripts/kms_consistency.py                          # 표별 행 수 · d
 
 Phase B 가 실패해 롤백돼도 Phase A 에서 막은 권한은 되살아나지 않는다. 실패하면(입력 변경 포함) `access_sync_state` 를 `failed` 로 바꾼다. 프로세스가 죽거나 연결이 끊겨 `failed` 를 쓰지 못해도 `syncing` 이 남으므로 검색은 막힌 채다. `verified` 는 정상 import 가 끝나야만 돌아온다. 재구성 함수도 `verified` 가 아니면 권한을 돌려주지 않는다. import 가 바꾸는 승인 상태는 `approved` ↔ `withdrawn` 뿐이고(승인 목록 · 규칙 파일 기준), `approved` 가 아닌 판에는 권한을 주지 않는다(`pending` · `rejected` · `revoked` 와 사람 승인 · 재승인은 #27). 파일 위치만 바뀐 판(`kms_path`)은 같은 판으로 보고 위치와 이력만 갱신한다.
 
+**실패한 import 뒤 운영 보호 (PR #69 리뷰 R12)**
+
+`syncing` 이 검색을 막는 것은 상태 기록이 성공했을 때뿐이다. 다음 경우에는 이전 `verified` 와 `access_current`(`llm_allowed` 포함)가 그대로 남는다.
+
+- 잠금을 얻은 뒤 `syncing` 기록 자체가 실패한 경우(DB 연결 끊김 등)
+- `syncing` 을 쓰기 전에 끝난 경우(설정 · 인증 · 연결 · 스키마 오류, 강제 종료)
+
+이때 DB 의 권한 행은 바뀌지 않았어도, 파일 KMS 에서는 이미 권한이 철회 · 하향됐을 수 있다. 그래서 **실패한 import 뒤에는 `verified` 상태만으로 권한이 유효하다고 볼 수 없다.** 운영 계약은 다음과 같다(이번 PR 에는 소비자가 없어 문서 계약으로 둔다).
+
+1. **감지.** import 를 돌린 쪽(운영자 · 작업 실행기)은 종료 코드와 출력으로 결과를 판정한다.
+   - 정상 완료는 종료 코드 0 과 `imported` · `unchanged` 한 줄이 함께 있을 때뿐이다
+   - 종료 코드가 0 이 아니거나 출력 없이 끝나면(신호로 종료 · 강제 종료) 실패로 본다. 실패 코드는 12-2 표와 `db_env.py` 종료 코드 중 무엇이든 해당한다
+   - 상태 기록 실패는 `kms_consistency.py` 로도 확인할 수 있다. 실패한 실행을 시작한 시각보다 `access_sync_state.checked_at` 이 이르면, 남아 있는 `verified` 는 그 실행 전의 값이다
+2. **멈춤.** 실패를 감지하면 정상 import 가 끝날 때까지 그 DB 를 쓰는 다음 작업을 멈춘다. 상태 값이 `verified` 로 보여도 멈춘다.
+   - 검색(#24)과 Context Builder 입력
+   - 지식 본문 읽기(청크 생성 포함)
+   - 외부 임베딩 호출(#21)
+3. **복구.** 원인을 고치고 import 를 다시 돌려 1 의 정상 완료를 확인한 뒤에만 멈춤을 푼다. 실패 원인을 고칠 수 없으면 관리 역할이 `access_sync_state` 를 `failed` 로 바꿔 DB 쪽에서도 막는다(절차는 #68)
+
 ### 12-3. #24 검색 · #27 승인이 지킬 계약
 
 - **#24 검색**은 다음 순서를 지킨다. ① `access_sync_state.status = 'verified'` 가 아니면 검색하지 않는다(fail-closed) ② `access_current` 와 inner join 한다. 행이 없는 판은 결과에 넣지 않는다 ③ 관측 정책 검증과 정밀도별 관측 가능 여부 판정(아래 「#24 관측 판정 계약」, #17 · #56 · #57 과 같은 규칙). 단순 시각 비교 `observed_at <= as_of` 를 SQL 선행 필터로 써서 정책을 대신하거나, 정책 판정 전에 후보를 지우지 않는다(`day` 정밀도의 같은 날 판이 빠지거나 `month` 정밀도의 `ObservationAmbiguous` 가 묻힌다) ④ 판정용 질의에서만 `effective_from/to` 를 적용한다. 색인 판 구성(`index_version_doc`)에는 승인되지 않은 판도 들어 있으므로, 구성원이라는 사실만으로 검색 대상으로 보지 않는다. `llm_allowed` 가 아닌 판은 LLM 입력에 넣지 않는다
@@ -323,7 +347,7 @@ Phase B 가 실패해 롤백돼도 Phase A 에서 막은 권한은 되살아나�
   - `observed_kind='replay_assumption'` 판은 호출자가 명시적으로 허용할 때만 쓴다(`allow_replay`, 기본 거부 `replay_assumption_not_allowed`). `observed` 판은 `observed_precision='second'` 만 유효하다
   - 정밀도별 판정: `second` 는 `observed_at <= as_of`, `day` 는 KST 날짜 비교(`kst_date(observed_at) <= kst_date(as_of)`), `month` 는 KST 기준 기준 시점의 달이 관측 달과 같으면 **판정 불가 `ObservationAmbiguous`(fail-closed)**, 기준 시점이 관측 달보다 앞이면 안 보임, 뒤면 보임(`recon.knowledge` 의 판정 함수와 같음). 날짜만 있는 기준 시점은 KST 그날 0시로 본다. 날짜 경계는 `recon.clock.kst_date` · `daily_cutoff` 를 쓴다
   - 미관측 후속 판에 의한 `effective_to` 노출 방지: 아직 관측되지 않은 다음 판의 시작일로 끝난 `effective_to` 는 숨기고, 관측된 다음 판의 시작일(없으면 열림)로 되돌린다(`KnowledgeBase.observable` 과 같은 결과)
-  - 권한은 과거 시점이어도 현재 값(`access_current`)을 쓰고, `access_sync_state` 가 `verified` 가 아니면 쓰지 않는다
+  - 권한은 과거 시점이어도 현재 값(`access_current`)을 쓰고, `access_sync_state` 가 `verified` 가 아니면 쓰지 않는다. `verified` 여도 실패한 import 뒤 운영 멈춤 중이면 쓰지 않는다(12-2 「실패한 import 뒤 운영 보호」)
 - #24 는 ① 을 빼먹으면 권한 확인에 실패한 상태에서도 `access_current` 를 쓰게 된다. 이 확인이 없으면 검색이 거부되는지를 #24 의 테스트로 둔다 (이번 PR 에는 `access_sync_state` 를 읽는 소비자가 없다)
 - 과거 시점을 재구성해도 권한은 **항상 현재 값**을 쓴다(`recon.kms_db.reconstruct_at`). `as_of` 는 시간대가 있는 시각만 받고, `recorded_at <= as_of` 인 이력을 `(recorded_at, history_id)` 순으로 적용한다. 첫 기록 전 시점은 「기록 없음」이다. DB 기록 시각 이전 상태를 추정하지 않는다. `recorded_at` 은 그 import 트랜잭션의 **시작 시각**이라, import 가 도는 동안의 시각으로 재구성하면 커밋 뒤에 결과가 달라질 수 있다. 결과가 고정되는 것은 현재 활성 판의 `activated_at` 이전 시각뿐이다
 - **승인 근거 (2026-12-11 결정, PR #69 리뷰 R3 · R4)**
@@ -348,7 +372,7 @@ Phase B 가 실패해 롤백돼도 Phase A 에서 막은 권한은 되살아나�
 
 ### 12-5. 남은 위험
 
-- `syncing` 기록 자체가 실패하면(시작 직후 DB 연결 끊김) 이전 상태가 남는다. 이때는 입력을 읽기 전이라 권한이 바뀌지 않았고, CLI 는 실패 코드로 끝난다
+- `syncing` 기록 자체가 실패하거나 `syncing` 을 쓰기 전에 끝나면 이전 `verified` 와 권한 행이 남는다. 입력을 읽기 전이라 바뀌지 않은 것은 DB 에 저장된 권한뿐이다. 파일 KMS 에서는 이미 철회됐을 수 있으므로, 이 상태의 `verified` 로는 권한 유효성을 보장하지 못한다. DB 만으로 막을 수 없는 구간이라, CLI 실패 코드를 보고 정상 import 까지 검색 · 본문 읽기 · 외부 임베딩을 멈추는 운영 보호(12-2 「실패한 import 뒤 운영 보호」)로 막는다
 - import 가 도는 동안(`syncing`)에는 바뀐 것이 없어도 검색이 잠시 막힌다. 실행 중 중단되면 다음 정상 import 까지 막힌 채다(fail-closed)
 - 경로 검사(링크 · junction · 기대 위치)와 실제 읽기 사이에 경로를 바꾸는 경쟁은 세 OS 에서 이식 가능한 방법으로 완전히 막지 못한다. 처음 읽기와 커밋 직전 재검증 모두 읽기 전에 경계를 다시 확인하고, 해시가 달라지면 `kms_input_changed` 로 거부해 좁힌다. KMS 폴더 쓰기 권한은 저장소 관리자로 한정한다
 - 앱 역할이 테이블 소유자라 SQL 을 직접 실행하면 트리거를 지우거나 끌 수 있고, `alembic downgrade` 는 추가 전용 이력까지 표째로 지운다. 역할 분리(#68) 전까지는 운영 데이터에 쓰지 않는다

@@ -36,6 +36,8 @@ v1 KMS 는 Markdown + YAML front matter 파일이고, 검색은 메타데이터 
 
    검색 질의는 `access_scope`(llm_allowed) 와 함께 **`observed_at ≤ as_of`** 를 항상 SQL 에 넣는다. 기준 시각에 관측할 수 없던 판은 적용일이 과거라도 후보에 나오지 않는다 — 나중에 등록된 소급 판이 Day-0 검색에 섞이는 것을 막는다 (REQ-08, VS-01). 「그날 적용되는 판」이 필요한 판정 질의는 여기에 `effective_from ≤ as_of < effective_to` 를 더한다. 두 조건은 다른 질문이라 섞지 않는다. 허용 밖 문서는 어떤 질의에도 나오지 않는다 (REQ-09).
 
+   > 2026-12-11 보완: 위 「`observed_at ≤ as_of` 를 항상 SQL 에 넣는다」는 아래 「보완: 관측 판정은 정밀도별 정책을 따른다」로 대체한다. 원문은 결정 이력으로 남긴다.
+
    외부 임베딩 공급자는 새 데이터 경로라 docs/04 에 규칙이 아직 없다. **E11-03 착수 전에** `llm_allowed` 문서만 · redact 뒤 · `code_only` 색인 제외를 docs/04 에 S 규칙으로 더하고 사람 승인을 받는다. EXP-01 은 로컬 임베딩 모델도 비교군에 넣는다.
 6. **임베딩 모델은 측정으로 고른다.** 후보 비교는 EXP-01(E11-03). 모델 · 차원 · 버전 · 거리 기준을 DB 에 문서 단위로 기록하고, 바뀐 조각만 다시 색인한다.
 7. **멀티테넌시 · 별도 벡터 DB · Redis · 메시지 브로커를 두지 않는다.** 작업 큐도 PostgreSQL 테이블(E13-05)로 한다.
@@ -86,6 +88,16 @@ v1 KMS 는 Markdown + YAML front matter 파일이고, 검색은 메타데이터 
 5. **목록 밖 판.** 목록에 없는 판은 승인 판 표에 넣지 않고 최소 메타데이터만 보류 표에 둔다(본문 · 제목 없음). 승인됐다가 목록에서 빠진 판 · 규칙 파일에서 빠진 관계는 `withdrawn` 으로 바꾸고 권한을 뺀다. `pending` · `rejected` · `revoked` 는 사람 승인 흐름(#27) 전용이다
 
 절차 · 오류 코드 · 후속 이슈 계약은 `docs/12_local_db.md` 12절.
+
+## 보완: 관측 판정은 정밀도별 정책을 따른다 (2026-12-11, E11-02 #18 · PR #69 리뷰 R10 · R11)
+
+결정 5 의 목적은 그대로 둔다. 기준 시각에 관측할 수 없던 판, 특히 나중에 등록된 소급 판이 후보에 섞이지 않게 하는 것이다. 다만 그 수단인 「`observed_at ≤ as_of` 를 항상 SQL 에 넣는다」는 다음으로 대체한다.
+
+1. **관측 가능 여부는 런타임 정책으로 정한다.** 판정은 관측 4칸(`observed_at` · `observed_basis` · `observed_precision` · `observed_kind`)을 보고 `recon.knowledge.is_observable` · `KnowledgeBase.observable` 과 같은 결과를 내야 한다(#17 · #56 · #57). 정밀도별로 `second` 만 시각을 비교하고, `day` 는 KST 날짜를 비교한다. `month` 는 기준 시점과 관측 달이 같으면 판정 불가(`ObservationAmbiguous`, fail-closed)다. `replay_assumption` 판은 명시 허용일 때만 쓴다
+2. **단순 시각 비교를 선행 필터로 쓰지 않는다.** `observed_at ≤ as_of` 를 공통 SQL 조건으로 먼저 걸면 `day` 정밀도의 KST 같은 날 판이 빠진다. `month` 정밀도에서 판정 불가로 멈춰야 할 후보도 조용히 사라진다. SQL 은 권한(`access_sync_state` · `access_current`)으로만 후보를 줄이고, 관측 판정은 정책을 거친다
+3. **적용 기간 조건은 그대로다.** 「그날 적용되는 판」이 필요한 판정 질의만 `effective_from ≤ as_of < effective_to` 를 더하고, 관측 조건과 섞지 않는다
+
+#24 의 검색 순서와 테스트 조건은 `docs/12_local_db.md` 12-3 에 있다.
 
 ## 버린 대안
 
