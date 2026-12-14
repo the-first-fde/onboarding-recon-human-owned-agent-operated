@@ -13,6 +13,7 @@ from recon.clock import KST
 from recon.collectors import is_collectable
 from recon.knowledge import KnowledgeError
 from recon.snapshot import CollectionFailed, ObservationAmbiguous, require_collection
+from recon.tracing import NullTracer
 from recon.workflow.scope import RunScope, digest_drafter, evaluation_drafter
 from recon.workflow.state import COMPLETED_REASONS, NodeName, StepResult, WorkflowState
 
@@ -125,8 +126,12 @@ def _draft(state: WorkflowState, scope: RunScope) -> Update:
     assert scope.link is not None and scope.link.knowledge is not None and scope.template is not None
     source = scope.link.knowledge
     try:
-        drafter = (digest_drafter(scope) if scope.capture_draft_digest
-                   else evaluation_drafter(scope.llm_cache_dir))
+        if scope.capture_draft_digest:
+            drafter = digest_drafter(scope)
+        elif isinstance(scope.observer, NullTracer):
+            drafter = evaluation_drafter(scope.llm_cache_dir)
+        else:
+            drafter = evaluation_drafter(scope.llm_cache_dir, scope.observer)
     except ValueError:
         return {"reason": "dependency_failed"}
     mark = drafter.attempt_mark()

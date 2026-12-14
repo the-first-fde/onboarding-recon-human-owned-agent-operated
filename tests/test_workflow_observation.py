@@ -1,0 +1,426 @@
+"""Synthetic workflow tests with no external transport."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+from threading import Barrier
+
+import pytest
+
+from eval.equivalence_trace import Receiver
+from recon.tracing import LangSmithTracer
+from recon.workflow import graph
+from recon.workflow.observe import WORKFLOW_PROFILE
+from test_workflow_graph import MARKERS, REQUEST, candidate, deps, event, no_network, seed_cache
+
+
+def observation(receiver):
+    return LangSmithTracer(lambda: receiver, profile=WORKFLOW_PROFILE)
+
+
+@pytest.mark.parametrize("scenario", ["hit", "miss", "early", "failed"])
+def test_workflow_records_only_executed_steps(deps, scenario):
+    current = deps(records={"early": [event(channel="calendar", kind="event_created")],
+                           "failed": []}.get(scenario))
+    if scenario == "hit":
+        seed_cache(current, json.dumps({"drafts": [candidate()]}))
+    baseline = graph.run_signal(REQUEST, current)
+    receiver = Receiver()
+    result = graph.run_signal(REQUEST, current, tracer=observation(receiver))
+    assert result == baseline and receiver.closed
+    root, *children = receiver.runs
+    assert root["project_name"] == "recon-v2-workflow"
+    outputs = root["outputs"]
+    assert outputs["reason"] == result.state.reason
+    assert outputs["lifecycle"] == result.state.run_status
+    assert outputs["nodes_executed"] == len(result.state.steps)
+    assert outputs["entry"] == "run_signal"
+    assert outputs["correlation_ref"].startswith("obs-")
+    assert outputs["execution_epoch"] is None
+    assert outputs["cache_hits"] == (scenario == "hit")
+    assert outputs["cache_misses"] == (scenario == "miss")
+    assert outputs["completion_attempts"] == (scenario in {"hit", "miss"})
+    assert outputs["provider_requests"] == 0
+    assert outputs["usage_status"] == outputs["cost_status"] == "no_provider_requests"
+    assert outputs["input_tokens"] is outputs["output_tokens"] is None
+    assert [(row["name"], row["outputs"]["status"], row["outputs"]["reason"]) for row in children] == [
+        (step.node, step.status, step.reason) for step in result.state.steps]
+    payload = json.dumps(receiver.runs, default=str)
+    assert all(marker not in payload for marker in (*MARKERS, REQUEST["run_id"], REQUEST["signal_ref"]))
+
+
+@pytest.mark.parametrize("method", [
+    "claim", "span", "_record", "annotate", "count_call", "count_cache", "close",
+    "count_usage", "fail", "mark_broken",
+])
+def test_observation_failure_isolated(deps, monkeypatch, tmp_path, method, caplog):
+    receiver = Receiver()
+    failures = []
+
+    def broken(*args, **kwargs):
+        failures.append(method)
+        raise RuntimeError("PRIVATE FAILURE")
+
+    if method in {"fail", "count_usage"}:
+        from types import SimpleNamespace
+        from scripts import run_notion_freshness as script
+
+        tracer = LangSmithTracer(lambda: receiver)
+        monkeypatch.setattr(tracer, method, broken)
+        monkeypatch.setattr(script, "make_tracer", lambda *args, **kwargs: tracer)
+        monkeypatch.setattr(script, "MockCollector", lambda *args: object())
+        if method == "fail":
+            def run(*args, **kwargs):
+                raise RuntimeError("synthetic business failure")
+            monkeypatch.setattr(script, "run_live", run)
+            assert script.main(["--mock", str(tmp_path), "--drafter", "none"]) == 1
+        else:
+            anthropic = pytest.importorskip("anthropic")
+
+            class SDK:
+                def __init__(self, **kwargs):
+                    self.messages = self
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    pass
+
+                def create(self, **kwargs):
+                    return SimpleNamespace(stop_reason="end_turn",
+                                           content=[SimpleNamespace(type="text", text='{"drafts": []}')],
+                                           usage=SimpleNamespace(input_tokens=2, output_tokens=1))
+
+            def run(*args, **kwargs):
+                assert args[4].client.complete("synthetic system", "synthetic user") == '{"drafts": []}'
+
+            monkeypatch.setattr(anthropic, "Anthropic", SDK)
+            monkeypatch.setattr(script, "run_live", run)
+            mock = tmp_path / "data" / "mock"
+            assert script.main(["--mock", str(mock), "--drafter", "anthropic"]) == 0
+    else:
+        current = deps()
+        baseline = graph.run_signal(REQUEST, current)
+        tracer = observation(receiver)
+        monkeypatch.setattr(tracer, method, broken)
+        if method == "mark_broken":
+            monkeypatch.setattr(tracer, "count_call", broken)
+        caplog.set_level("DEBUG", logger="recon.tracing")
+        assert graph.run_signal(REQUEST, current, tracer=tracer) == baseline
+
+    assert failures
+    assert not receiver.runs
+    assert receiver.send_attempts == 0
+    assert receiver.closed is (method not in {"claim", "close"})
+    assert "PRIVATE FAILURE" not in caplog.text
+
+
+def test_one_owner_per_tracer_and_random_correlation(deps):
+    current = deps()
+    receiver = Receiver()
+    tracer = observation(receiver)
+    barrier = Barrier(2)
+
+    def execute():
+        barrier.wait(timeout=5)
+        return graph.run_signal(REQUEST, current, tracer=tracer)
+
+    with ThreadPoolExecutor(2) as pool:
+        first, second = [pool.submit(execute) for _ in range(2)]
+        assert first.result() == second.result()
+    count = len(receiver.runs)
+    graph.run_signal(REQUEST, current, tracer=tracer)
+    assert count == len(receiver.runs)
+    roots = [row for row in receiver.runs if row["name"] == "run"]
+    assert len(roots) == 1
+    other = Receiver()
+    graph.run_signal(REQUEST, current, tracer=observation(other))
+    assert roots[0]["outputs"]["correlation_ref"] != other.runs[0]["outputs"]["correlation_ref"]
+
+
+def test_rehydrate_uses_separate_counters():
+    receiver = Receiver()
+    tracer = observation(receiver)
+    tracer.annotate(entry="resume_run")
+    with tracer.span("rehydrate"):
+        tracer.annotate(nodes_rehydrated=4)
+        tracer.count_call()
+        tracer.count_cache(True)
+    tracer.close()
+    root, child = receiver.runs
+    assert root["outputs"]["completion_attempts"] == root["outputs"]["cache_hits"] == 0
+    assert child["outputs"]["completion_attempts"] == child["outputs"]["cache_hits"] == 1
+    assert child["outputs"]["nodes_rehydrated"] == 4
+
+
+def test_bounded_span_count_and_send_budget(monkeypatch):
+    from recon import tracing
+
+    receiver = Receiver()
+    tracer = observation(receiver)
+    tracer.annotate(entry="run_signal")
+    for _ in range(tracing._MAX_SPANS + 2):
+        with tracer.span("collect"):
+            tracer.annotate(status="ok")
+    tracer.close()
+    assert len(receiver.runs) == tracing._MAX_SPANS
+    assert receiver.runs[0]["outputs"]["truncated"] is True
+    assert receiver.runs[0]["outputs"]["nodes_executed"] == tracing._MAX_SPANS + 2
+
+    ticks = [1.0]
+    monkeypatch.setattr(tracing, "perf_counter", lambda: ticks[0])
+
+    class Slow(Receiver):
+        def create_run(self, **payload):
+            super().create_run(**payload)
+            ticks[0] += tracing._SEND_BUDGET_SECONDS
+
+    receiver = Slow()
+    tracer = observation(receiver)
+    tracer.annotate(entry="run_signal")
+    with tracer.span("collect"):
+        tracer.annotate(status="ok")
+    tracer.close()
+    assert receiver.send_attempts == 1
+    assert tracer.send_failed and not tracer.payload_rejected
+
+
+def test_observed_node_preserves_graph_interrupt_identity(deps):
+    from langgraph.errors import GraphInterrupt
+    from langgraph.runtime import Runtime
+    from recon.workflow.observe import observed, workflow_tracer
+    from recon.workflow.scope import open_scope
+    from recon.workflow.state import WorkflowInput, WorkflowState
+
+    current = deps()
+    request = WorkflowInput.model_validate(REQUEST)
+    scope = open_scope(request, current)
+    receiver = Receiver()
+    observer = workflow_tracer(observation(receiver))
+    observer.annotate(entry="run_signal")
+    scope.observer = observer
+    failure = GraphInterrupt(())
+
+    def interrupted(state, runtime):
+        raise failure
+
+    with pytest.raises(GraphInterrupt) as error:
+        observed("collect", interrupted)(WorkflowState(**REQUEST), Runtime(context=scope))
+    observer.close()
+    assert error.value is failure
+    assert not {"status", "reason"} & receiver.runs[1]["outputs"].keys()
+
+
+def test_ambient_tracing_stays_disabled_with_explicit_observer(deps, monkeypatch):
+    from langchain_core.callbacks import BaseCallbackHandler
+    from langchain_core.runnables.config import var_child_runnable_config
+    from langchain_core.tracers.context import tracing_v2_callback_var
+    from langsmith import tracing_context
+
+    class Forbidden(BaseCallbackHandler):
+        def on_chain_start(self, *args, **kwargs):
+            pytest.fail("ambient callback ran")
+
+    callback = Forbidden()
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGCHAIN_TRACING_V2", "true")
+    receiver = Receiver()
+    intruder = tracing_v2_callback_var.set(callback)
+    parent_config = var_child_runnable_config.set({"callbacks": [callback]})
+    try:
+        with tracing_context(enabled=True, parent=False, metadata={"body": "PRIVATE METADATA"}):
+            current = deps()
+            graph.run_signal(REQUEST, current)
+            graph.run_signal(REQUEST, current, tracer=observation(receiver))
+    finally:
+        var_child_runnable_config.reset(parent_config)
+        tracing_v2_callback_var.reset(intruder)
+    assert receiver.runs
+    assert "PRIVATE METADATA" not in json.dumps(receiver.runs, default=str)
+
+
+@pytest.mark.parametrize("refusal", ["missing", "foreign", "revoked"])
+def test_resume_refusal_has_no_correlation_and_sends_after_close(deps, monkeypatch, refusal):
+    from recon.workflow import runs
+
+    class Connection:
+        closed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.closed = True
+
+    connection = Connection()
+
+    class CheckedReceiver(Receiver):
+        def create_run(self, **payload):
+            assert connection.closed
+            super().create_run(**payload)
+
+    principal = runs.RunPrincipal(actor_ref="fixture-owner")
+    run_id = "run-" + "b" * 32
+    author = "synthetic-other" if refusal == "foreign" else principal.actor_ref
+    row = None if refusal == "missing" else {"requested_by": author, "run_id": run_id}
+    monkeypatch.setattr(runs, "_connect", lambda settings: (connection, None))
+    monkeypatch.setattr(runs, "_record", lambda *args: row)
+    monkeypatch.setattr(runs, "_audit", lambda *args: None)
+    monkeypatch.setattr(runs, "_runtime", lambda: None)
+    receiver = CheckedReceiver()
+    checks = []
+
+    def deny(actor, identifier, action):
+        checks.append((actor, identifier, action))
+        return False
+
+    outcome = runs.resume_run(run_id, deps(), principal, deny, None, tracer=observation(receiver))
+    assert outcome.code == "run_not_found"
+    assert outcome.status is None
+    assert checks == ([(principal, run_id, "resume")] if refusal == "revoked" else [])
+    trace, = receiver.runs
+    assert trace["outputs"]["reason"] == "run_not_found"
+    assert trace["outputs"]["correlation_ref"] is None
+    assert trace["outputs"]["execution_epoch"] is None
+
+
+def test_missing_node_output_field_rejects_entire_trace():
+    receiver = Receiver()
+    tracer = observation(receiver)
+    tracer.annotate(entry="run_signal")
+    with tracer.span("collect"):
+        tracer.annotate(status="ok", reason=None)
+    del tracer.records[0]["outputs"]["reason"]
+    tracer.close()
+    assert tracer.payload_rejected
+    assert receiver.send_attempts == 0
+
+
+@pytest.mark.parametrize("entry", ["start_run", "resume_run"])
+@pytest.mark.parametrize("exception_kind", ["entry_validation", "internal_validation", "runtime", "refused"])
+def test_persisted_entry_reports_only_confirmed_outcome(deps, monkeypatch, entry, exception_kind):
+    from pydantic import ValidationError
+    from recon.workflow import runs
+
+    receiver = Receiver()
+    principal = runs.RunPrincipal(actor_ref="fixture-owner")
+    request = {key: value for key, value in REQUEST.items() if key != "run_id"}
+    attempted = []
+    try:
+        runs.RunPrincipal.model_validate({})
+    except ValidationError as error:
+        validation_error = error
+    failure = {
+        "entry_validation": validation_error,
+        "internal_validation": validation_error,
+        "runtime": RuntimeError("PRIVATE EXCEPTION"),
+        "refused": runs.RunRefused("db_unavailable"),
+    }[exception_kind]
+
+    def explode(*args):
+        attempted.append(True)
+        raise failure
+
+    monkeypatch.setattr(runs, "_runtime", lambda: None)
+    monkeypatch.setattr(runs, "_connect", explode)
+    if exception_kind == "entry_validation":
+        model = runs.RunRequest if entry == "start_run" else runs.RunPrincipal
+        monkeypatch.setattr(model, "model_validate", explode)
+    args = (request, deps(), principal) if entry == "start_run" else ("run-" + "b" * 32, deps(), principal)
+    with pytest.raises(type(failure)) as raised:
+        getattr(runs, entry)(*args, lambda *_: True, None, tracer=observation(receiver))
+    assert raised.value is failure and attempted == [True]
+    root, = receiver.runs
+    outputs = root["outputs"]
+    assert outputs["analysis"] is None
+    assert (outputs["lifecycle"], outputs["reason"]) == {
+        "entry_validation": ("failed", "invalid_input"),
+        "internal_validation": (None, None),
+        "runtime": (None, None),
+        "refused": (None, "db_unavailable"),
+    }[exception_kind]
+
+
+def test_start_refusal_has_no_correlation_before_first_authorization(deps, monkeypatch):
+    from recon.workflow import runs
+
+    principal = runs.RunPrincipal(actor_ref="fixture-owner")
+    run_id = "run-" + "b" * 32
+    request = {key: value for key, value in REQUEST.items() if key != "run_id"}
+    decisions = []
+
+    def deny(actor, identifier, action):
+        decisions.append((actor, identifier, action))
+        return False
+
+    def cannot_connect(settings):
+        pytest.fail("connection opened before authorization")
+
+    monkeypatch.setattr(runs, "_runtime", lambda: None)
+    monkeypatch.setattr(runs, "_new_run_id", lambda: run_id)
+    monkeypatch.setattr(runs, "_connect", cannot_connect)
+    receiver = Receiver()
+    with pytest.raises(runs.RunRefused, match="^run_not_found$"):
+        runs.start_run(request, deps(), principal, deny, None, tracer=observation(receiver))
+    assert decisions == [(principal, run_id, "start")]
+    root, = receiver.runs
+    assert root["outputs"]["reason"] == "run_not_found"
+    assert root["outputs"]["correlation_ref"] is None
+
+
+@pytest.mark.parametrize("entry", ["start", "resume"])
+def test_second_authorization_refusal_clears_correlation(deps, monkeypatch, entry):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from recon.workflow import runs
+
+    principal = runs.RunPrincipal(actor_ref="fixture-owner")
+    run_id = "run-" + "b" * 32
+    request = {key: value for key, value in REQUEST.items() if key != "run_id"}
+    row = request | {"run_id": run_id, "requested_by": principal.actor_ref, "lifecycle": "running",
+                     "graph_version": runs.GRAPH_VERSION, "state_schema_version": runs.STATE_SCHEMA_VERSION}
+    decisions = iter((True, False))
+    events = []
+    connection = nullcontext()
+
+    def access_check(actor, identifier, action):
+        assert (actor, identifier, action) == (principal, run_id, entry)
+        decision = next(decisions)
+        events.append(decision)
+        return decision
+
+    def lock(active_connection, record):
+        assert active_connection is connection and record is row
+        events.append("locked")
+        return True
+
+    def cannot_execute(*args, **kwargs):
+        pytest.fail("workflow executed after access was revoked")
+
+    monkeypatch.setattr(runs, "_runtime", lambda: None)
+    monkeypatch.setattr(runs, "_new_run_id", lambda: run_id)
+    monkeypatch.setattr(runs, "_connect", lambda settings: (connection, None))
+    monkeypatch.setattr(runs, "_current_approval_list", lambda: None)
+    monkeypatch.setattr(runs, "_policy_scope", lambda *args, **kwargs: SimpleNamespace())
+    monkeypatch.setattr(runs, "_register", lambda *args: row)
+    monkeypatch.setattr(runs, "_record", lambda conn, key: row)
+    monkeypatch.setattr(runs, "_recorded_knowledge_permitted", lambda *args: None)
+    monkeypatch.setattr(runs, "_audit", lambda *args: None)
+    monkeypatch.setattr(runs, "_try_lock", lock)
+    monkeypatch.setattr(runs, "_begin_epoch", cannot_execute)
+    monkeypatch.setattr(runs, "_resume_locked", cannot_execute)
+    receiver = Receiver()
+    tracer = observation(receiver)
+
+    if entry == "start":
+        with pytest.raises(runs.RunRefused, match="^run_not_found$"):
+            runs.start_run(request, deps(), principal, access_check, None, tracer=tracer)
+    else:
+        outcome = runs.resume_run(run_id, deps(), principal, access_check, None, tracer=tracer)
+        assert outcome.code == "run_not_found"
+        assert outcome.status is None
+
+    assert events == [True, "locked", False]
+    root, = receiver.runs
+    assert root["outputs"]["reason"] == "run_not_found"
+    assert root["outputs"]["correlation_ref"] is None
+    assert root["outputs"]["execution_epoch"] is None

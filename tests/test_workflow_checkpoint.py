@@ -217,8 +217,9 @@ def test_load_state_distinguishes_database_failure_from_invalid_data(monkeypatch
         load_state(saver, "0e439fcb-12e8-4a16-89b4-e1b0b0930b49")
 
 
+@pytest.mark.parametrize("explicit_observation", [False, True], ids=["tracer-off", "tracer-on"])
 def test_persisted_entry_points_disable_tracing_through_graph_restore_and_failure(
-    saver_without_sql, deps, monkeypatch,
+    saver_without_sql, deps, monkeypatch, explicit_observation,
 ):
     clear_db_credentials(monkeypatch)
     import json
@@ -229,10 +230,13 @@ def test_persisted_entry_points_disable_tracing_through_graph_restore_and_failur
     from langchain_core.callbacks import BaseCallbackHandler
     from langchain_core.runnables.config import var_child_runnable_config
     from langchain_core.tracers.context import tracing_v2_callback_var
-    from langsmith import Client, tracing_context
+    from langsmith import Client, get_tracing_context, tracing_context
+    from eval.equivalence_trace import Receiver
     from recon import db
+    from recon.tracing import LangSmithTracer
     from recon.workflow import nodes, runs
     from recon.workflow.digests import knowledge_version
+    from recon.workflow.observe import WORKFLOW_PROFILE
     from recon.workflow.scope import open_scope
     from test_workflow_graph import REQUEST, candidate, seed_cache
 
@@ -244,6 +248,22 @@ def test_persisted_entry_points_disable_tracing_through_graph_restore_and_failur
     prohibited = []
     checkpoint_reads = []
     fault = None
+    receivers = []
+    run_refs = iter(f"run-{letter * 32}" for letter in "abc")
+
+    def explicit_tracer():
+        if not explicit_observation:
+            return None
+        receiver = Receiver()
+        receivers.append(receiver)
+        return LangSmithTracer(receiver.factory, profile=WORKFLOW_PROFILE)
+
+    def assert_business_tracing_disabled():
+        assert tracing_v2_callback_var.get() is None
+        assert var_child_runnable_config.get() is None
+        context = get_tracing_context()
+        assert context["enabled"] is False
+        assert context["parent"] is None
 
     def trap(kind):
         def called(*args, **kwargs):
@@ -274,6 +294,7 @@ def test_persisted_entry_points_disable_tracing_through_graph_restore_and_failur
             return [{"node": node, "digest": value} for node, value in digests[params[0]].items()]
 
     def prepare_scope(conn, workflow_request, dependencies, policy, **kwargs):
+        assert_business_tracing_disabled()
         scope = open_scope(workflow_request, dependencies)
         scope.capture_draft_digest = True
         return scope
@@ -297,17 +318,21 @@ def test_persisted_entry_points_disable_tracing_through_graph_restore_and_failur
             raise db.DbConnectionError("db_unavailable")
 
     def finish(conn, row, epoch, actor, *, state=None, failure=None, resumed=False):
-        return SimpleNamespace(reason=state.reason if state is not None else failure)
+        if state is None:
+            return SimpleNamespace(reason=failure, lifecycle="failed", analysis=None)
+        return SimpleNamespace(reason=state.reason, lifecycle=state.run_status, analysis=state.analysis)
 
     actual_get_tuple = saver_without_sql.get_tuple
 
     def restore(config):
+        assert_business_tracing_disabled()
         result = actual_get_tuple(config)
         if result is not None:
             checkpoint_reads.append(True)
         return result
 
     monkeypatch.setattr(runs, "_connect", lambda _: (Connection(), saver_without_sql))
+    monkeypatch.setattr(runs, "_new_run_id", lambda: next(run_refs))
     monkeypatch.setattr(runs, "_recorded_knowledge_permitted", lambda *_: None)
     monkeypatch.setattr(runs, "_policy_scope", prepare_scope)
     monkeypatch.setattr(runs, "_register", register)
@@ -326,15 +351,16 @@ def test_persisted_entry_points_disable_tracing_through_graph_restore_and_failur
         monkeypatch.setattr(socket, name, trap("socket"))
 
     callback = CallbackSpy()
-    tracer = tracing_v2_callback_var.set(callback)
+    ambient_tracer = tracing_v2_callback_var.set(callback)
     child = var_child_runnable_config.set({"callbacks": [callback]})
     try:
-        with tracing_context(enabled=True, parent=False):
+        with tracing_context(enabled=True, parent=False, metadata={"scope": "synthetic-ambient"}):
             allow = lambda *_: True
-            assert runs.start_run(request, current, principal, allow, None).reason == "proposals_ready"
+            started = runs.start_run(request, current, principal, allow, None, tracer=explicit_tracer())
+            assert started.reason == "proposals_ready"
             fault = "after_collect"
             with pytest.raises(runs.RunRefused, match="^db_unavailable$"):
-                runs.start_run(request, current, principal, allow, None)
+                runs.start_run(request, current, principal, allow, None, tracer=explicit_tracer())
             run_id = next(reversed(rows))
             before = len(checkpoint_reads)
             status = runs.get_run_status(run_id, principal, allow, None, deps=current)
@@ -342,19 +368,32 @@ def test_persisted_entry_points_disable_tracing_through_graph_restore_and_failur
             assert len(checkpoint_reads) > before
 
             fault = None
-            resumed = runs.resume_run(run_id, current, principal, allow, None)
+            resumed = runs.resume_run(run_id, current, principal, allow, None, tracer=explicit_tracer())
             assert resumed.code == "resumed" and resumed.status.reason == "proposals_ready"
 
-            def fail(state):
+            def fail(state, runtime):
+                assert_business_tracing_disabled()
                 raise ValueError("private node details")
 
             monkeypatch.setattr(nodes, "classify_signal", fail)
-            assert runs.start_run(request, current, principal, allow, None).reason == "node_failed"
+            failed = runs.start_run(request, current, principal, allow, None, tracer=explicit_tracer())
+            assert failed.reason == "node_failed"
             assert list(digests[next(reversed(rows))]) == ["collect"]
     finally:
         var_child_runnable_config.reset(child)
-        tracing_v2_callback_var.reset(tracer)
+        tracing_v2_callback_var.reset(ambient_tracer)
     assert prohibited == []
+    if explicit_observation:
+        assert len(receivers) == 4
+        assert all(receiver.closed and receiver.runs[0]["name"] == "run" for receiver in receivers)
+        assert [(receiver.runs[0]["outputs"]["entry"], receiver.runs[0]["outputs"]["reason"])
+                for receiver in receivers] == [
+            ("start_run", "proposals_ready"), ("start_run", "db_unavailable"),
+            ("resume_run", "proposals_ready"), ("start_run", "node_failed"),
+        ]
+        payload = json.dumps([receiver.runs for receiver in receivers], default=str)
+        assert "synthetic-ambient" not in payload
+        assert "private node details" not in payload
 
 
 @pytest.mark.parametrize("suffix_sample", [0.0, 0.25, 1e-7, 0.12345678901234567])

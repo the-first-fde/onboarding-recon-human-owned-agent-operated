@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
@@ -15,6 +15,7 @@ from recon.freshness import SignalLink
 from recon.knowledge import KnowledgeBase, KnowledgeDoc
 from recon.models import Case, Event
 from recon.output import ChangeProposal, ChangeSignal, Decision
+from recon.tracing import CountingClient, NullTracer, RunObserver
 from recon.workflow.state import WorkflowInput
 
 
@@ -55,15 +56,20 @@ class RunScope:
     draft_response_hashes: tuple[str, ...] = ()
     draft_rejections: tuple[tuple[int, str], ...] = ()
     draft_status: str | None = None
+    observer: RunObserver = field(default_factory=NullTracer, repr=False, compare=False)
 
 
-def evaluation_drafter(cache_dir: Path) -> Drafter:
-    return Drafter(CachedClient(None, cache_dir))
+def evaluation_drafter(cache_dir: Path, observer: RunObserver | None = None) -> Drafter:
+    if observer is None or isinstance(observer, NullTracer):
+        return Drafter(CachedClient(None, cache_dir))
+    client = CachedClient(None, cache_dir, cache_observer=observer.count_cache)
+    return Drafter(CountingClient(client, observer))
 
 
 class _DigestCachedClient(CachedClient):
     def __init__(self, scope: RunScope):
-        super().__init__(None, scope.llm_cache_dir)
+        callback = None if isinstance(scope.observer, NullTracer) else scope.observer.count_cache
+        super().__init__(None, scope.llm_cache_dir, cache_observer=callback)
         self._scope = scope
 
     def complete(self, system: str, user: str) -> str:
@@ -73,7 +79,10 @@ class _DigestCachedClient(CachedClient):
 
 
 def digest_drafter(scope: RunScope) -> Drafter:
-    return Drafter(_DigestCachedClient(scope))
+    client = _DigestCachedClient(scope)
+    if isinstance(scope.observer, NullTracer):
+        return Drafter(client)
+    return Drafter(CountingClient(client, scope.observer))
 
 
 class CollectorUnsupported(Exception):

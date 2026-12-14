@@ -17,7 +17,9 @@ from pydantic import ValidationError
 from recon.access import AccessPolicyError, KnowledgePolicyError
 from recon.output import ChangeProposal, ChangeSignal
 from recon.snapshot import ObservationAmbiguous
+from recon.tracing import Tracer
 from recon.workflow import nodes
+from recon.workflow.observe import observed, workflow_attempt
 from recon.workflow.scope import CollectorUnsupported, RunScope, WorkflowDeps, open_scope
 from recon.workflow.state import WorkflowInput, WorkflowState
 
@@ -50,15 +52,11 @@ def _without_tracing():
 
 
 def _build_graph(checkpointer=None) -> CompiledStateGraph:
-    """승인된 실행 경계는 run_signal 하나다.
-
-    직접 실행은 테스트 전용이며 호출자가 tracing을 끈다.
-    체크포인터를 붙인 직접 실행 경로의 tracing 차단은 E13-02 · E15-03에서 정한다.
-    """
+    """Build nodes for entry points that disable inherited tracing."""
     builder = StateGraph(WorkflowState, context_schema=RunScope)
     for name in ("collect", "classify_signal", "select_template", "draft", "judge_rules",
                  "verify_reflection"):
-        builder.add_node(name, getattr(nodes, name))
+        builder.add_node(name, observed(name, getattr(nodes, name)))
     builder.add_edge(START, "collect")
     # extract_change follows classification (E12-01); find_impact follows
     # template selection (E12-02/E13-03); human_review precedes reflection (E13-04).
@@ -74,7 +72,16 @@ def _build_graph(checkpointer=None) -> CompiledStateGraph:
     return builder.compile(checkpointer=checkpointer)
 
 
-def run_signal(request: WorkflowInput | Mapping[str, object], deps: WorkflowDeps) -> WorkflowResult:
+def run_signal(request: WorkflowInput | Mapping[str, object], deps: WorkflowDeps, *,
+               tracer: Tracer | None = None) -> WorkflowResult:
+    with workflow_attempt(tracer, "run_signal") as observer:
+        result = _run_signal(request, deps, observer)
+        observer.status(result.state, lifecycle_field="run_status")
+        return result
+
+
+def _run_signal(request, deps, observer):
+    observer.identify()
     try:
         validated = WorkflowInput.model_validate(request)
     except ValidationError:
@@ -85,6 +92,8 @@ def run_signal(request: WorkflowInput | Mapping[str, object], deps: WorkflowDeps
         try:
             initial = WorkflowState(**request_fields, rules_version=deps.rules_version)
             scope = open_scope(validated, deps)
+            if observer.enabled:
+                scope.observer = observer
             editions = sorted((doc.id, doc.version) for doc in scope.kb.docs)
             digest = hashlib.sha256(json.dumps(editions, ensure_ascii=False).encode("utf-8")).hexdigest()
             initial = WorkflowState(**request_fields, rules_version=deps.rules_version,

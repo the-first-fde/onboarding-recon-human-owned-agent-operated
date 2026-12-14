@@ -1043,3 +1043,180 @@ def test_r8_terminal_recorded_edition_checks_current_approval_before_and_after_p
         ledger.purge_checkpoints(owner, result.run_id, "fixture-approver")
         with pytest.raises(runs.RunRefused, match="^knowledge_unapproved$"):
             query(result, current)
+
+
+def persisted(fixture, run_id):
+    with connect(fixture.owner) as conn:
+        row = runs._record(conn, run_id)
+        digests = conn.execute(
+            "SELECT node, digest FROM recon.workflow_step_digest WHERE run_id=%s ORDER BY node",
+            (run_id,),
+        ).fetchall()
+        audit = conn.execute(
+            "SELECT event, actor_ref, reason, graph_version, state_schema_version, execution_epoch "
+            "FROM recon.workflow_audit WHERE run_id=%s ORDER BY audit_id",
+            (run_id,),
+        ).fetchall()
+    # Saver and execution views are scoped to the application role.
+    with connect(fixture.app) as conn:
+        saver = checkpoint.open_checkpointer(conn)
+        state = checkpoint.load_state(saver, row["thread_id"]).model_dump(exclude={"run_id"})
+        checkpoint_text = repr(list(saver.list(checkpoint.thread_config(row["thread_id"]))))
+        for field in ("correlation_ref", "provider_requests", "cache_hits", "truncated"):
+            assert field not in checkpoint_text
+    differing = {"run_id", "thread_id", "created_at", "updated_at", "finished_at"}
+    return {key: value for key, value in row.items() if key not in differing}, digests, audit, state
+
+
+def test_observation_preserves_persisted_execution_and_sends_after_disconnect(workflow_database, monkeypatch):
+    from eval.equivalence_trace import Receiver
+    from recon.tracing import LangSmithTracer
+    from recon.workflow.observe import WORKFLOW_PROFILE
+
+    fixture = workflow_database
+    sessions = []
+    open_execution = runs._connect
+
+    def capture_session(settings):
+        conn, saver = open_execution(settings)
+        sessions.append((conn, conn.info.backend_pid))
+        return conn, saver
+
+    class CheckedReceiver(Receiver):
+        disconnect_checks = 0
+
+        def create_run(self, **payload):
+            session, pid = sessions[-1]
+            assert session.closed
+            with connect(fixture.owner) as conn:
+                assert conn.execute(
+                    "SELECT count(*) AS n FROM pg_locks WHERE pid=%s AND locktype='advisory'",
+                    (pid,),
+                ).fetchone()["n"] == 0
+            self.disconnect_checks += 1
+            super().create_run(**payload)
+
+    def tracer(receiver):
+        return LangSmithTracer(lambda: receiver, profile=WORKFLOW_PROFILE)
+
+    monkeypatch.setattr(runs, "_connect", capture_session)
+    baseline = start(fixture)
+    expected = persisted(fixture, baseline.run_id)
+    for fault in (None, "transport", "span", "annotate", "count_cache"):
+        receiver = CheckedReceiver(broken=fault == "transport")
+        observed_tracer = tracer(receiver)
+        failed = []
+
+        def raise_fault():
+            failed.append(fault)
+            raise RuntimeError("synthetic instrumentation error")
+
+        if fault == "span":
+            from contextlib import contextmanager
+            original_span = observed_tracer.span
+
+            @contextmanager
+            def span(step):
+                if step == "draft":
+                    raise_fault()
+                with original_span(step):
+                    yield
+
+            observed_tracer.span = span
+        elif fault == "annotate":
+            original_annotate = observed_tracer.annotate
+
+            def annotate(**fields):
+                if "status" in fields:
+                    raise_fault()
+                original_annotate(**fields)
+
+            observed_tracer.annotate = annotate
+        elif fault == "count_cache":
+            observed_tracer.count_cache = lambda hit: raise_fault()
+
+        actual = runs.start_run(REQUEST_FIELDS, fixture.deps, PRINCIPAL, allow, fixture.app,
+                                operations_policy=OPERATIONS, tracer=observed_tracer)
+        assert actual.model_dump(exclude={"run_id", "created_at", "updated_at"}) == baseline.model_dump(
+            exclude={"run_id", "created_at", "updated_at"})
+        assert persisted(fixture, actual.run_id) == expected
+        assert receiver.closed
+        if fault in {"span", "annotate", "count_cache"}:
+            assert failed == [fault]
+            assert receiver.disconnect_checks == receiver.send_attempts == 0
+        else:
+            assert receiver.disconnect_checks == (1 if fault == "transport" else 1 + len(actual.steps))
+        count = receiver.send_attempts
+        assert runs.get_run_status(actual.run_id, PRINCIPAL, allow, fixture.app,
+                                   deps=fixture.deps, operations_policy=OPERATIONS) == actual
+        # Polling get_run_status is outside the observation boundary.
+        assert receiver.send_attempts == count
+
+
+def test_resume_observation_separates_rehydration_and_requires_authorization(workflow_database, monkeypatch):
+    from eval.equivalence_trace import Receiver
+    from recon.tracing import LangSmithTracer
+    from recon.workflow.observe import WORKFLOW_PROFILE, correlation_ref
+
+    fixture = workflow_database
+
+    def tracer(receiver):
+        return LangSmithTracer(lambda: receiver, profile=WORKFLOW_PROFILE)
+
+    def halt_after_record(conn, row, epoch, name, digest):
+        record(conn, row, epoch, name, digest)
+        if name == "judge_rules":
+            aborted.append(row["run_id"])
+            raise db.DbConnectionError("db_unavailable")
+
+    record = runs._record_digest
+    aborted = []
+
+    def interrupt(observer=None):
+        with monkeypatch.context() as patch, pytest.raises(runs.RunRefused, match="db_unavailable"):
+            patch.setattr(runs, "_record_digest", halt_after_record)
+            runs.start_run(REQUEST_FIELDS, fixture.deps, PRINCIPAL, allow, fixture.app,
+                           operations_policy=OPERATIONS, tracer=observer)
+        return aborted.pop()
+
+    def refuse_attempts(run_id, *, observe=False):
+        for requested, actor, access in (
+            (run_id, PRINCIPAL, lambda *_: False),
+            (run_id, runs.RunPrincipal(actor_ref="synthetic-other"), allow),
+            ("run-" + "a" * 32, PRINCIPAL, allow),
+        ):
+            refused = Receiver()
+            outcome = runs.resume_run(requested, fixture.deps, actor, access, fixture.app,
+                                      operations_policy=OPERATIONS,
+                                      tracer=tracer(refused) if observe else None)
+            assert outcome.code == "run_not_found"
+            if observe:
+                root, = refused.runs
+                assert root["outputs"]["reason"] == "run_not_found"
+                assert root["outputs"]["correlation_ref"] is None
+
+    baseline = interrupt()
+    refuse_attempts(baseline)
+    baseline_outcome = runs.resume_run(baseline, fixture.deps, PRINCIPAL, allow, fixture.app,
+                                       operations_policy=OPERATIONS)
+    assert baseline_outcome.code == "resumed"
+    expected = persisted(fixture, baseline)
+
+    first = Receiver()
+    run_id = interrupt(tracer(first))
+    refuse_attempts(run_id, observe=True)
+    second = Receiver()
+    outcome = runs.resume_run(run_id, fixture.deps, PRINCIPAL, allow, fixture.app,
+                              operations_policy=OPERATIONS, tracer=tracer(second))
+    assert outcome.code == "resumed" and outcome.status.reason == "proposals_ready"
+    assert persisted(fixture, run_id) == expected
+    root, reconstructed, judge, verify = second.runs
+    assert [item["name"] for item in (reconstructed, judge, verify)] == [
+        "rehydrate", "judge_rules", "verify_reflection"]
+    assert root["id"] != first.runs[0]["id"]
+    assert root["outputs"]["correlation_ref"] == first.runs[0]["outputs"]["correlation_ref"] == correlation_ref(run_id)
+    assert root["outputs"]["execution_epoch"] == first.runs[0]["outputs"]["execution_epoch"] + 1
+    assert root["outputs"]["nodes_executed"] == 2
+    assert root["outputs"]["cache_hits"] == root["outputs"]["completion_attempts"] == 0
+    assert reconstructed["outputs"]["nodes_rehydrated"] == 4
+    assert reconstructed["outputs"]["cache_hits"] == reconstructed["outputs"]["completion_attempts"] == 1

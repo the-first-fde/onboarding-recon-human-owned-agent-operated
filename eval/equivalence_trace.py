@@ -109,8 +109,21 @@ def _payload_check(runs: list[dict]) -> bool:
             return False
         if run['inputs'] or run['name'] not in STEPS or run['project_name'] != PROJECT_NAME:
             return False
-        if set(run['outputs']) - {'calls', 'completion_attempts', 'anthropic_requests',
-                                  'elapsed_ms', 'error_code'}:
+        allowed = {'calls', 'completion_attempts', 'anthropic_requests', 'elapsed_ms', 'error_code'}
+        if run['name'] == 'run':
+            outputs = run['outputs']
+            usage = {'input_tokens', 'output_tokens', 'usage_status'}
+            if not usage <= outputs.keys():
+                return False
+            if any(value is not None and (type(value) is not int or value < 0)
+                   for value in (outputs['input_tokens'], outputs['output_tokens'])):
+                return False
+            status = outputs['usage_status']
+            if type(status) is not str or status not in ('no_provider_requests', 'reported', 'partial',
+                                                         'not_reported', 'invalid'):
+                return False
+            allowed |= usage
+        if set(run['outputs']) - allowed:
             return False
         for name in ('calls', 'completion_attempts', 'anthropic_requests'):
             if type(run['outputs'].get(name)) is not int or run['outputs'][name] < 0:
@@ -240,11 +253,7 @@ def loopback_check() -> dict:
     from recon.tracing import _client_factory
     constructed = []
     def factory(**options):
-        import requests
-        session = requests.Session()
-        session.trust_env = False
-        options.update(api_urls={'http://127.0.0.1:9': 'synthetic-key'}, timeout_ms=100,
-                       session=session)
+        options.update(api_urls={'http://127.0.0.1:9': 'synthetic-key'}, timeout_ms=100)
         client = _client_factory(**options)
         constructed.append(True)
         return client
