@@ -647,15 +647,16 @@ def test_r6_abandon_refused_run_and_preserve_records(workflow_database, monkeypa
         row = owner.execute("SELECT * FROM recon.workflow_run WHERE lifecycle='running'").fetchone()
         run_id = row["run_id"]
         approver = "fixture-approver"
+        refusal_id = 1
 
         with pytest.raises(ValueError, match="run_not_abandonable"):
-            ledger.abandon_run(owner, run_id, approver, reason)
+            ledger.abandon_run(owner, run_id, refusal_id, approver, reason)
 
         halted = SimpleNamespace(halted=lambda: True)
         assert runs.resume_run(run_id, fixture.deps, PRINCIPAL, allow, fixture.app,
                                operations_policy=halted).code == "operations_halted"
         with pytest.raises(ValueError, match="run_not_abandonable"):
-            ledger.abandon_run(owner, run_id, approver, reason)
+            ledger.abandon_run(owner, run_id, refusal_id, approver, reason)
 
         current = fixture.deps
         if reason == "resume_version_incompatible":
@@ -665,8 +666,12 @@ def test_r6_abandon_refused_run_and_preserve_records(workflow_database, monkeypa
         assert runs.resume_run(run_id, current, PRINCIPAL, allow, fixture.app,
                                operations_policy=OPERATIONS).code == reason
         with pytest.raises(ValueError, match="run_not_abandonable"):
-            ledger.abandon_run(owner, run_id, approver, "checkpoint_invalid")
+            ledger.abandon_run(owner, run_id, refusal_id, approver, "checkpoint_invalid")
 
+        refusal_id = owner.execute(
+            "SELECT audit_id FROM recon.workflow_audit WHERE run_id=%s AND event='resume_refused' ORDER BY audit_id DESC LIMIT 1",
+            (run_id,),
+        ).fetchone()["audit_id"]
         query = "SELECT * FROM recon.workflow_audit WHERE run_id=%s ORDER BY audit_id"
         previous_audit = owner.execute(query, (run_id,)).fetchall()
         previous = runs._record(owner, run_id)
@@ -676,8 +681,8 @@ def test_r6_abandon_refused_run_and_preserve_records(workflow_database, monkeypa
         with connect(fixture.app) as competitor:
             assert runs._try_lock(competitor, row)
             with pytest.raises(ValueError, match="run_busy"):
-                ledger.abandon_run(owner, run_id, approver, reason)
-        ledger.abandon_run(owner, run_id, approver, reason)
+                ledger.abandon_run(owner, run_id, refusal_id, approver, reason)
+        ledger.abandon_run(owner, run_id, refusal_id, approver, reason)
         saved = runs._record(owner, run_id)
         assert (saved["execution_epoch"], saved["lifecycle"], saved["reason"]) == (
             previous["execution_epoch"] + 1, "failed", reason)
@@ -754,3 +759,233 @@ def test_r6_postgres_restore_refuses_forged_checkpoint_review_channel(workflow_d
         )
         with pytest.raises(checkpoint.CheckpointInvalid, match="checkpoint_invalid"):
             saver.get_tuple(config)
+
+
+def test_r7_terminal_recorded_knowledge_survives_purge_and_revocation(workflow_database, monkeypatch):
+    from dataclasses import replace
+    from recon.knowledge import KnowledgeBase
+
+    fixture = workflow_database
+    template, source = fixture.deps.kb.docs
+    assert template.access_scope == source.access_scope == "llm_allowed"
+    result, purged_result = start(fixture), start(fixture)
+    assert result.lifecycle == purged_result.lifecycle == "completed"
+    remaining = replace(fixture.deps, kb=KnowledgeBase((template,)))
+    control = runs.start_run(REQUEST_FIELDS, remaining, PRINCIPAL, allow, fixture.app,
+                             operations_policy=OPERATIONS)
+    assert control.lifecycle == "completed"
+
+    def query(run, deps):
+        return runs.get_run_status(run.run_id, PRINCIPAL, allow, fixture.app,
+                                   deps=deps, operations_policy=OPERATIONS)
+
+    with connect(fixture.owner) as owner:
+        def recorded(run):
+            return owner.execute("SELECT doc_id,version,access_scope FROM recon.workflow_run_knowledge "
+                                 "WHERE run_id=%s ORDER BY doc_id", (run.run_id,)).fetchall()
+
+        assert len(recorded(result)) == len(recorded(purged_result)) == 2
+        assert recorded(control) == [{"doc_id": template.id, "version": template.version,
+                                      "access_scope": "llm_allowed"}]
+        assert query(result, fixture.deps) == result
+        assert query(purged_result, fixture.deps) == purged_result
+        ledger.purge_checkpoints(owner, purged_result.run_id, "fixture-approver")
+        assert query(purged_result, fixture.deps) == purged_result
+        with monkeypatch.context() as patch:
+            patch.setattr(runs, "_VERSIONS", ("graph.changed", "schema.changed"))
+            patch.setattr(runs, "PROMPT_VERSION", "prompt.changed")
+            changed = replace(fixture.deps, rules_version="rules.changed")
+            assert query(result, changed) == result
+
+        # A narrowed recorded edition must be rejected even while it is still in the input.
+        owner.execute("UPDATE recon.access_current SET access_scope='code_only' WHERE doc_id=%s AND version=%s",
+                      (source.id, source.version))
+        with pytest.raises(runs.RunRefused, match="^knowledge_unapproved$"):
+            query(result, fixture.deps)
+        owner.execute("UPDATE recon.access_current SET access_scope='llm_allowed' WHERE doc_id=%s AND version=%s",
+                      (source.id, source.version))
+
+        approvals = yaml.safe_load(fixture.approval.read_text(encoding="utf-8"))
+        approvals["editions"] = [item for item in approvals["editions"]
+                                 if (item["doc_id"], item["version"]) != (source.id, source.version)]
+        fixture.approval.write_text(yaml.safe_dump(approvals), encoding="utf-8", newline="\n")
+        approved, approval_hash = kms_db._read_approval_list(fixture.approval)
+        snapshot = ({(template.id, template.version):
+                     (template, "fixture.md", kms_db.file_hash(template.path.read_bytes()))},
+                    {}, set(), None, None, None, None, None, approved, approval_hash)
+        engine = db.create_engine(fixture.owner)
+        try:
+            with engine.begin() as connection:
+                kms_db._phase_a(connection, snapshot)
+        finally:
+            engine.dispose()
+        # Phase B refreshes the approval-list hash for the retained edition.
+        owner.execute("UPDATE recon.knowledge_doc SET approval_source_hash=%s WHERE doc_id=%s AND version=%s",
+                      (approval_hash, template.id, template.version))
+        withdrawn = owner.execute("SELECT approval_status FROM recon.knowledge_doc WHERE doc_id=%s AND version=%s",
+                                  (source.id, source.version)).fetchone()
+        assert withdrawn["approval_status"] == "withdrawn"
+        assert owner.execute("SELECT 1 FROM recon.access_current WHERE doc_id=%s AND version=%s",
+                             (source.id, source.version)).fetchone() is None
+        assert owner.execute("SELECT status FROM recon.access_sync_state WHERE id=1").fetchone()["status"] == "verified"
+        # Current B-only policy passes; only the older run's recorded A blocks access.
+        runs._policy_scope(owner, runs._request(runs._record(owner, result.run_id)), remaining, OPERATIONS)
+        assert query(control, remaining) == control
+        tables = ("workflow_run", "workflow_audit", "workflow_step_digest", "workflow_run_knowledge",
+                  "checkpoints", "checkpoint_blobs", "checkpoint_writes")
+        def counts():
+            return [owner.execute(f"SELECT count(*) AS n FROM recon.{table}").fetchone()["n"]
+                    for table in tables]
+        before = counts()
+        for run in (result, purged_result):
+            with pytest.raises(runs.RunRefused, match="^knowledge_unapproved$"):
+                query(run, remaining)
+        assert counts() == before
+        ledger.purge_checkpoints(owner, result.run_id, "fixture-approver")
+        before = counts()
+        with pytest.raises(runs.RunRefused, match="^knowledge_unapproved$"):
+            query(result, remaining)
+        assert counts() == before
+    with connect(fixture.app) as app:
+        for sql in ("UPDATE recon.workflow_run_knowledge SET access_scope=access_scope",
+                    "DELETE FROM recon.workflow_run_knowledge"):
+            with pytest.raises(Exception) as error:
+                app.execute(sql)
+            assert error.value.sqlstate == "42501"
+
+
+def test_r7_abandon_binds_specific_refusal_and_epoch(workflow_database, monkeypatch):
+    from dataclasses import replace
+
+    fixture = workflow_database
+    original_record = runs._record_digest
+    def interrupt_after_collect(conn, row, epoch, name, value):
+        original_record(conn, row, epoch, name, value)
+        if name == "collect":
+            raise db.DbConnectionError("db_unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runs, "_record_digest", interrupt_after_collect)
+        with pytest.raises(runs.RunRefused, match="db_unavailable"):
+            start(fixture)
+    other = start(fixture)
+    with connect(fixture.owner) as owner:
+        row = owner.execute("SELECT * FROM recon.workflow_run WHERE lifecycle='running'").fetchone()
+        run_id, approver = row["run_id"], "fixture-approver"
+        changed = replace(fixture.deps, rules={"items": []})
+        def refusal():
+            assert runs.resume_run(run_id, changed, PRINCIPAL, allow, fixture.app,
+                                   operations_policy=OPERATIONS).code == "resume_context_mismatch"
+            return owner.execute("SELECT audit_id,execution_epoch FROM recon.workflow_audit "
+                                 "WHERE run_id=%s AND event='resume_refused' ORDER BY audit_id DESC LIMIT 1",
+                                 (run_id,)).fetchone()
+        old = refusal()
+        assert old["execution_epoch"] == row["execution_epoch"]
+        non_refusal = owner.execute("SELECT audit_id FROM recon.workflow_audit WHERE run_id=%s AND event='run_started'",
+                                    (run_id,)).fetchone()["audit_id"]
+        ledger.append_audit(owner, other.run_id, ledger.AuditEvent.RESUME_REFUSED, PRINCIPAL.actor_ref,
+                            "resume_context_mismatch")
+        other_id = owner.execute("SELECT audit_id FROM recon.workflow_audit WHERE run_id=%s AND event='resume_refused'",
+                                 (other.run_id,)).fetchone()["audit_id"]
+        for invalid_id in (non_refusal, other_id):
+            with pytest.raises(ValueError, match="^run_not_abandonable$"):
+                ledger.abandon_run(owner, run_id, invalid_id, approver, "resume_context_mismatch")
+        with pytest.raises(ValueError, match="^run_not_abandonable$"):
+            ledger.abandon_run(owner, run_id, old["audit_id"], approver, "checkpoint_invalid")
+        with monkeypatch.context() as patch:
+            patch.setattr(runs, "_record_digest", interrupt_after_collect)
+            assert runs.resume_run(run_id, fixture.deps, PRINCIPAL, allow, fixture.app,
+                                   operations_policy=OPERATIONS).code == "db_unavailable"
+        after = runs._record(owner, run_id)
+        assert after["execution_epoch"] == old["execution_epoch"] + 1
+        with pytest.raises(ValueError, match="^run_not_abandonable$"):
+            ledger.abandon_run(owner, run_id, old["audit_id"], approver, "resume_context_mismatch")
+        assert runs._record(owner, run_id)["lifecycle"] == "running"
+        fresh = refusal()
+        second = refusal()
+        assert fresh["execution_epoch"] == second["execution_epoch"] == after["execution_epoch"]
+        assert fresh["audit_id"] != second["audit_id"]
+        ledger.abandon_run(owner, run_id, fresh["audit_id"], approver, "resume_context_mismatch")
+        assert runs._record(owner, run_id)["lifecycle"] == "failed"
+        abandoned = owner.execute("SELECT refusal_audit_id FROM recon.workflow_audit "
+                                  "WHERE run_id=%s AND event='run_abandoned'", (run_id,)).fetchone()
+        assert abandoned["refusal_audit_id"] == fresh["audit_id"]
+
+
+
+def test_r7b_status_uses_one_snapshot_across_knowledge_revocation(workflow_database, monkeypatch):
+    fixture = workflow_database
+    result = start(fixture)
+    original = runs._recorded_knowledge_permitted
+    source = fixture.deps.kb.docs[1]
+    def revoke_after_check(conn, run_id):
+        original(conn, run_id)
+        with connect(fixture.owner) as owner:
+            with owner.transaction():
+                owner.execute("UPDATE recon.knowledge_doc SET approval_status='withdrawn' "
+                              "WHERE doc_id=%s AND version=%s", (source.id, source.version))
+                owner.execute("DELETE FROM recon.access_current WHERE doc_id=%s AND version=%s",
+                              (source.id, source.version))
+    with monkeypatch.context() as patch:
+        patch.setattr(runs, "_recorded_knowledge_permitted", revoke_after_check)
+        assert runs.get_run_status(result.run_id, PRINCIPAL, allow, fixture.app,
+                                   deps=fixture.deps, operations_policy=OPERATIONS) == result
+    with pytest.raises(runs.RunRefused, match="^knowledge_unapproved$"):
+        runs.get_run_status(result.run_id, PRINCIPAL, allow, fixture.app,
+                            deps=fixture.deps, operations_policy=OPERATIONS)
+
+
+@pytest.mark.parametrize("reason", sorted(runs.ABANDONABLE_REASONS))
+def test_r7b_abandonable_refusal_audited_with_session_lock(workflow_database, monkeypatch, reason):
+    from dataclasses import replace
+
+    fixture = workflow_database
+    with monkeypatch.context() as patch:
+        patch.setattr(runs, "_execute", lambda *a, **kw: (_ for _ in ()).throw(runs.RunRefused("db_unavailable")))
+        with pytest.raises(runs.RunRefused, match="db_unavailable"):
+            start(fixture)
+    with connect(fixture.owner) as owner:
+        run_id = owner.execute("SELECT run_id FROM recon.workflow_run WHERE lifecycle='running'").fetchone()["run_id"]
+    captured = []
+    original_audit = runs._audit
+    def audit_with_lock_check(conn, row, event, principal, audit_reason=None):
+        if event == ledger.AuditEvent.RESUME_REFUSED:
+            locked = conn.execute("SELECT " + runs._FENCE_LOCK + " AS locked", runs._fence_key(run_id)).fetchone()["locked"]
+            captured.append((audit_reason, locked))
+        return original_audit(conn, row, event, principal, audit_reason)
+    monkeypatch.setattr(runs, "_audit", audit_with_lock_check)
+    deps = fixture.deps
+    if reason == "resume_version_incompatible":
+        monkeypatch.setattr(runs, "_VERSIONS", ("graph.changed", runs.STATE_SCHEMA_VERSION))
+    elif reason == "resume_context_mismatch":
+        deps = replace(deps, rules={"items": []})
+    else:
+        assert reason == "checkpoint_invalid"
+        monkeypatch.setattr(runs, "load_state", lambda *_: (_ for _ in ()).throw(checkpoint.CheckpointInvalid()))
+    outcome = runs.resume_run(run_id, deps, PRINCIPAL, allow, fixture.app, operations_policy=OPERATIONS)
+    assert outcome.code == reason
+    assert captured == [(reason, True)]
+    # Refusals before lock acquisition are authorization, KMS and contention outcomes only.
+    pre_lock_reasons = {"permission_denied", "access_sync_unverified", "knowledge_unapproved", "run_busy"}
+    assert pre_lock_reasons.isdisjoint(runs.ABANDONABLE_REASONS)
+    assert runs.resume_run(run_id, deps, PRINCIPAL, lambda *_: False, fixture.app,
+                           operations_policy=OPERATIONS).code == "run_not_found"
+    assert captured[-1] == ("permission_denied", False)
+
+
+def test_r7b_abandon_audit_reference_constraints(workflow_database):
+    fixture = workflow_database
+    result = start(fixture)
+    with connect(fixture.owner) as owner:
+        original = owner.execute("SELECT audit_id FROM recon.workflow_audit WHERE run_id=%s LIMIT 1",
+                                 (result.run_id,)).fetchone()["audit_id"]
+        sql = """INSERT INTO recon.workflow_audit
+                 (run_id,execution_epoch,event,actor_ref,graph_version,state_schema_version,refusal_audit_id)
+                 SELECT run_id,execution_epoch,%s,requested_by,graph_version,state_schema_version,%s
+                 FROM recon.workflow_run WHERE run_id=%s"""
+        for event, refusal_id, state in (("run_abandoned", None, "23514"),
+                                          ("resume_refused", original, "23514"),
+                                          ("run_abandoned", 9223372036854775807, "23503")):
+            with pytest.raises(Exception) as error:
+                owner.execute(sql, (event, refusal_id, result.run_id))
+            assert error.value.sqlstate == state

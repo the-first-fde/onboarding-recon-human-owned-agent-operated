@@ -342,7 +342,7 @@ python scripts/db_run.py migration -- python -m alembic current        # 버전 
 - 리비전 `0001_kms_schema` 은 `recon` 스키마에 다음 표를 만든다: `index_version` · `knowledge_doc` · `knowledge_pending` · `knowledge_doc_item` · `index_version_doc` · `access_current` · `doc_relation` · `knowledge_history` · `access_sync_state`
 - 리비전 `0002_runtime_grants` 는 표를 바꾸지 않고 실행 역할 권한만 13-1 매트릭스로 맞춘다 (#68). 마이그레이션은 마이그레이션 역할로만 실행하고, 실행 역할 접속 정보로는 실패한다
 - 이 PR 이 머지되기 전에 0001 을 고쳐 왔으므로, 그 사이 이전 0001 로 만든 로컬 DB 는 `alembic downgrade base` 뒤 다시 `upgrade head` 한다(이력이 지워지므로 개발 DB 에서만)
-- 리비전 `0003_workflow_runs` 는 LangGraph 체크포인트 표 4개(`checkpoint_migrations` · `checkpoints` · `checkpoint_blobs` · `checkpoint_writes`, `langgraph-checkpoint-postgres` 3.2.1 의 `MIGRATIONS` 10개와 같은 정의, 인덱스는 빈 표라 비동시 생성)와 실행 등록 `workflow_run` · 단계 digest `workflow_step_digest` · 감사 원장 `workflow_audit` · 검토 회차 `review_round` · 검토 결정 `review_decision` 을 만들고 실행 역할 권한을 13-1 매트릭스로 준다 (E13-02 #19, 14절). `checkpoint_migrations` 에 v0 ~ 9 를 넣어 라이브러리 버전 표와 맞춘다 — 라이브러리 `setup()` 을 쓰지 않는다
+- 리비전 `0003_workflow_runs` 는 LangGraph 체크포인트 표 4개(`checkpoint_migrations` · `checkpoints` · `checkpoint_blobs` · `checkpoint_writes`, `langgraph-checkpoint-postgres` 3.2.1 의 `MIGRATIONS` 10개와 같은 정의, 인덱스는 빈 표라 비동시 생성)와 실행 등록 `workflow_run` · 실행 지식판 `workflow_run_knowledge` · 단계 digest `workflow_step_digest` · 감사 원장 `workflow_audit` · 검토 회차 `review_round` · 검토 결정 `review_decision` 을 만들고 실행 역할 권한을 13-1 매트릭스로 준다 (E13-02 #19, 14절). `checkpoint_migrations` 에 v0 ~ 9 를 넣어 라이브러리 버전 표와 맞춘다 — 라이브러리 `setup()` 을 쓰지 않는다
 - `downgrade 0002_runtime_grants` 는 0003 의 표 · 함수를 지운다. 감사 · 결정 이력도 사라지므로 개발 · 테스트 DB 에서만 쓴다
 - `downgrade base` 는 이 리비전이 만든 표 · 함수만 지운다. 이력도 함께 사라지므로 개발 · 테스트 DB 에서만 쓴다. `downgrade 0001_kms_schema` 는 실행 역할 권한만 회수한다(13-3 롤백)
 
@@ -468,7 +468,7 @@ Phase B 가 실패해 롤백돼도 Phase A 에서 막은 권한은 되살아나�
 | `checkpoint_blobs` | ● | ● | | |
 | `checkpoint_writes` | ● | ● | `channel` · `type` · `blob` 칸만 (라이브러리 UPSERT) | |
 | `workflow_run` | ● | ● | `lifecycle` · `analysis` · `reason` · `steps` · `proposal_ids` · `prompt_version` · `execution_epoch` · `finished_at` · `updated_at` 칸만 | |
-| `workflow_step_digest` · `workflow_audit` · `review_round` · `review_decision` | ● | ● | | |
+| `workflow_run_knowledge` · `workflow_step_digest` · `workflow_audit` · `review_round` · `review_decision` | ● | ● | | |
 
 - 모든 표: TRUNCATE · REFERENCES · TRIGGER · MAINTAIN 없음. ALTER · DROP · `DISABLE TRIGGER` 는 소유자만 된다
 - identity 시퀀스 3개는 SELECT 만(`kms_consistency` 가 `last_value` 를 읽음). identity 칸 INSERT 는 시퀀스 권한을 쓰지 않으며, `nextval` · `setval` 직접 호출은 거부된다 (2026-12-11 PG 18.7 실측)
@@ -735,8 +735,9 @@ DELETE FROM recon.alembic_version;
 |---|---|---|
 | 체크포인트 4개 | LangGraph 재개용 기술 데이터. 상태 채널(`WorkflowState`)과 내부 채널만 | 실행 역할은 쓰기(UPSERT)만. 삭제는 14-4 |
 | `workflow_run` | run ↔ thread 1:1 고정 · 요청자 · 판 · 입력 digest(고정 칸) + 공개 결과 요약(종료 처리 때 기록) | 고정 칸은 권한 · 트리거로 변경 불가. 종료 상태 행은 트리거가 모든 변경 거부 |
+| `workflow_run_knowledge` | 실행 등록 때 그 실행이 볼 수 있던 지식판 `(doc_id, version)` 과 당시 접근 범위. 체크포인트와 별개라 정리 뒤에도 남는다 | 추가 전용 |
 | `workflow_step_digest` | 노드별 임시 결과 digest(재개 때 문맥 재구성 검증) | 추가 전용 |
-| `workflow_audit` | 누가 언제 실행 · 재개 · 정리했는지, 거부 사유 코드 | 추가 전용(UPDATE · DELETE · TRUNCATE 트리거 거부, `recorded_at` 은 DB 시각) |
+| `workflow_audit` | 누가 언제 실행 · 재개 · 정리했는지, 거부 사유 코드, 기록 당시 `execution_epoch`, 폐기(`run_abandoned`)의 근거 거부 감사 id | 추가 전용(UPDATE · DELETE · TRUNCATE 트리거 거부, `recorded_at` 은 DB 시각) |
 | `review_round` · `review_decision` | 서버가 연 검토 회차(대상 판 digest 고정, 서버 발급 불투명 참조 `round_ref`)와 결정. 키 `(run_id, proposal_id, decision_version)`. 결정 요청은 `round_ref` 로 회차에 귀속된다 | 추가 전용. 결정 값은 `approve` · `reject` 저장 값만(업무 흐름은 #30) |
 
 체크포인트 이력을 감사 원장으로 쓰지 않는다. 체크포인트를 지워도 등록 · 요약 · 감사 · 결정은 남는다. 모든 칸에는 안전 식별자 · 코드 · 판 · digest · 시각만 들어간다(원문 · 예외 메시지 · 접속 주소 · 비밀 없음).
@@ -749,7 +750,9 @@ DELETE FROM recon.alembic_version;
 
 ### 14-3. 재개가 확인하는 것
 
-요청자 일치 · 현재 권한(잠금 전과 뒤 두 번) · 종료 여부 · 그래프 / 상태 스키마 판 · `access_sync_state='verified'` · 파일 KMS 실제 입력(승인 목록 판 · 내용 · 권한 상한)과 `access_current` · DB 에 등록된 지식판(`knowledge_doc` 의 승인 상태 · 내용 해시 · 관측 메타데이터 · 적용 기간 · 승인 목록 해시, `access_current.source_file_hash`)과 실제 실행 입력의 일치(시작 · 재개 · 조회 모두, 다르면 `knowledge_unapproved`, 등록 · 체크포인트 전에 거부) · 운영 멈춤 · 체크포인트 strict 복원 · 등록 행 대조 · 입력 digest · 노드별 digest. 하나라도 실패하면 노드를 돌리지 않고 고정 코드로 거부한다. 요청자가 아니거나 없는 run 은 같은 `run_not_found` 이고 감사 행을 남기지 않는다(임의 run 에 기록을 쌓거나 존재를 추론하는 경로 차단). 조회도 같은 현재 권한 · 정책 · 지식판 확인을 거치되(종료 run 포함) DB 에 쓰지 않고 잠금도 잡지 않는다. 그래프 / 상태 스키마 판과 입력 digest 대조는 `running` run 에만 한다(종료 run 은 등록 행 요약을 돌려준다). 드라이버 · 연결 장애는 `db_unavailable` 이고 체크포인트 손상(`checkpoint_invalid`)과 구분한다.
+요청자 일치 · 현재 권한(잠금 전과 뒤 두 번) · 종료 여부 · 그래프 / 상태 스키마 판 · `access_sync_state='verified'` · 파일 KMS 실제 입력(승인 목록 판 · 내용 · 권한 상한)과 `access_current` · DB 에 등록된 지식판(`knowledge_doc` 의 승인 상태 · 내용 해시 · 관측 메타데이터 · 적용 기간 · 승인 목록 해시, `access_current.source_file_hash`)과 실제 실행 입력의 일치(시작 · 재개 · 조회 모두, 다르면 `knowledge_unapproved`, 등록 · 체크포인트 전에 거부) · 운영 멈춤 · 체크포인트 strict 복원 · 등록 행 대조 · 입력 digest · 노드별 digest. 하나라도 실패하면 노드를 돌리지 않고 고정 코드로 거부한다. 요청자가 아니거나 없는 run 은 같은 `run_not_found` 이고 감사 행을 남기지 않는다(임의 run 에 기록을 쌓거나 존재를 추론하는 경로 차단). 조회도 같은 현재 권한 · 정책 · 지식판 확인을 거치되(종료 run 포함) DB 에 쓰지 않고 잠금도 잡지 않는다. 그래프 / 상태 스키마 판과 입력 digest 대조는 재개 가능성 검사라 `running` run 에만 한다(종료 run 은 등록 행 요약을 돌려준다).
+
+**실행에 쓴 지식판의 현재 접근 권한.** 재개 가능성 검사와 접근 권한 검사는 따로 한다. 조회 · 재개는 run 의 lifecycle 과 상관없이 `workflow_run_knowledge` 에 기록된 판마다 `knowledge_doc` 승인 상태가 `approved` 이고 `access_current` 행이 있으며 현재 범위가 기록 범위보다 좁지 않은지 확인한다. KMS 동기화는 승인 목록에서 빠진 판을 `withdrawn` 으로 바꾸고 접근 행을 지우므로, 실행에 쓴 판이 철회되거나 현재 KMS 에서 빠지면 남은 판이 정상이어도 `knowledge_unapproved` 로 거부한다. 이 기록은 체크포인트와 별개라 정리 전 · 후 결과가 같다. 조회의 DB 읽기는 한 `REPEATABLE READ READ ONLY` 트랜잭션 안에서 해서, 동시에 끝난 KMS 동기화의 철회 전 또는 후 한 시점으로만 판정한다. 드라이버 · 연결 장애는 `db_unavailable` 이고 체크포인트 손상(`checkpoint_invalid`)과 구분한다.
 
 **저장 경계 사이 중단 복구.** 체크포인트(또는 노드 pending writes) 저장과 단계 digest 기록은 다른 커밋이다. 그래서 digest 를 **먼저** 기록한다 — 노드가 성공하면 결과를 돌려주기 전에 그 단계 digest 를 fence 아래에서 기록하고, 그 뒤에 LangGraph 가 결과를 저장한다. 따라서 저장된 결과가 있는 단계에는 항상 digest 가 있고, 어느 경계에서 중단돼도 재개는 기록된 digest 로 재생 결과를 대조한다. 결과 없이 digest 만 남은 단계는 다시 실행해 같은 digest 일 때만 이어 가고, 다르면 `resume_context_mismatch`(입력 변경)다. 결과가 있는데 digest 가 없으면 `checkpoint_invalid` 다. 현재 입력으로 digest 를 다시 만들어 믿는 경로는 없다.
 
@@ -771,11 +774,13 @@ python scripts/db_run.py migration -- python scripts/workflow_checkpoint_purge.p
 재개가 영구 거부(`checkpoint_invalid` · `resume_version_incompatible` · `resume_context_mismatch`)된 run 은 `running` 에 남는다(자동 종료 없음 — 입력을 되돌리면 풀리는 경우가 있다). 새 실행으로 대신하기로 사람이 정하면 마이그레이션 역할로 종료한다.
 
 ```bash
-python scripts/db_run.py migration -- python scripts/workflow_run_abandon.py --run-id <run_id> --approved-by <승인자 참조> --reason <거부 코드>
+python scripts/db_run.py migration -- python scripts/workflow_run_abandon.py --run-id <run_id> --approved-by <승인자 참조> --refusal-id <거부 감사 id> --reason <거부 코드>
 ```
 
-- `running` 이고, 실행 잠금을 얻을 수 있고(실행 중이면 거부), 마지막 `resume_refused` 감사 사유가 `--reason` 과 같은 영구 거부 코드일 때만 받는다. 일시 거부(`operations_halted` · 권한 등)는 받지 않는다
-- `failed` · 그 사유로 바꾸고 epoch 를 올려 남은 실행을 막으며, 감사 `run_abandoned`(승인자 포함)를 같은 트랜잭션에 남긴다. 감사 · 결정 · digest 는 지우지 않는다
+- 승인은 특정 거부 기록에 귀속된다. `--refusal-id` 는 그 run 의 `resume_refused` 감사 행 id 다
+- `running` 이고, 실행 잠금을 얻을 수 있고(실행 중이면 거부), 그 거부 기록의 사유가 `--reason` 과 같은 영구 거부 코드이며, 거부 기록 당시 `execution_epoch` 가 지금과 같을 때만 받는다. 거부 뒤 새 재개가 시작됐으면(epoch 증가) 이전 거부로는 종료하지 않는다 — 새 거부 기록으로 다시 승인한다. 일시 거부(`operations_halted` · 권한 등)는 받지 않는다
+- 폐기할 수 있는 거부 사유는 모두 실행 잠금을 쥔 뒤에만 기록되므로 거부 기록의 epoch 는 그 시도의 epoch 다
+- `failed` · 그 사유로 바꾸고 epoch 를 올려 남은 실행을 막으며, 감사 `run_abandoned`(승인자 · 근거 거부 감사 id 포함)를 같은 트랜잭션에 남긴다. 감사 · 결정 · digest 는 지우지 않는다
 - 그 뒤 14-4 로 체크포인트를 정리할 수 있다
 
 ### 14-6. 복구 · 롤백

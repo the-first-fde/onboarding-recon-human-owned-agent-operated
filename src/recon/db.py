@@ -40,6 +40,7 @@ RUNTIME_PRIVILEGES = {
         "execution_epoch", "finished_at", "updated_at",
     )),
     "workflow_step_digest": (("SELECT", "INSERT"), ()),
+    "workflow_run_knowledge": (("SELECT", "INSERT"), ()),
     "workflow_audit": (("SELECT", "INSERT"), ()),
     "review_round": (("SELECT", "INSERT"), ()),
     "review_decision": (("SELECT", "INSERT"), ()),

@@ -263,7 +263,13 @@ def test_persisted_entry_points_disable_tracing_through_graph_restore_and_failur
         def __exit__(self, *args):
             return None
 
-        def execute(self, sql, params):
+        def transaction(self):
+            from contextlib import nullcontext
+            return nullcontext()
+
+        def execute(self, sql, params=()):
+            if sql == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY":
+                return None
             assert "FROM recon.workflow_step_digest" in sql
             return [{"node": node, "digest": value} for node, value in digests[params[0]].items()]
 
@@ -302,6 +308,7 @@ def test_persisted_entry_points_disable_tracing_through_graph_restore_and_failur
         return result
 
     monkeypatch.setattr(runs, "_connect", lambda _: (Connection(), saver_without_sql))
+    monkeypatch.setattr(runs, "_recorded_knowledge_permitted", lambda *_: None)
     monkeypatch.setattr(runs, "_policy_scope", prepare_scope)
     monkeypatch.setattr(runs, "_register", register)
     monkeypatch.setattr(runs, "_record", lambda _, run_id: rows.get(run_id))
@@ -491,6 +498,7 @@ def test_r6_resume_verifies_original_digest_at_each_write_boundary(
         return state
 
     monkeypatch.setattr(runs, "_record_digest", record)
+    monkeypatch.setattr(runs, "_recorded_knowledge_permitted", lambda *_: None)
     monkeypatch.setattr(runs, "_policy_scope", prepare_scope)
     monkeypatch.setattr(runs, "_begin_epoch", lambda *_: 1)
     monkeypatch.setattr(runs, "_finish", finish)

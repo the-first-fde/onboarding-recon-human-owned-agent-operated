@@ -74,3 +74,33 @@ def test_r6_unknown_round_ref_is_rejected():
     outcome = record_decision(conn, "run-example", "template@policy@v1/ON-57/modify",
                               "round-" + "a" * 32, "approve", "fixture-actor", subject)
     assert outcome.code == "decision_subject_changed"
+
+
+@pytest.mark.parametrize("refusal_id", [0, -1, True, "1"])
+def test_abandon_rejects_invalid_refusal_id(refusal_id):
+    from recon.workflow.ledger import abandon_run
+
+    with pytest.raises(ValueError, match="invalid_abandon_request"):
+        abandon_run(None, "run-example", refusal_id, "fixture-actor", "checkpoint_invalid")
+
+
+def test_append_audit_rejects_missing_run():
+    from types import SimpleNamespace
+    from recon.workflow.ledger import AuditEvent, append_audit
+
+    conn = SimpleNamespace(execute=lambda *args: SimpleNamespace(rowcount=0))
+    with pytest.raises(ValueError, match="^invalid_audit_record$"):
+        append_audit(conn, "run-missing", AuditEvent.RESUME_REFUSED, "fixture-actor",
+                     "resume_context_mismatch")
+
+
+def test_abandon_audit_retains_selected_refusal_id():
+    from types import SimpleNamespace
+    from recon.workflow.ledger import AuditEvent, append_audit
+
+    calls = []
+    conn = SimpleNamespace(execute=lambda sql, params: calls.append((sql, params)) or SimpleNamespace(rowcount=1))
+    append_audit(conn, "run-example", AuditEvent.RUN_ABANDONED, "fixture-actor",
+                 "resume_context_mismatch", refusal_audit_id=42)
+    assert "refusal_audit_id" in calls[0][0]
+    assert 42 in calls[0][1]

@@ -112,12 +112,22 @@ def test_all_public_entry_points_disable_inherited_tracing(monkeypatch, deps):
 
     examined = []
 
+    class Connection:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return None
+        def transaction(self):
+            return nullcontext()
+        def execute(self, statement):
+            assert statement == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"
+
     def connect(_):
         assert tracing_is_enabled() is False
         assert tracing_v2_callback_var.get() is None
         assert var_child_runnable_config.get() is None
         examined.append(True)
-        return nullcontext(object()), object()
+        return Connection(), object()
 
     monkeypatch.setattr(runs, "_connect", connect)
     monkeypatch.setattr(runs, "_record", lambda *_: None)
@@ -192,6 +202,8 @@ def test_approval_checks_original_edition_when_observation_projects_dates(deps, 
 
     class Connection:
         def execute(self, statement, params=()):
+            if "recon.workflow_run_knowledge" in statement:
+                return SimpleNamespace(fetchone=lambda: None)
             assert "recon.access_sync_state" in statement
             return SimpleNamespace(
                 fetchone=lambda: {"status": "verified"},
@@ -273,8 +285,16 @@ def test_status_rechecks_current_policy_without_writes(deps, monkeypatch):
         def __exit__(self, *args):
             return None
 
+        def transaction(self):
+            from contextlib import nullcontext
+            return nullcontext()
+
         def execute(self, statement, params=()):
+            if statement == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY":
+                return None
             assert statement.lstrip().startswith("SELECT") and "pg_advisory" not in statement
+            if "recon.workflow_run_knowledge" in statement:
+                return SimpleNamespace(fetchone=lambda: None)
             assert "recon.access_sync_state" in statement
             return SimpleNamespace(
                 fetchone=lambda: {"status": "verified" if self.verified else "syncing"},
@@ -505,3 +525,49 @@ def test_r6_step_digests_detect_changes_hidden_from_state_updates(deps):
     assert first[1]["draft_valid"] == 1
     assert first[:2] == second[:2]
     assert first[2] != second[2]
+
+
+def test_recorded_knowledge_rejects_withdrawn_or_narrowed():
+    import pytest
+    from types import SimpleNamespace
+    from recon.workflow.runs import RunRefused, _recorded_knowledge_permitted
+
+    class Connection:
+        def __init__(self, status, invalid):
+            self.status, self.invalid = status, invalid
+
+        def execute(self, sql, params=()):
+            row = {"status": self.status} if "access_sync_state" in sql else ({"invalid": True} if self.invalid else None)
+            return SimpleNamespace(fetchone=lambda: row)
+
+    _recorded_knowledge_permitted(Connection("verified", False), "run-example")
+    with pytest.raises(RunRefused, match="knowledge_unapproved"):
+        _recorded_knowledge_permitted(Connection("verified", True), "run-example")
+    with pytest.raises(RunRefused, match="access_sync_unverified"):
+        _recorded_knowledge_permitted(Connection("unverified", False), "run-example")
+
+
+def test_status_starts_read_only_repeatable_read_before_any_read(monkeypatch):
+    import pytest
+    from contextlib import contextmanager
+    from recon.workflow import runs
+
+    calls = []
+    class Connection:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return None
+        @contextmanager
+        def transaction(self):
+            calls.append("begin")
+            yield
+        def execute(self, statement, *args):
+            calls.append(statement)
+    conn = Connection()
+    monkeypatch.setattr(runs, "_runtime", lambda: None)
+    monkeypatch.setattr(runs, "_connect", lambda _: (conn, None))
+    monkeypatch.setattr(runs, "_record", lambda *_: calls.append("read") or None)
+    with pytest.raises(runs.RunRefused, match="run_not_found"):
+        runs.get_run_status("run-example", runs.RunPrincipal(actor_ref="fixture-owner"), None, None)
+    assert calls == ["begin", "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY", "read"]

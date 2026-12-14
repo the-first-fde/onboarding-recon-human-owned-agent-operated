@@ -61,13 +61,14 @@ _TABLES = {
         "execution_epoch", "finished_at", "updated_at",
     )),
     "workflow_step_digest": (("SELECT", "INSERT"), ()),
+    "workflow_run_knowledge": (("SELECT", "INSERT"), ()),
     "workflow_audit": (("SELECT", "INSERT"), ()),
     "review_round": (("SELECT", "INSERT"), ()),
     "review_decision": (("SELECT", "INSERT"), ()),
 }
 
 _DIGESTS = ("knowledge_digest", "rules_digest", "policy_digest", "decisions_digest", "prompt_digest")
-_IMMUTABLE = ("workflow_step_digest", "workflow_audit", "review_round", "review_decision")
+_IMMUTABLE = ("workflow_run_knowledge", "workflow_step_digest", "workflow_audit", "review_round", "review_decision")
 _REF = "^[A-Za-z0-9가-힣ㄱ-ㅎㅏ-ㅣ_.:#/\\-]{1,128}$"
 _PROPOSAL = "^[A-Za-z0-9][A-Za-z0-9._@/\\-]{0,127}$"
 
@@ -105,6 +106,13 @@ def upgrade():
         CHECK ((lifecycle = 'completed') = (analysis IS NOT NULL)),
         CHECK ((lifecycle = 'running') = (reason IS NULL))
     )""")
+    op.execute("""CREATE TABLE recon.workflow_run_knowledge (
+        run_id text NOT NULL REFERENCES recon.workflow_run,
+        doc_id text NOT NULL, version text NOT NULL,
+        access_scope text NOT NULL CHECK (access_scope IN ('llm_allowed', 'code_only')),
+        PRIMARY KEY (run_id, doc_id, version),
+        FOREIGN KEY (doc_id, version) REFERENCES recon.knowledge_doc (doc_id, version)
+    )""")
     op.execute("""CREATE TABLE recon.workflow_step_digest (
         run_id text NOT NULL REFERENCES recon.workflow_run,
         node text NOT NULL CHECK (node IN ('collect', 'classify_signal', 'select_template',
@@ -116,9 +124,12 @@ def upgrade():
     op.execute(f"""CREATE TABLE recon.workflow_audit (
         audit_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
         run_id text NOT NULL REFERENCES recon.workflow_run,
+        execution_epoch bigint NOT NULL CHECK (execution_epoch >= 0),
         event text NOT NULL CHECK (event IN ('run_started', 'run_finished', 'resume_requested',
             'run_resumed', 'resume_refused', 'run_abandoned', 'checkpoints_purged', 'decision_recorded',
             'decision_duplicate', 'decision_conflict')),
+        refusal_audit_id bigint REFERENCES recon.workflow_audit(audit_id),
+        CHECK ((event = 'run_abandoned') = (refusal_audit_id IS NOT NULL)),
         actor_ref text NOT NULL CHECK (actor_ref ~ '{_REF}'),
         reason text CHECK (reason ~ '^[a-z][a-z0-9_]{{0,63}}$'),
         graph_version text NOT NULL CHECK (graph_version ~ '{_REF}'),
@@ -149,7 +160,7 @@ def upgrade():
                        FOR EACH ROW EXECUTE FUNCTION recon.reject_immutable()""")
         op.execute(f"""CREATE TRIGGER {table}_no_truncate BEFORE TRUNCATE ON recon.{table}
                        FOR EACH STATEMENT EXECUTE FUNCTION recon.reject_immutable()""")
-        if table != "review_round":
+        if table not in {"review_round", "workflow_run_knowledge"}:
             op.execute(f"""CREATE TRIGGER {table}_timestamp BEFORE INSERT ON recon.{table}
                            FOR EACH ROW EXECUTE FUNCTION recon.history_recorded_at()""")
     fixed = ("run_id", "thread_id", "requested_by", "mode", "as_of", "signal_ref",
@@ -181,7 +192,7 @@ def downgrade():
     conn = op.get_bind()
     import_module("migrations.versions.0002_runtime_grants")._role(conn)
     for table in ("review_decision", "review_round", "workflow_audit", "workflow_step_digest",
-                  "workflow_run", "checkpoint_writes", "checkpoint_blobs", "checkpoints",
+                  "workflow_run_knowledge", "workflow_run", "checkpoint_writes", "checkpoint_blobs", "checkpoints",
                   "checkpoint_migrations"):
         op.execute(f"DROP TABLE recon.{table}")
     op.execute("DROP FUNCTION recon.protect_workflow_run()")

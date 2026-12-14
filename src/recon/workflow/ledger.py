@@ -36,16 +36,18 @@ class AuditEvent(StrEnum):
 
 
 def append_audit(conn, run_id, event, actor_ref, reason=None,
-                 versions=(GRAPH_VERSION, STATE_SCHEMA_VERSION)):
+                 versions=(GRAPH_VERSION, STATE_SCHEMA_VERSION), *, refusal_audit_id=None):
     if (not all(map(is_safe_ref, (run_id, actor_ref, *versions)))
             or (reason is not None and reason not in REFUSALS)):
         raise ValueError("invalid_audit_record")
-    conn.execute(
+    result = conn.execute(
         """INSERT INTO recon.workflow_audit
-           (run_id,event,actor_ref,reason,graph_version,state_schema_version)
-           VALUES (%s,%s,%s,%s,%s,%s)""",
-        (run_id, AuditEvent(event).value, actor_ref, reason, *versions),
+           (run_id,event,actor_ref,reason,graph_version,state_schema_version,execution_epoch,refusal_audit_id)
+           SELECT %s,%s,%s,%s,%s,%s,execution_epoch,%s FROM recon.workflow_run WHERE run_id=%s""",
+        (run_id, AuditEvent(event).value, actor_ref, reason, *versions, refusal_audit_id, run_id),
     )
+    if result.rowcount != 1:
+        raise ValueError("invalid_audit_record")
 
 
 HexDigest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
@@ -164,8 +166,9 @@ def record_decision(conn, run_id, proposal_id, round_ref, decision, actor_ref, s
         return DecisionOutcome("decision_conflict", version)
 
 
-def abandon_run(conn, run_id, actor_ref, reason):
-    if reason not in ABANDONABLE_REASONS or not all(map(is_safe_ref, (run_id, actor_ref))):
+def abandon_run(conn, run_id, refusal_id, actor_ref, reason):
+    if (type(refusal_id) is not int or refusal_id <= 0 or reason not in ABANDONABLE_REASONS
+            or not all(map(is_safe_ref, (run_id, actor_ref)))):
         raise ValueError("invalid_abandon_request")
     with conn.transaction():
         locked = conn.execute("SELECT pg_try_advisory_xact_lock(%s::int,%s::int) AS locked",
@@ -176,16 +179,19 @@ def abandon_run(conn, run_id, actor_ref, reason):
             """UPDATE recon.workflow_run
                SET lifecycle='failed',reason=%s,execution_epoch=execution_epoch+1,
                    updated_at=now(),finished_at=now()
-               WHERE run_id=%s AND lifecycle='running' AND %s=(
-                   SELECT reason FROM recon.workflow_audit
-                   WHERE run_id=%s AND event='resume_refused' ORDER BY audit_id DESC LIMIT 1)
+               WHERE run_id=%s AND lifecycle='running' AND EXISTS (
+                   SELECT 1 FROM recon.workflow_audit a
+                   WHERE a.audit_id=%s AND a.run_id=recon.workflow_run.run_id
+                     AND a.event='resume_refused' AND a.reason=%s
+                     AND a.execution_epoch=recon.workflow_run.execution_epoch)
                RETURNING graph_version,state_schema_version""",
-            (reason, run_id, reason, run_id),
+            (reason, run_id, refusal_id, reason),
         ).fetchone()
         if row is None:
             raise ValueError("run_not_abandonable")
         append_audit(conn, run_id, AuditEvent.RUN_ABANDONED, actor_ref, reason,
-                     versions=(row["graph_version"], row["state_schema_version"]))
+                     versions=(row["graph_version"], row["state_schema_version"]),
+                     refusal_audit_id=refusal_id)
 
 
 def purge_checkpoints(conn, run_id, actor_ref):

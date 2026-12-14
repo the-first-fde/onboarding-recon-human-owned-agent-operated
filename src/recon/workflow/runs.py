@@ -151,6 +151,25 @@ def _begin_epoch(conn, row):
     return result["execution_epoch"]
 
 
+def _recorded_knowledge_permitted(conn, run_id):
+    if conn.execute("SELECT status FROM recon.access_sync_state WHERE id=1").fetchone() != {
+        "status": "verified",
+    }:
+        raise RunRefused("access_sync_unverified")
+    invalid = conn.execute(
+        """SELECT 1 AS invalid FROM recon.workflow_run_knowledge recorded
+           LEFT JOIN recon.knowledge_doc doc USING (doc_id, version)
+           LEFT JOIN recon.access_current current_access USING (doc_id, version)
+           WHERE recorded.run_id=%s AND (
+               doc.approval_status IS DISTINCT FROM 'approved'
+               OR current_access.access_scope IS NULL
+               OR (recorded.access_scope='llm_allowed' AND current_access.access_scope <> 'llm_allowed')
+           ) LIMIT 1""", (run_id,),
+    ).fetchone()
+    if invalid is not None:
+        raise RunRefused("knowledge_unapproved")
+
+
 def _policy_scope(conn, request, deps, operations_policy, *, expected=None, knowledge_only=False):
     if conn.execute("SELECT status FROM recon.access_sync_state WHERE id=1").fetchone() != {
         "status": "verified",
@@ -279,6 +298,12 @@ def _register(conn, request, scope, deps, principal):
                        %(knowledge_digest)s,%(rules_digest)s,%(policy_digest)s,%(decisions_digest)s,
                        %(prompt_digest)s) RETURNING *""", row,
         ).fetchone()
+        for doc in scope.kb.docs:
+            conn.execute(
+                "INSERT INTO recon.workflow_run_knowledge (run_id,doc_id,version,access_scope) "
+                "VALUES (%s,%s,%s,%s)",
+                (saved["run_id"], doc.id, doc.version, doc.access_scope),
+            )
         _audit(conn, saved, AuditEvent.RUN_STARTED, principal)
     return saved
 
@@ -425,6 +450,7 @@ def start_run(
 
 
 def _resume_locked(conn, saver, row, deps, principal, operations_policy):
+    _recorded_knowledge_permitted(conn, row["run_id"])
     if row["lifecycle"] != "running":
         raise RunRefused("run_terminal")
     if _row_versions(row) != _VERSIONS:
@@ -487,6 +513,10 @@ def resume_run(
                     return ResumeOutcome(public or reason)
                 if not allowed:
                     return refuse("permission_denied", "run_not_found")
+                try:
+                    _recorded_knowledge_permitted(conn, run_id)
+                except RunRefused as error:
+                    return refuse(error.code)
                 if row["lifecycle"] == "running" and _row_versions(row) == _VERSIONS:
                     try:
                         _policy_scope(conn, _request(row), deps, operations_policy, knowledge_only=True)
@@ -523,40 +553,43 @@ def get_run_status(
         try:
             conn, saver = _connect(settings)
             with conn:
-                row = _record(conn, run_id)
-                if row is None or principal.actor_ref != row["requested_by"] or not _authorized(
-                    access_check, principal, run_id, "status",
-                ):
-                    raise RunRefused("run_not_found")
-                running = row["lifecycle"] == "running"
-                if running and _row_versions(row) != _VERSIONS:
-                    raise RunRefused("resume_version_incompatible")
-                if deps is None:
-                    raise RunRefused("access_policy_unavailable")
-                try:
-                    scope = _policy_scope(conn, _request(row), deps, operations_policy,
-                                          expected=row if running else None)
-                except ContextMismatch:
-                    raise RunRefused("resume_context_mismatch") from None
-                except (RunRefused, db.DbError, DatabaseDriverError):
-                    raise
-                except Exception:
-                    raise RunRefused("access_policy_unavailable") from None
-                if row["lifecycle"] != "running":
-                    return _view(row)
-                try:
-                    state = load_state(saver, row["thread_id"])
-                    if state is not None:
-                        _matches_registration(state, row)
-                        refs = {f"kms:{doc.id}@{doc.version}" for doc in scope.kb.docs}
-                        if {state.source_ref, state.template_ref} - {None} - refs:
-                            raise RunRefused("resume_context_mismatch")
-                    elif conn.execute(
-                        "SELECT 1 FROM recon.workflow_step_digest WHERE run_id=%s LIMIT 1", (run_id,),
-                    ).fetchone() is not None:
-                        raise CheckpointInvalid()
-                except CheckpointInvalid:
-                    return _view(row, reason="checkpoint_invalid")
-                return _view(row, state)
+                with conn.transaction():
+                    conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                    row = _record(conn, run_id)
+                    if row is None or principal.actor_ref != row["requested_by"] or not _authorized(
+                        access_check, principal, run_id, "status",
+                    ):
+                        raise RunRefused("run_not_found")
+                    _recorded_knowledge_permitted(conn, run_id)
+                    running = row["lifecycle"] == "running"
+                    if running and _row_versions(row) != _VERSIONS:
+                        raise RunRefused("resume_version_incompatible")
+                    if deps is None:
+                        raise RunRefused("access_policy_unavailable")
+                    try:
+                        scope = _policy_scope(conn, _request(row), deps, operations_policy,
+                                              expected=row if running else None)
+                    except ContextMismatch:
+                        raise RunRefused("resume_context_mismatch") from None
+                    except (RunRefused, db.DbError, DatabaseDriverError):
+                        raise
+                    except Exception:
+                        raise RunRefused("access_policy_unavailable") from None
+                    if row["lifecycle"] != "running":
+                        return _view(row)
+                    try:
+                        state = load_state(saver, row["thread_id"])
+                        if state is not None:
+                            _matches_registration(state, row)
+                            refs = {f"kms:{doc.id}@{doc.version}" for doc in scope.kb.docs}
+                            if {state.source_ref, state.template_ref} - {None} - refs:
+                                raise RunRefused("resume_context_mismatch")
+                        elif conn.execute(
+                            "SELECT 1 FROM recon.workflow_step_digest WHERE run_id=%s LIMIT 1", (run_id,),
+                        ).fetchone() is not None:
+                            raise CheckpointInvalid()
+                    except CheckpointInvalid:
+                        return _view(row, reason="checkpoint_invalid")
+                    return _view(row, state)
         except (db.DbError, DatabaseDriverError):
             raise RunRefused("db_unavailable") from None

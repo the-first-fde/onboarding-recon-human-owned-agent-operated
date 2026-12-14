@@ -6,10 +6,10 @@ from scripts import workflow_run_abandon as command
 
 
 ARGS = ["--run-id", "run-" + "a" * 32, "--approved-by", "fixture-approver",
-        "--reason", "checkpoint_invalid"]
+        "--reason", "checkpoint_invalid", "--refusal-id", "42"]
 
 
-@pytest.mark.parametrize("args", [ARGS[:2] + ARGS[4:], ARGS[:-1] + ["operations_halted"]])
+@pytest.mark.parametrize("args", [ARGS[:2] + ARGS[4:], ARGS[:5] + ["operations_halted"] + ARGS[6:]])
 def test_abandon_requires_approval_and_permanent_reason(args, monkeypatch):
     monkeypatch.setattr(command, "connect_psycopg", lambda *args, **kwargs: pytest.fail("connected"))
     with pytest.raises(SystemExit) as error:
@@ -32,4 +32,11 @@ def test_abandon_command_uses_migration_environment_and_settings(monkeypatch):
     monkeypatch.setattr(command, "open_checkpointer", lambda current: calls.append(current))
     monkeypatch.setattr(command, "abandon_run", lambda *args: calls.append(args))
     assert command.main(ARGS) == 0
-    assert calls == ["guard", "connect", conn, (conn, ARGS[1], ARGS[3], ARGS[5])]
+    assert calls == ["guard", "connect", conn, (conn, ARGS[1], 42, ARGS[3], ARGS[5])]
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "abc"])
+def test_abandon_requires_positive_refusal_id(value):
+    with pytest.raises(SystemExit) as error:
+        command.main(ARGS[:-1] + [value])
+    assert error.value.code == 2

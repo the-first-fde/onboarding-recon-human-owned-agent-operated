@@ -16,8 +16,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--approved-by", required=True)
+    parser.add_argument("--refusal-id", required=True)
     parser.add_argument("--reason", choices=sorted(ABANDONABLE_REASONS), required=True)
     args = parser.parse_args(argv)
+    if not args.refusal_id.isascii() or not args.refusal_id.isdecimal() or int(args.refusal_id) <= 0:
+        parser.error("invalid_abandon_request")
     if not re.fullmatch(r"run-[a-f0-9]{32}", args.run_id) or not all(
         map(is_safe_ref, (args.run_id, args.approved_by))
     ):
@@ -26,7 +29,7 @@ def main(argv=None):
         assert_migration_environment(os.environ)
         with connect_psycopg(load_migration_settings(), autocommit=True) as conn:
             open_checkpointer(conn)
-            abandon_run(conn, args.run_id, args.approved_by, args.reason)
+            abandon_run(conn, args.run_id, int(args.refusal_id), args.approved_by, args.reason)
     except (DbError, DatabaseDriverError):
         parser.exit(1, "db_unavailable\n")
     except ValueError as error:
