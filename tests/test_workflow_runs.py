@@ -1,5 +1,7 @@
 import json
 
+from conftest import clear_db_credentials
+
 from recon.workflow import nodes
 from recon.workflow.digests import step_digest
 from recon.workflow.scope import open_scope
@@ -98,6 +100,7 @@ def test_run_view_separates_execution_and_analysis():
 
 
 def test_all_public_entry_points_disable_inherited_tracing(monkeypatch, deps):
+    clear_db_credentials(monkeypatch)
     from contextlib import nullcontext
 
     import pytest
@@ -211,6 +214,7 @@ def test_workflow_run_sample_validates_as_json_schema():
 
 
 def test_status_rechecks_current_policy_without_writes(deps, monkeypatch):
+    clear_db_credentials(monkeypatch)
     from types import SimpleNamespace
 
     import pytest
@@ -315,6 +319,7 @@ def test_snapshot_preserves_driver_errors():
 
 
 def test_start_regenerates_unsafe_server_run_id_before_authorization(monkeypatch):
+    clear_db_credentials(monkeypatch)
     import re
     from uuid import UUID
 
@@ -342,6 +347,7 @@ def test_start_regenerates_unsafe_server_run_id_before_authorization(monkeypatch
 
 
 def test_start_rejects_exhausted_run_id_generation_before_side_effects(monkeypatch):
+    clear_db_credentials(monkeypatch)
     from uuid import UUID
 
     import pytest
@@ -363,6 +369,7 @@ def test_start_rejects_exhausted_run_id_generation_before_side_effects(monkeypat
 
 
 def test_start_registers_regenerated_safe_run_id(monkeypatch, deps):
+    clear_db_credentials(monkeypatch)
     from uuid import UUID
 
     from recon.workflow import runs

@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from conftest import clear_db_credentials
 from recon.workflow.checkpoint import CheckpointWriteRefused, SafeSerializer, thread_config
 from recon.workflow.state import WorkflowState
 
@@ -216,6 +217,7 @@ def test_load_state_distinguishes_database_failure_from_invalid_data(monkeypatch
 def test_persisted_entry_points_disable_tracing_through_graph_restore_and_failure(
     saver_without_sql, deps, monkeypatch,
 ):
+    clear_db_credentials(monkeypatch)
     import json
     import socket
     from types import SimpleNamespace
