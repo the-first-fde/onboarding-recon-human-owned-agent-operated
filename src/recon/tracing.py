@@ -299,12 +299,12 @@ class LangSmithTracer:
     def anthropic_requests(self):
         return self.root.counts.provider_requests
 
-    def _buckets(self):
+    def _buckets(self) -> list[_Counts]:
         if self.broken or self.closed:
-            return ()
+            return []
         if any(span.step in self.profile.isolated_steps for span in self.stack):
-            return (self.stack[-1].counts,)
-        return tuple(span.counts for span in self.stack)
+            return [self.stack[-1].counts]
+        return [span.counts for span in self.stack]
 
     def _increment(self, name):
         try:
