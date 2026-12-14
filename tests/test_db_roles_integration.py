@@ -291,11 +291,17 @@ def test_documented_legacy_migration_and_rollback(legacy_database, monkeypatch, 
         conn.execute(_render_sql(_doc_sql('grant-schema-usage'), app_role=ctx['role']))
         assert _precheck(conn, ctx['migrator']) == []
     monkeypatch.setenv('RECON_DB_MIGRATION_URL', ctx['env']['RECON_DB_MIGRATION_URL'])
+    # The documented ownership precheck enumerates the 0001/0002 objects.
+    run_migration(command.upgrade, config, '0002_runtime_grants')
+    with connect_psycopg(admin, dbname=ctx['db'], autocommit=True) as conn:
+        assert _precheck(conn, ctx['migrator']) == []
     run_migration(command.upgrade, config, 'head')
     bootstrap(ctx['env'])
     check_database(engine)
     with connect_psycopg(admin, dbname=ctx['db'], autocommit=True) as conn:
-        assert _precheck(conn, ctx['migrator']) == []
+        assert conn.execute("""SELECT relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                               WHERE n.nspname='recon' AND pg_get_userbyid(c.relowner)<>%s""",
+                            (ctx['migrator'],)).fetchall() == []
     assert consistency(engine) == before
     assert not _import_knowledge(engine, root, rules)
     with engine.connect() as conn:

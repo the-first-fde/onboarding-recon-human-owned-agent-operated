@@ -71,16 +71,15 @@ def test_alembic_uses_only_migration_settings(monkeypatch):
 
 
 def test_runtime_revision_matches_approved_matrix():
-    import importlib.util
+    from importlib import import_module
     from recon.db import EXPECTED_SCHEMA_REVISION, RUNTIME_PRIVILEGES, RUNTIME_SEQUENCES
-    path = ROOT / 'migrations' / 'versions' / '0002_runtime_grants.py'
-    spec = importlib.util.spec_from_file_location('runtime_grants_test', path)
-    revision = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(revision)
-    assert revision.revision == EXPECTED_SCHEMA_REVISION
-    assert revision.down_revision == '0001_kms_schema'
-    assert revision._TABLES == RUNTIME_PRIVILEGES
-    assert set(revision._SEQUENCES) == RUNTIME_SEQUENCES
+
+    predecessor = import_module("migrations.versions.0002_runtime_grants")
+    revision = import_module("migrations.versions.0003_workflow_runs")
+    assert revision.revision == EXPECTED_SCHEMA_REVISION == "0003_workflow_runs"
+    assert revision.down_revision == predecessor.revision == "0002_runtime_grants"
+    assert predecessor._TABLES | revision._TABLES == RUNTIME_PRIVILEGES
+    assert set(predecessor._SEQUENCES) == RUNTIME_SEQUENCES
 
 
 def test_migration_role_query_avoids_reserved_alias(monkeypatch):
@@ -746,7 +745,8 @@ def test_bootstrap_runtime_validation_revision_gate(monkeypatch):
     calls = []
     monkeypatch.setattr(db_env, 'check_runtime_privileges', lambda conn: calls.append(conn))
     cfg = SimpleNamespace(app=object())
-    for exists, revisions, valid in [(False, [], True), (True, ['0002_runtime_grants'], True),
+    for exists, revisions, valid in [(False, [], True), (True, ['0003_workflow_runs'], True),
+                                     (True, ['0002_runtime_grants'], False),
                                      (True, ['0001_kms_schema'], False), (True, [], False)]:
         conn = Connection(exists, revisions)
         disposed = []

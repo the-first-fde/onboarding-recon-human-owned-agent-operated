@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 EXPECTED_PG_MAJOR = 18
 EXPECTED_VECTOR_VERSION = "0.8.7"
 APP_SCHEMA = "recon"
-EXPECTED_SCHEMA_REVISION = "0002_runtime_grants"
+EXPECTED_SCHEMA_REVISION = "0003_workflow_runs"
 RUNTIME_PRIVILEGES = {
     "alembic_version": (("SELECT",), ()),
     "index_version": (("SELECT", "INSERT"), ("status", "activated_at", "retired_at")),
@@ -31,6 +31,19 @@ RUNTIME_PRIVILEGES = {
     "doc_relation": (("SELECT", "INSERT"), ("approval_status", "origin_hash", "approval_source_hash")),
     "knowledge_history": (("SELECT", "INSERT"), ()),
     "access_sync_state": (("SELECT", "INSERT"), ("status", "checked_at", "manifest_digest")),
+    "checkpoint_migrations": ((), ()),
+    "checkpoints": (("SELECT", "INSERT"), ("checkpoint", "metadata")),
+    "checkpoint_blobs": (("SELECT", "INSERT"), ()),
+    "checkpoint_writes": (("SELECT", "INSERT"), ("channel", "type", "blob")),
+    "workflow_run": (("SELECT", "INSERT"), (
+        "lifecycle", "analysis", "reason", "steps", "proposal_ids", "prompt_version",
+        "execution_epoch", "finished_at", "updated_at",
+    )),
+    "workflow_step_digest": (("SELECT", "INSERT"), ()),
+    "workflow_run_knowledge": (("SELECT", "INSERT"), ()),
+    "workflow_audit": (("SELECT", "INSERT"), ()),
+    "review_round": (("SELECT", "INSERT"), ()),
+    "review_decision": (("SELECT", "INSERT"), ()),
 }
 RUNTIME_SEQUENCES = frozenset(("index_version_index_version_id_seq", "doc_relation_relation_id_seq", "knowledge_history_history_id_seq"))
 CONNECTION_OPTIONS = f"-c timezone=UTC -c search_path={APP_SCHEMA},public"
