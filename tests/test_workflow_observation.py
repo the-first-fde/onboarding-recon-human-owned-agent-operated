@@ -17,6 +17,43 @@ def observation(receiver):
     return LangSmithTracer(lambda: receiver, profile=WORKFLOW_PROFILE)
 
 
+def test_valid_correlation_ref_with_pii_like_digits_is_sent():
+    from recon.access import check_model_input
+
+    ref = "obs-ec65c51c06dd925c7a326d18998151d6"
+    assert check_model_input("", ref) == "pii_pattern"
+    receiver = Receiver()
+    tracer = observation(receiver)
+    tracer.annotate(entry="resume_run", correlation_ref=ref)
+    tracer.close()
+
+    root, = receiver.runs
+    assert root["outputs"]["correlation_ref"] == ref
+    assert not tracer.payload_rejected
+
+
+def test_seeded_correlation_and_observation_refs_are_sent(monkeypatch):
+    from random import Random
+    from uuid import UUID
+    from recon import tracing
+    from recon.workflow.observe import correlation_ref
+
+    references = Random(12345)
+    spans = Random(67890)
+    monkeypatch.setattr(tracing, "uuid4", lambda: UUID(int=spans.getrandbits(128), version=4))
+    for _ in range(2000):
+        run_id = "run-" + UUID(int=references.getrandbits(128), version=4).hex
+        obs_id = "obs-" + UUID(int=references.getrandbits(128), version=4).hex
+        for entry, ref in (("resume_run", correlation_ref(run_id)), ("run_signal", obs_id)):
+            receiver = Receiver()
+            tracer = observation(receiver)
+            tracer.annotate(entry=entry, correlation_ref=ref)
+            tracer.close()
+            assert not tracer.payload_rejected, (entry, ref)
+            root, = receiver.runs
+            assert root["outputs"]["correlation_ref"] == ref
+
+
 @pytest.mark.parametrize("scenario", ["hit", "miss", "early", "failed"])
 @pytest.mark.parametrize("clock", ["system", "coarse"])
 def test_workflow_records_only_executed_steps(deps, scenario, clock, request):

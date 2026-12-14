@@ -600,21 +600,86 @@ def test_anthropic_usage_observation_with_fake_sdk(monkeypatch, usage, expected,
     assert "PRIVATE USAGE" not in json.dumps(receiver.runs, default=str) + caplog.text
 
 
-def test_uuid_generation_avoids_dotted_order_pii_false_match(monkeypatch):
+def test_valid_dotted_order_preserves_uuid_that_matches_pii_pattern(monkeypatch, coarse_trace_clock):
     from uuid import UUID
     from recon import tracing
+    from recon.access import check_model_input
 
-    mismatched = UUID("aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaa016")
-    root = UUID("bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb")
+    root = UUID("aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaa016")
     child = UUID("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
-    values = iter((mismatched, root, child))
-    monkeypatch.setattr(tracing, "uuid4", lambda: next(values))
+    monkeypatch.setattr(tracing, "uuid4", iter((root, child)).__next__)
     receiver = Receiver()
     tracer = LangSmithTracer(lambda: receiver)
     with tracer.span("freshness"):
         pass
     tracer.close()
     assert [run["id"] for run in receiver.runs] == [str(root), str(child)]
+    assert check_model_input("", receiver.runs[1]["dotted_order"]) == "pii_pattern"
+
+
+@pytest.mark.parametrize("location", ["record", "outputs"])
+def test_secondary_scan_rejects_pii_after_allowlist_validation(monkeypatch, location):
+    from recon import tracing
+    from recon.access import check_model_input
+
+    marker = "synthetic@example.com"
+    assert check_model_input("", marker) == "pii_pattern"
+    if location == "record":
+        dump = tracing._Record.model_dump
+
+        def inject(row, **kwargs):
+            return dump(row, **kwargs) | {"project_name": marker}
+
+        monkeypatch.setattr(tracing._Record, "model_dump", inject)
+    else:
+        validate_outputs = tracing.TraceProfile.validate_outputs
+
+        def inject(profile, row):
+            return validate_outputs(profile, row) | {"error_code": marker}
+
+        monkeypatch.setattr(tracing.TraceProfile, "validate_outputs", inject)
+
+    receiver = Receiver()
+    tracer = LangSmithTracer(receiver.factory)
+    tracer.close()
+    assert tracer.payload_rejected and receiver.closed
+    assert receiver.send_attempts == 0
+
+
+@pytest.mark.parametrize("field", [
+    "id", "trace_id", "parent_run_id", "dotted_order", "start_time", "end_time", "correlation_ref",
+])
+def test_invalid_opaque_field_is_rejected_before_secondary_scan(monkeypatch, field):
+    from datetime import timedelta, timezone
+    from recon import tracing
+    from recon.workflow.observe import WORKFLOW_PROFILE
+
+    receiver = Receiver()
+    tracer = LangSmithTracer(receiver.factory, profile=WORKFLOW_PROFILE)
+    tracer.annotate(entry="run_signal")
+    with tracer.span("collect"):
+        tracer.annotate(status="ok", reason=None)
+    child, = tracer.records
+    invalid = {
+        "id": "aaaaaaaa-aaaa-1aaa-8aaa-aaaaaaaaaaaa",
+        "trace_id": "not-a-uuid",
+        "parent_run_id": "not-a-uuid",
+        "dotted_order": child["dotted_order"] + ".invalid",
+        "start_time": child["start_time"].replace(tzinfo=None),
+        "end_time": child["end_time"].astimezone(timezone(timedelta(hours=9))),
+    }
+    if field == "correlation_ref":
+        tracer.root.fields[field] = "obs-" + "g" * 32
+    else:
+        child[field] = invalid[field]
+
+    def unexpected_scan(*args):
+        pytest.fail("invalid field reached the secondary scan")
+
+    monkeypatch.setattr(tracing, "check_model_input", unexpected_scan)
+    tracer.close()
+    assert tracer.payload_rejected and receiver.closed
+    assert receiver.send_attempts == 0
 
 
 def test_sdk_does_not_follow_redirect_or_use_environment_proxy(monkeypatch, no_external_network):

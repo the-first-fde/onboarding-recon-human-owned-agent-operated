@@ -29,6 +29,9 @@ _USAGE_STATUSES = Literal["no_provider_requests", "reported", "partial", "not_re
 _MAX_SPANS = 16
 _SEND_BUDGET_SECONDS = 3.0
 _ENDPOINT = "https://api.smith.langchain.com"
+_FORMAT_VALIDATED_FIELDS = frozenset({
+    "id", "trace_id", "parent_run_id", "dotted_order", "start_time", "end_time",
+})
 # Bound integer size as well as span count. This covers provider counts and
 # elapsed times without allowing arbitrary-size integers into logging or JSON.
 Count = Annotated[int, Field(ge=0, le=2**63 - 1)]
@@ -232,16 +235,6 @@ class _Span:
     error_code: str | None = None
 
 
-def _span_id() -> str:
-    # The secondary text scan can mistake long numeric runs in random IDs for PII.
-    for _ in range(16):
-        value = str(uuid4())
-        # A parent UUID can precede the next span's eight-digit date.
-        if check_model_input("", value + ".20000101T") is None:
-            return value
-    raise ValueError("trace_identifier_unavailable")
-
-
 class LangSmithTracer:
     """One run, one thread owns the tracer. Revisit before adding parallel nodes."""
 
@@ -291,7 +284,7 @@ class LangSmithTracer:
         return at.strftime("%Y%m%dT%H%M%S%fZ") + span_id
 
     def _new_span(self, step: str, parent: _Span | None) -> _Span:
-        span_id = _span_id()
+        span_id = str(uuid4())
         started_at = self._timestamp()
         order = self._order(started_at, span_id)
         if parent is not None:
@@ -437,7 +430,14 @@ class LangSmithTracer:
             payload.append(row.model_dump() | {"outputs": outputs})
         if not records or records[0].name != "run" or len(records) > _MAX_SPANS:
             raise ValueError("invalid_trace_tree")
-        if check_model_input("", json.dumps(payload, default=str, ensure_ascii=False)):
+        # These identifiers and timestamps already passed format validation.
+        scan_payload = []
+        for record in payload:
+            scan_record = {key: value for key, value in record.items() if key not in _FORMAT_VALIDATED_FIELDS}
+            scan_record["outputs"] = {key: value for key, value in record["outputs"].items()
+                                      if key != "correlation_ref"}
+            scan_payload.append(scan_record)
+        if check_model_input("", json.dumps(scan_payload, default=str, ensure_ascii=False)):
             raise ValueError("unsafe_trace_payload")
         return payload
 
