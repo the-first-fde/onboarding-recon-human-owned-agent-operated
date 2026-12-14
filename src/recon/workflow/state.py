@@ -46,6 +46,11 @@ FAILED_REASONS = POLICY_FAILURES | {
 }
 
 
+ABANDONABLE_REASONS = frozenset({
+    "checkpoint_invalid", "resume_version_incompatible", "resume_context_mismatch",
+})
+
+
 class _Contract(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True,
                               revalidate_instances="always")

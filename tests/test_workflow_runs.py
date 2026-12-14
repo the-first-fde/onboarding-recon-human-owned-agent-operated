@@ -142,6 +142,24 @@ def test_all_public_entry_points_disable_inherited_tracing(monkeypatch, deps):
     assert len(examined) == 3
 
 
+
+def write_edition_file(doc):
+    import yaml
+
+    front_matter = yaml.safe_dump(doc.model_dump(mode="json", exclude={"body", "path"}))
+    doc.path.write_text(f"---\n{front_matter}---\n{doc.body}", encoding="utf-8", newline="\n")
+
+
+def edition_row(doc, approval_hash):
+    from recon import kms_db
+
+    return dict(status="verified", doc_id=doc.id, version=doc.version, access_scope=doc.access_scope,
+                source_file_hash=kms_db.file_hash(doc.path.read_bytes()), approval_status="approved",
+                content_hash=kms_db.content_hash(doc), approval_source_hash=approval_hash,
+                observed_at=doc.observed_at, observed_basis=doc.observed_basis,
+                observed_precision=doc.observed_precision, observed_kind=doc.observed_kind,
+                effective_from=doc.effective_from, effective_to=doc.effective_to)
+
 def test_approval_checks_original_edition_when_observation_projects_dates(deps, monkeypatch):
     from dataclasses import replace
     from datetime import timedelta
@@ -168,19 +186,29 @@ def test_approval_checks_original_edition_when_observation_projects_dates(deps, 
     }
     monkeypatch.setattr(kms_db, "_read_approval_list", lambda _: (approved, "fixture-hash"))
 
+    for doc in (template, source):
+        write_edition_file(doc)
+    rows = [edition_row(doc, "fixture-hash") for doc in (template, source)]
+
     class Connection:
         def execute(self, statement, params=()):
             assert "recon.access_sync_state" in statement
             return SimpleNamespace(
                 fetchone=lambda: {"status": "verified"},
-                fetchall=lambda: [{"status": "verified", "doc_id": doc.id, "version": doc.version,
-                                   "access_scope": doc.access_scope} for doc in (template, source)],
+                fetchall=lambda: rows,
             )
 
     request = WorkflowInput(**REQUEST)
     operations = SimpleNamespace(halted=lambda: False)
     scope = runs._policy_scope(Connection(), request, current, operations)
     assert scope.kb.get(template.id)[0].effective_to is None
+    for key in ("content_hash", "observed_basis", "effective_to", "approval_source_hash",
+                "source_file_hash", "approval_status"):
+        original = rows[0][key]
+        rows[0][key] = "different"
+        with pytest.raises(runs.RunRefused, match="knowledge_unapproved"):
+            runs._policy_scope(Connection(), request, current, operations)
+        rows[0][key] = original
     approved[template.id, template.version]["edition_hash"] = "0" * 64
     with pytest.raises(runs.RunRefused, match="knowledge_unapproved"):
         runs._policy_scope(Connection(), request, current, operations)
@@ -232,6 +260,10 @@ def test_status_rechecks_current_policy_without_writes(deps, monkeypatch):
                rules_version=current.rules_version, knowledge_version=knowledge_version(scope), prompt_version=None,
                created_at=REQUEST["as_of"], updated_at=REQUEST["as_of"], **input_digests(scope, current.kb))
 
+    for doc in current.kb.docs:
+        write_edition_file(doc)
+    rows = [edition_row(doc, "fixture") for doc in current.kb.docs]
+
     class ReadOnly:
         verified = False
 
@@ -246,8 +278,7 @@ def test_status_rechecks_current_policy_without_writes(deps, monkeypatch):
             assert "recon.access_sync_state" in statement
             return SimpleNamespace(
                 fetchone=lambda: {"status": "verified" if self.verified else "syncing"},
-                fetchall=lambda: [{"status": "verified", "doc_id": doc.id, "version": doc.version,
-                                   "access_scope": doc.access_scope} for doc in current.kb.docs],
+                fetchall=lambda: rows,
             )
 
     connection = ReadOnly()
@@ -285,11 +316,24 @@ def test_status_rechecks_current_policy_without_writes(deps, monkeypatch):
     monkeypatch.setattr(runs, "require_collection", track_collection)
     assert query().reason == "not_signal_kind"
     assert calls == [True]
-    row["rules_version"] = "old-rules"
+    row.update(lifecycle="failed", analysis=None, reason="resume_version_incompatible",
+               graph_version="workflow.old", rules_version="old-rules")
+    assert (query().lifecycle, query().reason) == ("failed", "resume_version_incompatible")
+    with pytest.raises(runs.RunRefused, match="run_not_found"):
+        query(allowed=False)
+    with pytest.raises(runs.RunRefused, match="operations_halted"):
+        query(operations=SimpleNamespace(halted=lambda: True))
+    connection.verified = False
+    with pytest.raises(runs.RunRefused, match="access_sync_unverified"):
+        query()
+    connection.verified = True
+    row.update(lifecycle="running", analysis=None, reason=None)
+    with pytest.raises(runs.RunRefused, match="resume_version_incompatible"):
+        query()
+    row["graph_version"] = runs.GRAPH_VERSION
     with pytest.raises(runs.RunRefused, match="resume_context_mismatch"):
         query()
     row["rules_version"] = current.rules_version
-    row.update(lifecycle="running", analysis=None, reason=None)
     state = runs._initial(row).model_copy(update={"source_ref": "kms:missing-edition@v1"})
     monkeypatch.setattr(runs, "load_state", lambda *_: state)
     with pytest.raises(runs.RunRefused, match="^resume_context_mismatch$"):
@@ -409,3 +453,55 @@ def test_start_registers_regenerated_safe_run_id(monkeypatch, deps):
                           authorize, None) == "completed"
     run_id = "run-" + accepted.hex
     assert seen == [("authorized", run_id), ("registered", run_id), ("authorized", run_id)]
+
+
+def test_r6_failed_view_accepts_permanent_refusals():
+    from pathlib import Path
+
+    from recon.output import RunStatusView
+
+    path = Path(__file__).resolve().parents[1] / "docs" / "samples" / "workflow_run.sample.json"
+    sample = json.loads(path.read_text(encoding="utf-8"))
+    for reason in ("checkpoint_invalid", "resume_version_incompatible", "resume_context_mismatch"):
+        view = RunStatusView.model_validate(sample | {"analysis": None, "lifecycle": "failed",
+                                                     "reason": reason})
+        assert view.reason == reason
+
+
+def test_r6_step_digests_detect_changes_hidden_from_state_updates(deps):
+    from langgraph.runtime import Runtime
+    from recon.workflow.digests import input_digests
+
+    current = deps()
+    request = WorkflowInput(**REQUEST)
+    state = WorkflowState(**REQUEST)
+
+    def observe(node, preceding=()):
+        scope = open_scope(request, current)
+        scope.capture_draft_digest = True
+        runtime = Runtime(context=scope)
+        for adapter in preceding:
+            adapter(state, runtime)
+        update = getattr(nodes, node)(state, runtime)
+        return input_digests(scope, current.kb), update, step_digest(node, scope, update)
+
+    first = observe("collect")
+    event, = current.collector.records
+    current.collector.records = [event.model_copy(update={"text": "Changed synthetic body"})]
+    second = observe("collect")
+    assert first[:2] == second[:2]
+    assert first[2] != second[2]
+    current.collector.records = [event]
+
+    draft = candidate()
+    cache = seed_cache(current, json.dumps({"drafts": [draft]}))
+    preceding = (nodes.collect, nodes.classify_signal, nodes.select_template)
+    first = observe("draft", preceding)
+    changed = draft | {"proposed": draft["proposed"] + " Changed wording."}
+    payload = json.loads(cache.read_text(encoding="utf-8"))
+    payload["response"] = json.dumps({"drafts": [changed]})
+    cache.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
+    second = observe("draft", preceding)
+    assert first[1]["draft_valid"] == 1
+    assert first[:2] == second[:2]
+    assert first[2] != second[2]

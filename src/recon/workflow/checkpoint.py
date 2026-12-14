@@ -30,6 +30,8 @@ _TASKS = {*NODES, "__start__", "review"}
 _VERSION_READERS = _TASKS | {"__input__", "__interrupt__"}
 _VERSION = re.compile(r"[0-9]{32}\.([0-9][0-9.e-]{15,22})")
 _HEX32 = re.compile(r"[0-9a-f]{32}")
+_ROUND_REF = re.compile(r"round-[0-9a-f]{32}")
+_NULL_TASK_ID = "00000000-0000-0000-0000-000000000000"
 # Malformed JSON/blob shapes and state validation failures are checkpoint errors.
 CHECKPOINT_DATA_ERRORS = (AttributeError, IndexError, KeyError, TypeError, ValueError)
 
@@ -47,6 +49,36 @@ class CheckpointInvalid(ValueError):
 def _require(condition):
     if not condition:
         raise CheckpointWriteRefused()
+
+
+def is_round_ref(value):
+    return type(value) is str and _ROUND_REF.fullmatch(value) is not None and is_safe_ref(value)
+
+
+def _review_payload(value, *, resume=False):
+    _require(type(value) is dict and value.keys() == (
+        {"round_ref", "decision"} if resume else {"round_ref"}
+    ) and is_round_ref(value["round_ref"]))
+    if resume:
+        _require(type(value["decision"]) is str and value["decision"] in {"approve", "reject"})
+
+
+def _interrupts(values):
+    _require(type(values) in (list, tuple) and bool(values))
+    for item in values:
+        _require(type(item) is Interrupt and type(item.id) is str and _HEX32.fullmatch(item.id))
+        _review_payload(item.value)
+
+
+def _write_channel(task_id, name, value):
+    # LangGraph stores its per-task resume history as a list. A global resume
+    # command and a checkpoint channel carry the single decision object.
+    if name == "__resume__" and task_id != _NULL_TASK_ID and type(value) is list:
+        _require(bool(value))
+        for decision in value:
+            _review_payload(decision, resume=True)
+    else:
+        _channel(name, value)
 
 
 def _uuid(value):
@@ -119,7 +151,9 @@ class SafeSerializer:
                 for value in values:
                     _require(type(value) is dict and set(value) == {"id", "value"}
                              and _HEX32.fullmatch(value["id"]))
-                return tuple(Interrupt(**value) for value in values)
+                interrupts = tuple(Interrupt(**value) for value in values)
+                _interrupts(interrupts)
+                return interrupts
             _require(encoding in {"null", "msgpack"})
             return _normalized(self._serde.loads_typed(data))
         except Exception:
@@ -168,6 +202,12 @@ def _versions(versions):
 
 def _channel(name, value):
     _require(name in _CHANNELS)
+    if name == "__interrupt__":
+        _interrupts(value)
+        return
+    if name == "__resume__":
+        _review_payload(value, resume=True)
+        return
     _normalized(value)
     if name == "__start__":
         WorkflowState.model_validate(value)
@@ -240,19 +280,14 @@ class SafePostgresSaver(PostgresSaver):
             writes = [(name, "node_failed" if name == "__error__" else value)
                       for name, value in writes]
             for name, value in writes:
-                _require(name in _CHANNELS)
-                if name == "__interrupt__":
-                    _require(type(value) in (list, tuple))
-                    for item in value:
-                        _require(type(item) is Interrupt and _HEX32.fullmatch(item.id))
-                        _normalized(item.value)
-                else:
-                    _channel(name, value)
+                _write_channel(task_id, name, value)
         except Exception:
             raise CheckpointWriteRefused() from None
         return super().put_writes(config, writes, task_id, task_path)
 
     def _dump_writes(self, thread_id, checkpoint_ns, checkpoint_id, task_id, task_path, writes):
+        for name, value in writes:
+            _write_channel(task_id, name, value)
         regular = super()._dump_writes(
             thread_id, checkpoint_ns, checkpoint_id, task_id, task_path,
             [(name, [] if name == "__interrupt__" else value) for name, value in writes],
@@ -275,10 +310,7 @@ class SafePostgresSaver(PostgresSaver):
             _checkpoint(saved.checkpoint, saved.metadata, {})
             for task_id, name, value in saved.pending_writes or ():
                 _require(_uuid(task_id))
-                if name == "__interrupt__":
-                    _require(type(value) is tuple and all(type(item) is Interrupt for item in value))
-                else:
-                    _channel(name, value)
+                _write_channel(task_id, name, value)
             expected = config["configurable"]["thread_id"]
             stored_config = saved.config["configurable"]
             _require(stored_config["thread_id"] == expected and stored_config["checkpoint_ns"] == ""

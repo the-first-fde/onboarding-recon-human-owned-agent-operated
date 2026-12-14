@@ -6,35 +6,39 @@ import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
-from hashlib import sha256
 from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
 
+from langchain_core.runnables import RunnableLambda
 from pydantic import field_validator
 
 from recon import db, kms_db
 from recon.access import FailClosedError, is_safe_ref
 from recon.drafter import PROMPT_VERSION
+from recon.knowledge import KnowledgeError, parse_knowledge_bytes
 from recon.output import RunStatusView
 from recon.snapshot import require_collection
 from recon.workflow.checkpoint import (
-    CHECKPOINT_DATA_ERRORS, GRAPH_VERSION, STATE_SCHEMA_VERSION, CheckpointInvalid, CheckpointWriteRefused,
+    CHECKPOINT_DATA_ERRORS, GRAPH_VERSION, NODES, STATE_SCHEMA_VERSION, CheckpointInvalid, CheckpointWriteRefused,
     DatabaseDriverError, load_state, open_checkpointer, thread_config,
 )
 from recon.workflow.digests import input_digests, knowledge_version, step_digest
 from recon.workflow.graph import _build_graph, _without_tracing
-from recon.workflow.ledger import AuditEvent, REFUSALS, append_audit
+from recon.workflow.ledger import AuditEvent, REFUSALS, append_audit, new_server_ref, run_lock_key
 from recon.workflow.rehydrate import ContextMismatch, rehydrate_scope
 from recon.workflow.scope import CollectorUnsupported, WorkflowDeps, open_scope
-from recon.workflow.state import WorkflowInput, WorkflowMode, WorkflowState, _Contract, _RequestFields
+from recon.workflow.state import (
+    ABANDONABLE_REASONS, WorkflowInput, WorkflowMode, WorkflowState, _Contract, _RequestFields,
+)
 
 _VERSIONS = (GRAPH_VERSION, STATE_SCHEMA_VERSION)
 _APPROVAL_LIST = Path(__file__).resolve().parents[3] / "rules" / "kms_approved_editions.yaml"
 _SCOPE_RANK = {"code_only": 0, "llm_allowed": 1}
-_NEW_RUN = {"run_terminal", "resume_version_incompatible", "checkpoint_invalid", "resume_context_mismatch"}
+_NEW_RUN = {"run_terminal"} | ABANDONABLE_REASONS
 _PUBLIC_FIELDS = set(RunStatusView.model_fields) - {"contract_version"}
-_RUN_ID_ATTEMPTS = 16
+_EDITION_FIELDS = ("observed_at", "observed_basis", "observed_precision", "observed_kind",
+                   "effective_from", "effective_to")
 
 
 class RunRequest(_RequestFields):
@@ -85,11 +89,10 @@ def _authorized(check, principal, run_id, action):
 
 
 def _new_run_id():
-    for _ in range(_RUN_ID_ATTEMPTS):
-        run_id = "run-" + uuid4().hex
-        if is_safe_ref(run_id):
-            return run_id
-    raise RunRefused("dependency_failed")
+    try:
+        return new_server_ref("run", uuid4)
+    except ValueError:
+        raise RunRefused("dependency_failed") from None
 
 
 def _connect(settings):
@@ -118,14 +121,9 @@ def _audit(conn, row, event, principal, reason=None):
     append_audit(conn, row["run_id"], event, principal.actor_ref, reason, _row_versions(row))
 
 
-def _lock_key(run_id):
-    fingerprint = sha256(("recon.workflow:" + run_id).encode("utf-8")).digest()
-    return tuple(int.from_bytes(fingerprint[index:index + 4], "big", signed=True) for index in (0, 4))
-
-
 def _try_lock(conn, row):
     result = conn.execute("SELECT pg_try_advisory_lock(%s::int,%s::int) AS locked",
-                          _lock_key(row["run_id"])).fetchone()
+                          run_lock_key(row["run_id"])).fetchone()
     return result["locked"]
 
 
@@ -137,7 +135,7 @@ _FENCE_LOCK = """EXISTS (SELECT 1 FROM pg_locks WHERE locktype='advisory'
 
 
 def _fence_key(run_id):
-    return tuple(value & 0xffffffff for value in _lock_key(run_id))
+    return tuple(value & 0xffffffff for value in run_lock_key(run_id))
 
 
 def _begin_epoch(conn, row):
@@ -153,7 +151,7 @@ def _begin_epoch(conn, row):
     return result["execution_epoch"]
 
 
-def _policy_scope(conn, request, deps, operations_policy, *, expected=None):
+def _policy_scope(conn, request, deps, operations_policy, *, expected=None, knowledge_only=False):
     if conn.execute("SELECT status FROM recon.access_sync_state WHERE id=1").fetchone() != {
         "status": "verified",
     }:
@@ -164,32 +162,27 @@ def _policy_scope(conn, request, deps, operations_policy, *, expected=None):
         raise RunRefused("collector_unsupported") from None
     except FailClosedError as error:
         raise RunRefused(error.code if error.code in REFUSALS else "knowledge_unapproved") from None
-    if expected is not None:
-        try:
-            hashes = input_digests(scope, deps.kb) | {
-                "knowledge_version": knowledge_version(scope), "rules_version": deps.rules_version,
-            }
-        except (OSError, TypeError, ValueError):
-            raise ContextMismatch() from None
-        if (any(expected[name] != value for name, value in hashes.items())
-                or expected.get("prompt_version") not in {None, PROMPT_VERSION}):
-            raise ContextMismatch()
     try:
         if (_APPROVAL_LIST.resolve() != _APPROVAL_LIST
                 or getattr(_APPROVAL_LIST, "is_junction", lambda: False)()):
             raise RunRefused("knowledge_unapproved")
-        approved, _ = kms_db._read_approval_list(_APPROVAL_LIST)
+        approved, approval_hash = kms_db._read_approval_list(_APPROVAL_LIST)
         access_rows = conn.execute(
-            """SELECT sync.status, wanted.doc_id, wanted.version, access.access_scope
+            """SELECT sync.status, wanted.doc_id, wanted.version, access.access_scope,
+                      access.source_file_hash, edition.approval_status, edition.content_hash,
+                      edition.approval_source_hash, edition.observed_at, edition.observed_basis,
+                      edition.observed_precision, edition.observed_kind,
+                      edition.effective_from, edition.effective_to
                FROM recon.access_sync_state sync
                LEFT JOIN unnest(%s::text[], %s::text[]) AS wanted(doc_id, version) ON true
                LEFT JOIN recon.access_current access USING (doc_id,version)
+               LEFT JOIN recon.knowledge_doc edition USING (doc_id,version)
                WHERE sync.id=1""",
             ([doc.id for doc in scope.kb.docs], [doc.version for doc in scope.kb.docs]),
         ).fetchall()
         if not access_rows or access_rows[0]["status"] != "verified":
             raise RunRefused("access_sync_unverified")
-        access = {(row["doc_id"], row["version"]): row["access_scope"] for row in access_rows}
+        access = {(row["doc_id"], row["version"]): row for row in access_rows}
         observed_keys = {(doc.id, doc.version) for doc in scope.kb.docs}
         editions = {}
         for original in deps.kb.docs:
@@ -206,12 +199,39 @@ def _policy_scope(conn, request, deps, operations_policy, *, expected=None):
             if (key not in approved or not kms_db._approval_matches(original, approved[key])
                     or doc != original.model_copy(update={"effective_to": doc.effective_to})):
                 raise RunRefused("knowledge_unapproved")
-            current = access.get(key)
-            if (current != doc.access_scope
-                    or _SCOPE_RANK[current] > _SCOPE_RANK[approved[key]["access_scope"]]):
+            row = access[key]
+            if (row["access_scope"] != doc.access_scope
+                    or _SCOPE_RANK[doc.access_scope] > _SCOPE_RANK[approved[key]["access_scope"]]
+                    or row["approval_status"] != "approved"
+                    or row["content_hash"] != kms_db.content_hash(original)
+                    or row["approval_source_hash"] != approval_hash
+                    or any(row[name] != getattr(original, name) for name in _EDITION_FIELDS)):
                 raise RunRefused("knowledge_unapproved")
-    except (kms_db.KmsImportError, KeyError, OSError):
+            path = original.path.absolute()
+            kms_db._safe_path(path)
+            if path.resolve() != path:
+                raise RunRefused("knowledge_unapproved")
+            data = path.read_bytes()
+            if (row["source_file_hash"] != kms_db.file_hash(data)
+                    or parse_knowledge_bytes(original.path, data, allow_replay=deps.kb.allow_replay)
+                    != original):
+                raise RunRefused("knowledge_unapproved")
+    except RunRefused:
+        raise
+    except (kms_db.KmsImportError, KnowledgeError, KeyError, OSError, RuntimeError):
         raise RunRefused("knowledge_unapproved") from None
+    if knowledge_only:
+        return scope
+    if expected is not None:
+        try:
+            hashes = input_digests(scope, deps.kb) | {
+                "knowledge_version": knowledge_version(scope), "rules_version": deps.rules_version,
+            }
+        except (OSError, TypeError, ValueError):
+            raise ContextMismatch() from None
+        if (any(expected[name] != value for name, value in hashes.items())
+                or expected.get("prompt_version") not in {None, PROMPT_VERSION}):
+            raise ContextMismatch()
     try:
         permitted = operations_policy is not None and operations_policy.halted() is False
     except Exception:
@@ -343,13 +363,23 @@ def _snapshot(graph, row, fallback):
 
 def _execute(conn, saver, row, scope, principal, epoch, graph, graph_input, *, resumed=False):
     config = thread_config(row["thread_id"])
+
+    def before_write(name):
+        def record(result):
+            value = step_digest(name, scope, result)
+            with saver.lock:
+                _record_digest(conn, row, epoch, name, value)
+            return result
+
+        return RunnableLambda(record)
+
+    # Preserve the compiled adapter and its runtime injection. Append the
+    # fence before the node's channel writers see a result.
+    for name in NODES:
+        node = graph.nodes[name]
+        graph.nodes[name] = node.copy({"bound": node.bound | before_write(name)})
     try:
-        for updates in graph.stream(graph_input, config, context=scope,
-                                    stream_mode="updates", durability="sync"):
-            for name, result in updates.items():
-                if name != "__metadata__":
-                    with saver.lock:
-                        _record_digest(conn, row, epoch, name, step_digest(name, scope, result))
+        graph.invoke(graph_input, config, context=scope, durability="sync")
     except (CheckpointInvalid, CheckpointWriteRefused, ContextMismatch, db.DbError, DatabaseDriverError):
         raise
     except Exception:
@@ -407,19 +437,25 @@ def _resume_locked(conn, saver, row, deps, principal, operations_policy):
     state = load_state(saver, row["thread_id"])
     graph = _build_graph(saver)
     if state is None:
+        # Sync durability saves the input checkpoint before any node can
+        # record a digest. A missing thread with digests has lost history.
         if recorded:
             raise CheckpointInvalid()
         graph_input = initial
     else:
-        _matches_registration(state, row)
-        state, remaining = _snapshot(graph, row, state)
+        committed = _matches_registration(state, row)
+        state, remaining = _snapshot(graph, row, committed)
+        count = len(committed.steps)
+        if (state.steps[:count] != committed.steps or len(state.steps) > count + 1
+                or recorded.keys() - set(NODES[:count + 1])):
+            raise CheckpointInvalid()
         rehydrate_scope(state, initial, scope, recorded)
-        if not remaining:
-            if state.run_status == "running":
+        if committed.run_status != "running":
+            if remaining or state != committed:
                 raise CheckpointInvalid()
-            if set(recorded) != {step.node for step in state.steps}:
-                raise ContextMismatch()
             return _finish(conn, row, epoch, principal, state=state, resumed=True)
+        if state == committed and not remaining:
+            raise CheckpointInvalid()
         graph_input = None
     try:
         return _execute(conn, saver, row, scope, principal, epoch, graph, graph_input, resumed=True)
@@ -451,6 +487,12 @@ def resume_run(
                     return ResumeOutcome(public or reason)
                 if not allowed:
                     return refuse("permission_denied", "run_not_found")
+                if row["lifecycle"] == "running" and _row_versions(row) == _VERSIONS:
+                    try:
+                        _policy_scope(conn, _request(row), deps, operations_policy, knowledge_only=True)
+                    except RunRefused as error:
+                        if error.code == "knowledge_unapproved":
+                            return refuse(error.code)
                 if not _try_lock(conn, row):
                     return refuse("run_busy")
                 row = _record(conn, run_id)
@@ -486,12 +528,14 @@ def get_run_status(
                     access_check, principal, run_id, "status",
                 ):
                     raise RunRefused("run_not_found")
-                if _row_versions(row) != _VERSIONS:
+                running = row["lifecycle"] == "running"
+                if running and _row_versions(row) != _VERSIONS:
                     raise RunRefused("resume_version_incompatible")
                 if deps is None:
                     raise RunRefused("access_policy_unavailable")
                 try:
-                    scope = _policy_scope(conn, _request(row), deps, operations_policy, expected=row)
+                    scope = _policy_scope(conn, _request(row), deps, operations_policy,
+                                          expected=row if running else None)
                 except ContextMismatch:
                     raise RunRefused("resume_context_mismatch") from None
                 except (RunRefused, db.DbError, DatabaseDriverError):

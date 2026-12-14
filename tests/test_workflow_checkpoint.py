@@ -6,6 +6,9 @@ from conftest import clear_db_credentials
 from recon.workflow.checkpoint import CheckpointWriteRefused, SafeSerializer, thread_config
 from recon.workflow.state import WorkflowState
 
+ROUND_REF = "round-" + "a" * 32
+DECISION = {"round_ref": ROUND_REF, "decision": "approve"}
+
 
 def test_serializer_round_trip():
     state = WorkflowState(run_id="run-example", signal_ref="sample-signal", mode="evaluation",
@@ -86,7 +89,7 @@ def test_interrupt_and_error_pending_writes_stay_content_free(monkeypatch):
     thread = "0e439fcb-12e8-4a16-89b4-e1b0b0930b49"
     next_id = "0e439fcb-12e8-4a16-89b4-e1b0b0930b50"
     config = {"configurable": {"thread_id": thread, "checkpoint_ns": "", "checkpoint_id": next_id}}
-    interrupt = Interrupt("review", id="a" * 32)
+    interrupt = Interrupt({"round_ref": ROUND_REF}, id="a" * 32)
     saver.put_writes(config, [("__interrupt__", (interrupt,)), ("__error__", "synthetic-private")],
                      next_id, "~__pregel_pull, review")
     assert saver.serde.loads_typed(rows[0][-2:]) == (interrupt,)
@@ -132,7 +135,7 @@ def test_resume_interrupt_accepts_langgraph_version_bookkeeping(saver_without_sq
     from test_workflow_graph import REQUEST
 
     def review(state):
-        assert interrupt("review") == "approve"
+        assert interrupt({"round_ref": ROUND_REF}) == DECISION
         return {"run_status": "completed", "analysis": "analyzed", "reason": "no_proposals"}
 
     builder = StateGraph(WorkflowState)
@@ -142,9 +145,9 @@ def test_resume_interrupt_accepts_langgraph_version_bookkeeping(saver_without_sq
     config = thread_config("0e439fcb-12e8-4a16-89b4-e1b0b0930b49")
     with _without_tracing():
         assert graph.invoke(WorkflowState(**REQUEST), config, durability="sync")["__interrupt__"]
-        resumed = graph.invoke(Command(resume="approve"), config, durability="sync")
+        resumed = graph.invoke(Command(resume=DECISION), config, durability="sync")
         assert resumed["reason"] == "no_proposals"
-        assert graph.invoke(Command(resume="approve"), config, durability="sync") == resumed
+        assert graph.invoke(Command(resume=DECISION), config, durability="sync") == resumed
     saved = saver_without_sql.get_tuple(config)
     seen = saved.checkpoint["versions_seen"]
     assert "__interrupt__" in seen
@@ -328,7 +331,7 @@ def test_persisted_entry_points_disable_tracing_through_graph_restore_and_failur
             run_id = next(reversed(rows))
             before = len(checkpoint_reads)
             status = runs.get_run_status(run_id, principal, allow, None, deps=current)
-            assert [step.node for step in status.steps] == ["collect"]
+            assert status.steps == ()
             assert len(checkpoint_reads) > before
 
             fault = None
@@ -340,6 +343,7 @@ def test_persisted_entry_points_disable_tracing_through_graph_restore_and_failur
 
             monkeypatch.setattr(nodes, "classify_signal", fail)
             assert runs.start_run(request, current, principal, allow, None).reason == "node_failed"
+            assert list(digests[next(reversed(rows))]) == ["collect"]
     finally:
         var_child_runnable_config.reset(child)
         tracing_v2_callback_var.reset(tracer)
@@ -387,3 +391,153 @@ def test_channel_version_rejects_impossible_postgres_suffix(suffix):
 
     with pytest.raises(CheckpointWriteRefused, match="^checkpoint_write_refused$"):
         _versions({"run_status": "0" * 31 + "1." + suffix})
+
+
+@pytest.mark.parametrize("payload", [
+    "review", "가나다", ["approve"], {"other": "approve"},
+    {"round_ref": "round-short"}, {"round_ref": "round-" + "a" * 32, "extra": "body"},
+])
+def test_r6_interrupt_rejects_payload_on_store_and_decode(payload):
+    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+    from langgraph.types import Interrupt
+    from recon.workflow.checkpoint import CheckpointInvalid, SafePostgresSaver
+
+    saver = SafePostgresSaver(None)
+    task_id = "0e439fcb-12e8-4a16-89b4-e1b0b0930b49"
+    with pytest.raises(CheckpointWriteRefused, match="checkpoint_write_refused"):
+        saver._dump_writes(task_id, "", task_id, task_id, "",
+                           [("__interrupt__", (Interrupt(payload, id="a" * 32),))])
+    _, packed = JsonPlusSerializer().dumps_typed([{"id": "a" * 32, "value": payload}])
+    with pytest.raises(CheckpointInvalid, match="checkpoint_invalid"):
+        saver.serde.loads_typed(("recon-interrupts", packed))
+
+
+@pytest.mark.parametrize("payload", [
+    "approve", "가나다", ["approve"], {"decision": "reject"},
+    {"round_ref": "round-" + "a" * 32, "decision": "hold"},
+    {"round_ref": "round-" + "a" * 32, "decision": "approve", "note": "업무원문"},
+])
+def test_r6_resume_rejects_unapproved_value(payload):
+    from recon.workflow.checkpoint import _channel
+
+    with pytest.raises(CheckpointWriteRefused, match="checkpoint_write_refused"):
+        _channel("__resume__", payload)
+
+
+def test_r6_digest_is_recorded_before_collect_is_persisted(saver_without_sql, deps, monkeypatch):
+    from recon import db
+    from recon.workflow import runs
+    from recon.workflow.graph import _without_tracing
+    from recon.workflow.scope import open_scope
+    from recon.workflow.state import WorkflowInput
+    from test_workflow_graph import REQUEST
+
+    initial = WorkflowState(**REQUEST)
+    scope = open_scope(WorkflowInput(**REQUEST), deps())
+    row = dict(REQUEST, thread_id="0e439fcb-12e8-4a16-89b4-e1b0b0930b49",
+               rules_version=None, knowledge_version=None)
+
+    def interrupt(*args):
+        raise db.DbConnectionError("db_unavailable")
+
+    monkeypatch.setattr(runs, "_record_digest", interrupt)
+    with _without_tracing(), pytest.raises(db.DbConnectionError):
+        runs._execute(None, saver_without_sql, row, scope, None, 1,
+                      runs._build_graph(saver_without_sql), initial)
+    saved = saver_without_sql.get_tuple(thread_config(row["thread_id"]))
+    assert not any(name == "steps" for _, name, _ in saved.pending_writes)
+    assert not saved.checkpoint["channel_values"].get("steps")
+
+
+@pytest.mark.parametrize("boundary", ["digest", "pending", "checkpoint"])
+def test_r6_resume_verifies_original_digest_at_each_write_boundary(
+    saver_without_sql, deps, monkeypatch, boundary,
+):
+    import json
+
+    from recon import db
+    from recon.workflow import checkpoint, runs
+    from recon.workflow.graph import _without_tracing
+    from recon.workflow.rehydrate import ContextMismatch
+    from recon.workflow.scope import open_scope
+    from test_workflow_graph import REQUEST, candidate, seed_cache
+
+    current = deps()
+    seed_cache(current, json.dumps({"drafts": [candidate()]}))
+    row = dict(REQUEST, thread_id="0e439fcb-12e8-4a16-89b4-e1b0b0930b49",
+               rules_version=None, knowledge_version=None, lifecycle="running",
+               graph_version=checkpoint.GRAPH_VERSION,
+               state_schema_version=checkpoint.STATE_SCHEMA_VERSION)
+    saved_digests = {}
+
+    class Connection:
+        def execute(self, sql, params):
+            assert "recon.workflow_step_digest" in sql
+            return [{"node": name, "digest": value} for name, value in saved_digests.items()]
+
+    conn = Connection()
+    def prepare_scope(conn, request, deps, policy, **kwargs):
+        scope = open_scope(request, deps)
+        scope.capture_draft_digest = True
+        return scope
+
+    def record(conn, row, epoch, name, value):
+        if saved_digests.setdefault(name, value) != value:
+            raise ContextMismatch()
+
+    finish_calls = []
+    def finish(*args, state, **kwargs):
+        finish_calls.append(state)
+        return state
+
+    monkeypatch.setattr(runs, "_record_digest", record)
+    monkeypatch.setattr(runs, "_policy_scope", prepare_scope)
+    monkeypatch.setattr(runs, "_begin_epoch", lambda *_: 1)
+    monkeypatch.setattr(runs, "_finish", finish)
+    initial = runs._initial(row)
+    with _without_tracing(), monkeypatch.context() as patch:
+        put = saver_without_sql.put
+
+        def save(config, saved, metadata, versions):
+            if metadata["step"] != 1:
+                return put(config, saved, metadata, versions)
+            if boundary == "checkpoint":
+                put(config, saved, metadata, versions)
+            raise db.DbConnectionError("db_unavailable")
+
+        def record_and_stop(*args):
+            record(*args)
+            raise db.DbConnectionError("db_unavailable")
+
+        if boundary == "digest":
+            patch.setattr(runs, "_record_digest", record_and_stop)
+        else:
+            patch.setattr(saver_without_sql, "put", save)
+        with pytest.raises(db.DbConnectionError, match="db_unavailable"):
+            runs._execute(conn, saver_without_sql, row, prepare_scope(None, initial, current, None),
+                          None, 1, runs._build_graph(saver_without_sql), initial)
+    assert list(saved_digests) == ["collect"]
+    config = thread_config(row["thread_id"])
+    saved = saver_without_sql.get_tuple(config)
+    committed = checkpoint.load_state(saver_without_sql, row["thread_id"])
+    assert bool(committed.steps) is (boundary == "checkpoint")
+    assert any(name == "steps" for _, name, _ in saved.pending_writes) is (boundary == "pending")
+
+    if boundary != "digest":
+        value = saved_digests.pop("collect")
+        with _without_tracing(), pytest.raises(checkpoint.CheckpointInvalid, match="checkpoint_invalid"):
+            runs._resume_locked(conn, saver_without_sql, row, current, None, None)
+        assert not saved_digests and not finish_calls
+        saved_digests["collect"] = value
+
+    event, = current.collector.records
+    current.collector.records = [event.model_copy(update={"text": "Changed synthetic body"})]
+    with _without_tracing(), pytest.raises(ContextMismatch, match="resume_context_mismatch"):
+        runs._resume_locked(conn, saver_without_sql, row, current, None, None)
+    assert list(saved_digests) == ["collect"] and not finish_calls
+
+    current.collector.records = [event]
+    with _without_tracing():
+        result = runs._resume_locked(conn, saver_without_sql, row, current, None, None)
+    assert result.reason == "proposals_ready"
+    assert tuple(saved_digests) == checkpoint.NODES

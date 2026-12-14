@@ -737,7 +737,7 @@ DELETE FROM recon.alembic_version;
 | `workflow_run` | run ↔ thread 1:1 고정 · 요청자 · 판 · 입력 digest(고정 칸) + 공개 결과 요약(종료 처리 때 기록) | 고정 칸은 권한 · 트리거로 변경 불가. 종료 상태 행은 트리거가 모든 변경 거부 |
 | `workflow_step_digest` | 노드별 임시 결과 digest(재개 때 문맥 재구성 검증) | 추가 전용 |
 | `workflow_audit` | 누가 언제 실행 · 재개 · 정리했는지, 거부 사유 코드 | 추가 전용(UPDATE · DELETE · TRUNCATE 트리거 거부, `recorded_at` 은 DB 시각) |
-| `review_round` · `review_decision` | 서버가 연 검토 회차(대상 판 digest 고정)와 결정. 키 `(run_id, proposal_id, decision_version)` | 추가 전용. 결정 값은 `approve` · `reject` 저장 값만(업무 흐름은 #30) |
+| `review_round` · `review_decision` | 서버가 연 검토 회차(대상 판 digest 고정, 서버 발급 불투명 참조 `round_ref`)와 결정. 키 `(run_id, proposal_id, decision_version)`. 결정 요청은 `round_ref` 로 회차에 귀속된다 | 추가 전용. 결정 값은 `approve` · `reject` 저장 값만(업무 흐름은 #30) |
 
 체크포인트 이력을 감사 원장으로 쓰지 않는다. 체크포인트를 지워도 등록 · 요약 · 감사 · 결정은 남는다. 모든 칸에는 안전 식별자 · 코드 · 판 · digest · 시각만 들어간다(원문 · 예외 메시지 · 접속 주소 · 비밀 없음).
 
@@ -749,7 +749,11 @@ DELETE FROM recon.alembic_version;
 
 ### 14-3. 재개가 확인하는 것
 
-요청자 일치 · 현재 권한(잠금 전과 뒤 두 번) · 종료 여부 · 그래프 / 상태 스키마 판 · `access_sync_state='verified'` · 파일 KMS 실제 입력(승인 목록 판 · 내용 · 권한 상한)과 `access_current` · 운영 멈춤 · 체크포인트 strict 복원 · 등록 행 대조 · 입력 digest · 노드별 digest. 하나라도 실패하면 노드를 돌리지 않고 고정 코드로 거부한다. 요청자가 아니거나 없는 run 은 같은 `run_not_found` 이고 감사 행을 남기지 않는다(임의 run 에 기록을 쌓거나 존재를 추론하는 경로 차단). 조회도 같은 현재 정책 · 판 확인을 거치되(종료 run 포함) DB 에 쓰지 않고 잠금도 잡지 않는다. 드라이버 · 연결 장애는 `db_unavailable` 이고 체크포인트 손상(`checkpoint_invalid`)과 구분한다.
+요청자 일치 · 현재 권한(잠금 전과 뒤 두 번) · 종료 여부 · 그래프 / 상태 스키마 판 · `access_sync_state='verified'` · 파일 KMS 실제 입력(승인 목록 판 · 내용 · 권한 상한)과 `access_current` · DB 에 등록된 지식판(`knowledge_doc` 의 승인 상태 · 내용 해시 · 관측 메타데이터 · 적용 기간 · 승인 목록 해시, `access_current.source_file_hash`)과 실제 실행 입력의 일치(시작 · 재개 · 조회 모두, 다르면 `knowledge_unapproved`, 등록 · 체크포인트 전에 거부) · 운영 멈춤 · 체크포인트 strict 복원 · 등록 행 대조 · 입력 digest · 노드별 digest. 하나라도 실패하면 노드를 돌리지 않고 고정 코드로 거부한다. 요청자가 아니거나 없는 run 은 같은 `run_not_found` 이고 감사 행을 남기지 않는다(임의 run 에 기록을 쌓거나 존재를 추론하는 경로 차단). 조회도 같은 현재 권한 · 정책 · 지식판 확인을 거치되(종료 run 포함) DB 에 쓰지 않고 잠금도 잡지 않는다. 그래프 / 상태 스키마 판과 입력 digest 대조는 `running` run 에만 한다(종료 run 은 등록 행 요약을 돌려준다). 드라이버 · 연결 장애는 `db_unavailable` 이고 체크포인트 손상(`checkpoint_invalid`)과 구분한다.
+
+**저장 경계 사이 중단 복구.** 체크포인트(또는 노드 pending writes) 저장과 단계 digest 기록은 다른 커밋이다. 그래서 digest 를 **먼저** 기록한다 — 노드가 성공하면 결과를 돌려주기 전에 그 단계 digest 를 fence 아래에서 기록하고, 그 뒤에 LangGraph 가 결과를 저장한다. 따라서 저장된 결과가 있는 단계에는 항상 digest 가 있고, 어느 경계에서 중단돼도 재개는 기록된 digest 로 재생 결과를 대조한다. 결과 없이 digest 만 남은 단계는 다시 실행해 같은 digest 일 때만 이어 가고, 다르면 `resume_context_mismatch`(입력 변경)다. 결과가 있는데 digest 가 없으면 `checkpoint_invalid` 다. 현재 입력으로 digest 를 다시 만들어 믿는 경로는 없다.
+
+**interrupt · resume 값.** 체크포인트의 `__interrupt__` 값은 `{round_ref}`, `__resume__` 값은 `{round_ref, decision(approve · reject)}` 만 허용한다. 저장과 복원에서 같은 검사를 하고, 다르면 저장은 `checkpoint_write_refused`, 복원은 `checkpoint_invalid` 다.
 
 ### 14-4. 체크포인트 정리 (사람 승인 운영 명령)
 
@@ -762,7 +766,19 @@ python scripts/db_run.py migration -- python scripts/workflow_checkpoint_purge.p
 - 종료 상태(`completed` · `failed`) run 만 받는다. 그 thread 의 체크포인트 세 표 행 삭제와 감사 `checkpoints_purged`(승인자 포함)를 한 트랜잭션으로 한다
 - 정리 뒤에도 공개 결과 요약은 `workflow_run` 에서 그대로 조회된다. 감사 · 결정 · digest 는 남는다
 
-### 14-5. 복구 · 롤백
+### 14-5. 복구 불가 run 종료 (사람 승인 운영 명령)
+
+재개가 영구 거부(`checkpoint_invalid` · `resume_version_incompatible` · `resume_context_mismatch`)된 run 은 `running` 에 남는다(자동 종료 없음 — 입력을 되돌리면 풀리는 경우가 있다). 새 실행으로 대신하기로 사람이 정하면 마이그레이션 역할로 종료한다.
+
+```bash
+python scripts/db_run.py migration -- python scripts/workflow_run_abandon.py --run-id <run_id> --approved-by <승인자 참조> --reason <거부 코드>
+```
+
+- `running` 이고, 실행 잠금을 얻을 수 있고(실행 중이면 거부), 마지막 `resume_refused` 감사 사유가 `--reason` 과 같은 영구 거부 코드일 때만 받는다. 일시 거부(`operations_halted` · 권한 등)는 받지 않는다
+- `failed` · 그 사유로 바꾸고 epoch 를 올려 남은 실행을 막으며, 감사 `run_abandoned`(승인자 포함)를 같은 트랜잭션에 남긴다. 감사 · 결정 · digest 는 지우지 않는다
+- 그 뒤 14-4 로 체크포인트를 정리할 수 있다
+
+### 14-6. 복구 · 롤백
 
 - 감사 · 결정 · 회차 · digest 표는 `knowledge_history` 와 같은 추가 전용 보호다. 데이터 전용 복구는 12-4 처럼 관리 역할이 `--disable-triggers` 로 한다
 - 체크포인트만 잃은 경우: 종료 run 은 요약으로 조회되고, `running` run 은 재개가 `checkpoint_invalid` 또는 처음부터 재실행(체크포인트 · digest 모두 없음)으로 끝난다 — 새 실행으로 대신한다

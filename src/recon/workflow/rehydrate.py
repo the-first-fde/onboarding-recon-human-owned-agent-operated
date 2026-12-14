@@ -2,7 +2,7 @@
 from langgraph.runtime import Runtime
 
 from recon.workflow import nodes
-from recon.workflow.checkpoint import NODES
+from recon.workflow.checkpoint import NODES, CheckpointInvalid
 from recon.workflow.digests import step_digest
 from recon.workflow.state import WorkflowState
 
@@ -15,8 +15,12 @@ class ContextMismatch(ValueError):
 def rehydrate_scope(state, initial, scope, recorded):
     """Reuse node adapters but verify their effects before the graph may advance."""
     completed = [step.node for step in state.steps]
-    if tuple(completed) != NODES[:len(completed)] or not set(completed) <= recorded.keys():
-        raise ContextMismatch()
+    count = len(completed)
+    next_nodes = NODES[count:count + 1] if state.run_status == "running" else ()
+    if (tuple(completed) != NODES[:count]
+            or set(completed) - recorded.keys()
+            or recorded.keys() - set(completed) - set(next_nodes)):
+        raise CheckpointInvalid()
     current = initial
     try:
         for name in completed:

@@ -14,6 +14,7 @@ from recon.workflow import checkpoint, ledger, runs
 from test_db_integration import isolated_objects
 from test_kms_import_integration import kms
 from test_workflow_graph import REQUEST, candidate, deps, seed_cache
+from test_workflow_runs import write_edition_file
 
 pytestmark = pytest.mark.skipif(os.environ.get("RECON_DB_TESTS") != "1",
                                 reason="RECON_DB_TESTS is not enabled")
@@ -32,7 +33,14 @@ def workflow_database(kms, isolated_objects, deps, tmp_path, monkeypatch):
     current = deps()
     monkeypatch.setenv("RECON_DRAFT_MODEL", "workflow-fixture-model")
     seed_cache(current, json.dumps({"drafts": [candidate()]}))
-    approvals = []
+    approvals = [
+        dict(doc_id=doc.id, version=doc.version, access_scope=doc.access_scope,
+             content_hash=kms_db.content_hash(doc), edition_hash=kms_db.edition_hash(doc))
+        for doc in current.kb.docs
+    ]
+    path = tmp_path / "approvals.yaml"
+    path.write_text(yaml.safe_dump({"editions": approvals}), encoding="utf-8", newline="\n")
+    approval_hash = kms_db.file_hash(path.read_bytes())
     fixture_hash = "a" * 64
     app = db.DbSettings(isolated_objects["env"]["RECON_DATABASE_URL"])
     owner = db.DbSettings(isolated_objects["env"]["RECON_DB_MIGRATION_URL"])
@@ -43,8 +51,8 @@ def workflow_database(kms, isolated_objects, deps, tmp_path, monkeypatch):
         ).fetchone()[0]
         for doc in current.kb.docs:
             digest = kms_db.content_hash(doc)
-            approvals.append(dict(doc_id=doc.id, version=doc.version, access_scope=doc.access_scope,
-                                  content_hash=digest, edition_hash=kms_db.edition_hash(doc)))
+            write_edition_file(doc)
+            file_hash = kms_db.file_hash(doc.path.read_bytes())
             conn.execute(
                 """INSERT INTO recon.knowledge_doc
                    (doc_id,version,kind,title,source,kms_path,body,content_hash,file_hash,observed_at,
@@ -52,16 +60,14 @@ def workflow_database(kms, isolated_objects, deps, tmp_path, monkeypatch):
                     approval_status,approval_source_kind,approval_source_path,approval_source_hash)
                    VALUES (%s,%s,%s,%s,%s,'fixture.md',%s,%s,%s,%s,%s,%s,%s,%s,%s,
                            'approved','repo_approval_list','fixture.yaml',%s)""",
-                (doc.id, doc.version, doc.kind, doc.title, doc.source, doc.body, digest, fixture_hash,
+                (doc.id, doc.version, doc.kind, doc.title, doc.source, doc.body, digest, file_hash,
                  doc.observed_at, doc.observed_basis, doc.observed_precision, doc.observed_kind,
-                 index, doc.effective_from, fixture_hash),
+                 index, doc.effective_from, approval_hash),
             )
             conn.execute("""INSERT INTO recon.access_current(doc_id,version,access_scope,source_file_hash)
-                            VALUES (%s,%s,%s,%s)""", (doc.id, doc.version, doc.access_scope, fixture_hash))
+                            VALUES (%s,%s,%s,%s)""", (doc.id, doc.version, doc.access_scope, file_hash))
         conn.execute("""INSERT INTO recon.access_sync_state(id,status,checked_at,manifest_digest)
                         VALUES (1,'verified',now(),%s)""", (fixture_hash,))
-    path = tmp_path / "approvals.yaml"
-    path.write_text(yaml.safe_dump({"editions": approvals}), encoding="utf-8", newline="\n")
     monkeypatch.setattr(runs, "_APPROVAL_LIST", path.resolve())
     admin_settings = db.DbSettings(isolated_objects["env"]["RECON_DB_ADMIN_URL"])
     clear_db_credentials(monkeypatch)
@@ -92,7 +98,8 @@ def test_permissions_audit_privacy_and_purge(workflow_database):
         subject = ledger.ReviewSubject(knowledge_digest=row["knowledge_digest"],
                                         rules_digest=row["rules_digest"], prompt_digest=row["prompt_digest"],
                                         result_digest="1" * 64)
-        assert ledger.open_review_round(conn, result.run_id, result.proposal_ids[0], subject) == 1
+        first = ledger.open_review_round(conn, result.run_id, result.proposal_ids[0], subject)
+        assert first.decision_version == 1
         for operation in (saver.setup, lambda: saver.delete_thread(row["thread_id"]),
                           lambda: saver.prune([row["thread_id"]], strategy="delete"),
                           lambda: conn.execute("UPDATE recon.workflow_run SET signal_ref=signal_ref"),
@@ -110,23 +117,26 @@ def test_permissions_audit_privacy_and_purge(workflow_database):
 
     def approve():
         with connect(fixture.app) as conn:
-            return ledger.record_decision(conn, result.run_id, result.proposal_ids[0], "approve",
+            return ledger.record_decision(conn, result.run_id, result.proposal_ids[0], first.round_ref, "approve",
                                           PRINCIPAL.actor_ref, subject).code
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert sorted(pool.map(lambda _: approve(), range(2))) == ["duplicate", "recorded"]
     with connect(fixture.app) as conn:
-        repeated = ledger.record_decision(conn, result.run_id, result.proposal_ids[0], "approve",
+        repeated = ledger.record_decision(conn, result.run_id, result.proposal_ids[0], first.round_ref, "approve",
                                           PRINCIPAL.actor_ref, subject)
         assert (repeated.code, repeated.decision_version) == ("duplicate", 1)
-        assert ledger.record_decision(conn, result.run_id, result.proposal_ids[0], "reject",
+        assert ledger.record_decision(conn, result.run_id, result.proposal_ids[0], first.round_ref, "reject",
                                       PRINCIPAL.actor_ref, subject).code == "decision_conflict"
         changed = subject.model_copy(update={"result_digest": "2" * 64})
-        assert ledger.record_decision(conn, result.run_id, result.proposal_ids[0], "approve",
+        assert ledger.record_decision(conn, result.run_id, result.proposal_ids[0], first.round_ref, "approve",
                                       PRINCIPAL.actor_ref, changed).code == "decision_subject_changed"
-        assert ledger.open_review_round(conn, result.run_id, result.proposal_ids[0], changed) == 2
-        assert ledger.record_decision(conn, result.run_id, result.proposal_ids[0], "approve",
-                                      PRINCIPAL.actor_ref, subject).code == "decision_subject_changed"
+        second = ledger.open_review_round(conn, result.run_id, result.proposal_ids[0], changed)
+        assert second.decision_version == 2
+        assert ledger.record_decision(conn, result.run_id, result.proposal_ids[0], second.round_ref,
+                                      "approve", PRINCIPAL.actor_ref, subject).code == "decision_subject_changed"
+        assert ledger.record_decision(conn, result.run_id, result.proposal_ids[0], first.round_ref,
+                                      "approve", PRINCIPAL.actor_ref, subject).code == "duplicate"
     with connect(fixture.owner) as conn:
         for statement in ("UPDATE recon.workflow_run SET graph_version=graph_version",
                           "UPDATE recon.workflow_audit SET event=event",
@@ -236,13 +246,15 @@ def test_interrupt_resumes_with_single_decision_and_no_prior_node_reexecution(wo
         return {"draft_valid": 1}
 
     def review(state):
-        decision = interrupt("review")
-        assert decision == "approve"
+        actual = interrupt({"round_ref": opened.round_ref})
+        assert actual == decision
         return {"run_status": "completed", "analysis": "analyzed", "reason": "no_proposals"}
 
     with connect(fixture.app) as conn, _without_tracing():
         proposal = result.proposal_ids[0]
-        assert ledger.open_review_round(conn, result.run_id, proposal, subject) == 1
+        opened = ledger.open_review_round(conn, result.run_id, proposal, subject)
+        assert opened.decision_version == 1
+        decision = {"round_ref": opened.round_ref, "decision": "approve"}
         builder = StateGraph(WorkflowState)
         builder.add_node("collect", collect)
         builder.add_node("review", review)
@@ -256,9 +268,9 @@ def test_interrupt_resumes_with_single_decision_and_no_prior_node_reexecution(wo
         assert paused["__interrupt__"]
         previous = None
         for expected in ("recorded", "duplicate"):
-            assert ledger.record_decision(conn, result.run_id, proposal, "approve",
+            assert ledger.record_decision(conn, result.run_id, proposal, opened.round_ref, "approve",
                                           PRINCIPAL.actor_ref, subject).code == expected
-            resumed = graph.invoke(Command(resume="approve"), config, durability="sync")
+            resumed = graph.invoke(Command(resume=decision), config, durability="sync")
             assert resumed["reason"] == "no_proposals"
             if previous is not None:
                 assert resumed == previous
@@ -353,12 +365,15 @@ def test_review_decision_waits_for_round_commit(workflow_database):
         with connect(fixture.app) as conn, conn.transaction():
             conn.execute("SET LOCAL lock_timeout = '10s'")
             backend.put(conn.info.backend_pid)
-            return ledger.record_decision(conn, run_id, proposal_id, "approve", PRINCIPAL.actor_ref, old)
+            return ledger.record_decision(conn, run_id, proposal_id, first.round_ref,
+                                          "approve", PRINCIPAL.actor_ref, old)
 
     with ThreadPoolExecutor(max_workers=1) as pool, connect(fixture.app) as opener:
-        assert ledger.open_review_round(opener, run_id, proposal_id, old) == 1
+        first = ledger.open_review_round(opener, run_id, proposal_id, old)
+        assert first.decision_version == 1
         with opener.transaction():
-            assert ledger.open_review_round(opener, run_id, proposal_id, new) == 2
+            second = ledger.open_review_round(opener, run_id, proposal_id, new)
+            assert second.decision_version == 2
             with connect(fixture.app) as contender:
                 assert ledger.open_review_round(contender, run_id, proposal_id, old) is None
             result = pool.submit(record_old_subject)
@@ -374,10 +389,30 @@ def test_review_decision_waits_for_round_commit(workflow_database):
                         break
                     assert not result.done() and monotonic() < deadline
                     sleep(0.02)
-        assert result.result(timeout=10).code == "decision_subject_changed"
+        assert result.result(timeout=10).code == "decision_round_stale"
         assert opener.execute("SELECT count(*) AS n FROM recon.review_decision").fetchone()["n"] == 0
-        recorded = ledger.record_decision(opener, run_id, proposal_id, "approve", PRINCIPAL.actor_ref, new)
-        assert (recorded.code, recorded.decision_version) == ("recorded", 2)
+        third = ledger.open_review_round(opener, run_id, proposal_id, old)
+        assert third.decision_version == 3
+        delayed = ledger.record_decision(opener, run_id, proposal_id, first.round_ref,
+                                         "approve", PRINCIPAL.actor_ref, old)
+        assert delayed.code == "decision_round_stale"
+        recorded = ledger.record_decision(opener, run_id, proposal_id, third.round_ref,
+                                          "approve", PRINCIPAL.actor_ref, old)
+        assert (recorded.code, recorded.decision_version) == ("recorded", 3)
+        fourth = ledger.open_review_round(opener, run_id, proposal_id, old)
+        fifth = ledger.open_review_round(opener, run_id, proposal_id, old)
+        assert (fourth.decision_version, fifth.decision_version) == (4, 5)
+        for round_, code in ((third, "duplicate"), (fourth, "decision_round_stale")):
+            outcome = ledger.record_decision(opener, run_id, proposal_id, round_.round_ref,
+                                             "approve", PRINCIPAL.actor_ref, old)
+            assert outcome.code == code
+        rows = opener.execute("SELECT decision_version FROM recon.review_decision").fetchall()
+        assert rows == [{"decision_version": 3}]
+        event = opener.execute(
+            "SELECT reason FROM recon.workflow_audit WHERE run_id=%s ORDER BY audit_id DESC LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        assert event["reason"] == "decision_round_stale"
 
 
 def test_terminal_status_policy_refusals_leave_database_unchanged(workflow_database, monkeypatch):
@@ -520,7 +555,7 @@ def test_postgres_entry_points_suppress_inherited_tracing(workflow_database, mon
             before = len(restored)
             status = runs.get_run_status(run_id, PRINCIPAL, allow, fixture.app,
                                          deps=fixture.deps, operations_policy=OPERATIONS)
-            assert (status.lifecycle, [step.node for step in status.steps]) == ("running", ["collect"])
+            assert (status.lifecycle, status.steps) == ("running", ())
             assert len(restored) > before
 
             before = len(restored)
@@ -539,3 +574,183 @@ def test_postgres_entry_points_suppress_inherited_tracing(workflow_database, mon
         var_child_runnable_config.reset(callback_token)
         tracing_v2_callback_var.reset(tracer_token)
     assert forbidden == []
+
+
+@pytest.mark.parametrize("field", ["body", "effective_from", "observed_at"])
+def test_r6_unsynced_edition_prevents_start_and_resume(workflow_database, monkeypatch, field):
+    from dataclasses import replace
+    from datetime import timedelta
+
+    from recon.knowledge import KnowledgeBase
+
+    fixture = workflow_database
+    assert start(fixture).reason == "proposals_ready"
+    with monkeypatch.context() as patch:
+        def stop(*args, **kwargs):
+            raise runs.RunRefused("db_unavailable")
+        patch.setattr(runs, "_execute", stop)
+        with pytest.raises(runs.RunRefused, match="db_unavailable"):
+            start(fixture)
+    template, source = fixture.deps.kb.docs
+    change = source.body + " Synthetic revision." if field == "body" else (
+        getattr(source, field) - timedelta(days=1)
+    )
+    amended = source.model_copy(update={field: change})
+    write_edition_file(amended)
+    current = replace(fixture.deps, kb=KnowledgeBase((template, amended)))
+    approved = yaml.safe_load(fixture.approval.read_text(encoding="utf-8"))
+    for edition in approved["editions"]:
+        if edition["doc_id"] == amended.id:
+            edition.update(content_hash=kms_db.content_hash(amended),
+                           edition_hash=kms_db.edition_hash(amended))
+    fixture.approval.write_text(yaml.safe_dump(approved), encoding="utf-8", newline="\n")
+
+    def side_effect(*args):
+        pytest.fail("unsynchronized edition reached registration, lock, or graph")
+
+    monkeypatch.setattr(runs, "_try_lock", side_effect)
+    monkeypatch.setattr(runs, "_register", side_effect)
+    monkeypatch.setattr(runs, "_build_graph", side_effect)
+    with connect(fixture.owner) as owner:
+        row = owner.execute("SELECT run_id FROM recon.workflow_run WHERE lifecycle='running'").fetchone()
+        def counts():
+            return [owner.execute(f"SELECT count(*) AS n FROM recon.{table}").fetchone()["n"]
+                    for table in ("workflow_run", "checkpoints", "checkpoint_blobs",
+                                  "checkpoint_writes", "workflow_audit")]
+
+        before = counts()
+        with pytest.raises(runs.RunRefused, match="^knowledge_unapproved$"):
+            runs.start_run(REQUEST_FIELDS, current, PRINCIPAL, allow, fixture.app,
+                           operations_policy=OPERATIONS)
+        assert counts() == before
+        if field == "body":
+            result = runs.resume_run(row["run_id"], current, PRINCIPAL, allow, fixture.app,
+                                     operations_policy=OPERATIONS)
+            assert result.code == "knowledge_unapproved"
+            assert counts()[:-1] == before[:-1]
+
+
+@pytest.mark.parametrize("reason", ["resume_version_incompatible", "resume_context_mismatch"])
+def test_r6_abandon_refused_run_and_preserve_records(workflow_database, monkeypatch, reason):
+    from dataclasses import replace
+
+    fixture = workflow_database
+    def stop(*args, **kwargs):
+        raise runs.RunRefused("db_unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runs, "_finish", stop)
+        with pytest.raises(runs.RunRefused, match="db_unavailable"):
+            start(fixture)
+
+    with connect(fixture.owner) as owner:
+        row = owner.execute("SELECT * FROM recon.workflow_run WHERE lifecycle='running'").fetchone()
+        run_id = row["run_id"]
+        approver = "fixture-approver"
+
+        with pytest.raises(ValueError, match="run_not_abandonable"):
+            ledger.abandon_run(owner, run_id, approver, reason)
+
+        halted = SimpleNamespace(halted=lambda: True)
+        assert runs.resume_run(run_id, fixture.deps, PRINCIPAL, allow, fixture.app,
+                               operations_policy=halted).code == "operations_halted"
+        with pytest.raises(ValueError, match="run_not_abandonable"):
+            ledger.abandon_run(owner, run_id, approver, reason)
+
+        current = fixture.deps
+        if reason == "resume_version_incompatible":
+            monkeypatch.setattr(runs, "_VERSIONS", ("workflow.new", row["state_schema_version"]))
+        else:
+            current = replace(current, rules={"items": []})
+        assert runs.resume_run(run_id, current, PRINCIPAL, allow, fixture.app,
+                               operations_policy=OPERATIONS).code == reason
+        with pytest.raises(ValueError, match="run_not_abandonable"):
+            ledger.abandon_run(owner, run_id, approver, "checkpoint_invalid")
+
+        query = "SELECT * FROM recon.workflow_audit WHERE run_id=%s ORDER BY audit_id"
+        previous_audit = owner.execute(query, (run_id,)).fetchall()
+        previous = runs._record(owner, run_id)
+        digests = owner.execute("SELECT * FROM recon.workflow_step_digest WHERE run_id=%s ORDER BY node",
+                                (run_id,)).fetchall()
+        assert len(digests) == len(checkpoint.NODES)
+        with connect(fixture.app) as competitor:
+            assert runs._try_lock(competitor, row)
+            with pytest.raises(ValueError, match="run_busy"):
+                ledger.abandon_run(owner, run_id, approver, reason)
+        ledger.abandon_run(owner, run_id, approver, reason)
+        saved = runs._record(owner, run_id)
+        assert (saved["execution_epoch"], saved["lifecycle"], saved["reason"]) == (
+            previous["execution_epoch"] + 1, "failed", reason)
+        assert saved["finished_at"] is not None
+        ledger.purge_checkpoints(owner, run_id, approver)
+        assert owner.execute("SELECT * FROM recon.workflow_step_digest WHERE run_id=%s ORDER BY node",
+                             (run_id,)).fetchall() == digests
+        audit = owner.execute(query, (run_id,)).fetchall()
+        assert audit[:-2] == previous_audit
+        assert (audit[-2]["event"], audit[-2]["reason"], audit[-2]["actor_ref"]) == (
+            "run_abandoned", reason, approver)
+        assert audit[-1]["event"] == "checkpoints_purged"
+
+        def status(check=allow, operations=OPERATIONS):
+            return runs.get_run_status(run_id, PRINCIPAL, check, fixture.app,
+                                       deps=current, operations_policy=operations)
+        assert (status().lifecycle, status().reason) == ("failed", reason)
+        with pytest.raises(runs.RunRefused, match="run_not_found"):
+            status(check=lambda *_: False)
+        with pytest.raises(runs.RunRefused, match="operations_halted"):
+            status(operations=halted)
+        owner.execute("UPDATE recon.access_sync_state SET status='syncing'")
+        with pytest.raises(runs.RunRefused, match="access_sync_unverified"):
+            status()
+
+
+@pytest.mark.parametrize("channel,payload", [
+    ("__interrupt__", {"round_ref": "round-" + "a" * 32, "extra": "업무원문"}),
+    ("__resume__", {"round_ref": "round-" + "a" * 32, "decision": "hold"}),
+    ("__resume__", ["approve"]),
+    ("__resume__", [{"round_ref": "round-" + "a" * 32, "decision": "approve"}]),
+])
+def test_r6_postgres_restore_refuses_forged_review_payload(workflow_database, channel, payload):
+    from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+    fixture = workflow_database
+    status = start(fixture)
+    with connect(fixture.owner) as conn:
+        row = runs._record(conn, status.run_id)
+        saver = checkpoint.open_checkpointer(conn)
+        config = checkpoint.thread_config(row["thread_id"])
+        saved = saver.get_tuple(config)
+        if channel == "__interrupt__":
+            _, blob = JsonPlusSerializer().dumps_typed([{"id": "a" * 32, "value": payload}])
+            kind = "recon-interrupts"
+        else:
+            kind, blob = JsonPlusSerializer().dumps_typed(payload)
+        conn.execute(
+            """INSERT INTO recon.checkpoint_writes
+               (thread_id,checkpoint_ns,checkpoint_id,task_id,task_path,idx,channel,type,blob)
+               VALUES (%s,'',%s,'00000000-0000-0000-0000-000000000000','',0,%s,%s,%s)""",
+            (row["thread_id"], saved.checkpoint["id"], channel, kind, blob),
+        )
+        with pytest.raises(checkpoint.CheckpointInvalid, match="checkpoint_invalid"):
+            saver.get_tuple(config)
+
+
+def test_r6_postgres_restore_refuses_forged_checkpoint_review_channel(workflow_database):
+    from psycopg.types.json import Jsonb
+
+    fixture = workflow_database
+    status = start(fixture)
+    with connect(fixture.owner) as conn:
+        row = runs._record(conn, status.run_id)
+        saver = checkpoint.open_checkpointer(conn)
+        config = checkpoint.thread_config(row["thread_id"])
+        saved = saver.get_tuple(config)
+        conn.execute(
+            """UPDATE recon.checkpoints SET checkpoint=jsonb_set(
+                   checkpoint, '{channel_values,__resume__}', %s)
+               WHERE thread_id=%s AND checkpoint_id=%s""",
+            (Jsonb({"round_ref": "round-" + "a" * 32, "decision": "reject", "extra": "가나다"}),
+             row["thread_id"], saved.checkpoint["id"]),
+        )
+        with pytest.raises(checkpoint.CheckpointInvalid, match="checkpoint_invalid"):
+            saver.get_tuple(config)

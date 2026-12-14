@@ -117,7 +117,7 @@ def upgrade():
         audit_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
         run_id text NOT NULL REFERENCES recon.workflow_run,
         event text NOT NULL CHECK (event IN ('run_started', 'run_finished', 'resume_requested',
-            'run_resumed', 'resume_refused', 'checkpoints_purged', 'decision_recorded',
+            'run_resumed', 'resume_refused', 'run_abandoned', 'checkpoints_purged', 'decision_recorded',
             'decision_duplicate', 'decision_conflict')),
         actor_ref text NOT NULL CHECK (actor_ref ~ '{_REF}'),
         reason text CHECK (reason ~ '^[a-z][a-z0-9_]{{0,63}}$'),
@@ -129,6 +129,7 @@ def upgrade():
         run_id text NOT NULL REFERENCES recon.workflow_run,
         proposal_id text NOT NULL CHECK (proposal_id ~ '{_PROPOSAL}'),
         decision_version integer NOT NULL CHECK (decision_version >= 1),
+        round_ref text UNIQUE NOT NULL CHECK (round_ref ~ '^round-[0-9a-f]{{32}}$'),
         subject_digest text NOT NULL CHECK (subject_digest ~ '^[0-9a-f]{{64}}$'),
         opened_at timestamptz NOT NULL DEFAULT now(),
         PRIMARY KEY (run_id, proposal_id, decision_version)

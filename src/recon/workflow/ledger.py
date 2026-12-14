@@ -3,26 +3,29 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+from hashlib import sha256
 from typing import Annotated, Literal
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from recon.access import is_safe_ref
-from recon.workflow.checkpoint import GRAPH_VERSION, STATE_SCHEMA_VERSION
+from recon.workflow.checkpoint import GRAPH_VERSION, STATE_SCHEMA_VERSION, is_round_ref
 from recon.workflow.digests import digest
-from recon.workflow.state import COMPLETED_REASONS, FAILED_REASONS, WorkflowState
+from recon.workflow.state import ABANDONABLE_REASONS, COMPLETED_REASONS, FAILED_REASONS, WorkflowState
 
 REFUSALS = frozenset({
     "permission_denied", "run_busy", "run_terminal", "resume_version_incompatible",
     "checkpoint_invalid", "resume_context_mismatch", "access_sync_unverified",
     "knowledge_unapproved", "operations_halted", "db_unavailable", "checkpoint_write_refused",
-    "decision_subject_changed", "decision_conflict", "node_failed",
+    "decision_subject_changed", "decision_conflict", "decision_round_stale", "node_failed",
 }) | COMPLETED_REASONS.keys() | FAILED_REASONS
 
 
 class AuditEvent(StrEnum):
     RUN_STARTED = "run_started"
     RUN_FINISHED = "run_finished"
+    RUN_ABANDONED = "run_abandoned"
     RESUME_REQUESTED = "resume_requested"
     RUN_RESUMED = "run_resumed"
     RESUME_REFUSED = "resume_refused"
@@ -61,9 +64,29 @@ class ReviewSubject(BaseModel):
         return digest(ReviewSubject.model_validate(self).model_dump() | {"proposal_id": proposal_id})
 
 
+def new_server_ref(prefix, generate_uuid):
+    for _ in range(16):
+        ref = f"{prefix}-{generate_uuid().hex}"
+        if is_safe_ref(ref):
+            return ref
+    raise ValueError("dependency_failed")
+
+
+def run_lock_key(run_id):
+    fingerprint = sha256(("recon.workflow:" + run_id).encode("utf-8")).digest()
+    return tuple(int.from_bytes(fingerprint[index:index + 4], "big", signed=True) for index in (0, 4))
+
+
+@dataclass(frozen=True)
+class ReviewRound:
+    round_ref: str
+    decision_version: int
+
+
 @dataclass(frozen=True)
 class DecisionOutcome:
-    code: Literal["recorded", "duplicate", "decision_conflict", "decision_subject_changed"]
+    code: Literal["recorded", "duplicate", "decision_conflict", "decision_subject_changed",
+                  "decision_round_stale"]
     decision_version: int | None = None
     decision: str | None = None
 
@@ -81,51 +104,88 @@ def open_review_round(conn, run_id, proposal_id, subject: ReviewSubject):
                               (_review_lock_key(run_id, proposal_id),)).fetchone()
         if not locked["locked"]:
             return None
+        round_ref = new_server_ref("round", uuid4)
         row = conn.execute(
-            """INSERT INTO recon.review_round (run_id, proposal_id, decision_version, subject_digest)
-               SELECT %s, %s, coalesce(max(decision_version), 0) + 1, %s
+            """INSERT INTO recon.review_round
+                   (run_id, proposal_id, decision_version, subject_digest, round_ref)
+               SELECT %s, %s, coalesce(max(decision_version), 0) + 1, %s, %s
                FROM recon.review_round WHERE run_id=%s AND proposal_id=%s
-               ON CONFLICT DO NOTHING RETURNING decision_version""",
-            (run_id, proposal_id, subject_hash, run_id, proposal_id),
+               RETURNING decision_version""",
+            (run_id, proposal_id, subject_hash, round_ref, run_id, proposal_id),
         ).fetchone()
-    return row["decision_version"] if row else None
+    return ReviewRound(round_ref, row["decision_version"])
 
 
-def record_decision(conn, run_id, proposal_id, decision, actor_ref, subject: ReviewSubject):
+def record_decision(conn, run_id, proposal_id, round_ref, decision, actor_ref, subject: ReviewSubject):
     if decision not in {"approve", "reject"} or not is_safe_ref(actor_ref):
         raise ValueError("invalid_review_decision")
+    if not is_round_ref(round_ref):
+        return DecisionOutcome("decision_subject_changed")
     subject_hash = ReviewSubject.model_validate(subject).digest(proposal_id)
     with conn.transaction():
         conn.execute("SELECT pg_advisory_xact_lock(%s::bigint)",
                      (_review_lock_key(run_id, proposal_id),))
-        round_row = conn.execute(
-            """SELECT decision_version,subject_digest FROM recon.review_round
-               WHERE run_id=%s AND proposal_id=%s ORDER BY decision_version DESC LIMIT 1""",
-            (run_id, proposal_id),
+        row = conn.execute(
+            """SELECT r.decision_version,r.subject_digest,d.decision,
+                      EXISTS (SELECT 1 FROM recon.review_round newer
+                              WHERE newer.run_id=r.run_id AND newer.proposal_id=r.proposal_id
+                                AND newer.decision_version>r.decision_version) AS stale
+               FROM recon.review_round r LEFT JOIN recon.review_decision d
+                    USING (run_id,proposal_id,decision_version)
+               WHERE r.round_ref=%s AND r.run_id=%s AND r.proposal_id=%s""",
+            (round_ref, run_id, proposal_id),
         ).fetchone()
-        if round_row is None or round_row["subject_digest"] != subject_hash:
+        if row is None or row["subject_digest"] != subject_hash:
             return DecisionOutcome("decision_subject_changed")
-        version = round_row["decision_version"]
-        key = (run_id, proposal_id, version)
-        inserted = conn.execute(
-            """INSERT INTO recon.review_decision
-               (run_id,proposal_id,decision_version,decision,decided_by)
-               VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING decision""",
-            (*key, decision, actor_ref),
-        ).fetchone()
-        if inserted is not None:
-            append_audit(conn, run_id, AuditEvent.DECISION_RECORDED, actor_ref)
-            return DecisionOutcome("recorded", version, decision)
-        existing = conn.execute(
-            """SELECT decision FROM recon.review_decision
-               WHERE run_id=%s AND proposal_id=%s AND decision_version=%s""",
-            key,
-        ).fetchone()["decision"]
+        version = row["decision_version"]
+        existing = row["decision"]
+        if existing is None and row["stale"]:
+            append_audit(conn, run_id, AuditEvent.DECISION_CONFLICT, actor_ref, "decision_round_stale")
+            return DecisionOutcome("decision_round_stale", version)
+        if existing is None:
+            inserted = conn.execute(
+                """INSERT INTO recon.review_decision
+                   (run_id,proposal_id,decision_version,decision,decided_by) VALUES (%s,%s,%s,%s,%s)
+                   ON CONFLICT DO NOTHING RETURNING decision""",
+                (run_id, proposal_id, version, decision, actor_ref),
+            ).fetchone()
+            if inserted is not None:
+                append_audit(conn, run_id, AuditEvent.DECISION_RECORDED, actor_ref)
+                return DecisionOutcome("recorded", version, decision)
+            existing = conn.execute(
+                """SELECT decision FROM recon.review_decision
+                   WHERE run_id=%s AND proposal_id=%s AND decision_version=%s""",
+                (run_id, proposal_id, version),
+            ).fetchone()["decision"]
         if existing == decision:
             append_audit(conn, run_id, AuditEvent.DECISION_DUPLICATE, actor_ref)
             return DecisionOutcome("duplicate", version, existing)
         append_audit(conn, run_id, AuditEvent.DECISION_CONFLICT, actor_ref, "decision_conflict")
         return DecisionOutcome("decision_conflict", version)
+
+
+def abandon_run(conn, run_id, actor_ref, reason):
+    if reason not in ABANDONABLE_REASONS or not all(map(is_safe_ref, (run_id, actor_ref))):
+        raise ValueError("invalid_abandon_request")
+    with conn.transaction():
+        locked = conn.execute("SELECT pg_try_advisory_xact_lock(%s::int,%s::int) AS locked",
+                              run_lock_key(run_id)).fetchone()
+        if not locked["locked"]:
+            raise ValueError("run_busy")
+        row = conn.execute(
+            """UPDATE recon.workflow_run
+               SET lifecycle='failed',reason=%s,execution_epoch=execution_epoch+1,
+                   updated_at=now(),finished_at=now()
+               WHERE run_id=%s AND lifecycle='running' AND %s=(
+                   SELECT reason FROM recon.workflow_audit
+                   WHERE run_id=%s AND event='resume_refused' ORDER BY audit_id DESC LIMIT 1)
+               RETURNING graph_version,state_schema_version""",
+            (reason, run_id, reason, run_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError("run_not_abandonable")
+        append_audit(conn, run_id, AuditEvent.RUN_ABANDONED, actor_ref, reason,
+                     versions=(row["graph_version"], row["state_schema_version"]))
 
 
 def purge_checkpoints(conn, run_id, actor_ref):

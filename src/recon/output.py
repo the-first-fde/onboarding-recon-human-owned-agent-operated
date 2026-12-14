@@ -712,7 +712,7 @@ class RunStatusView(_Strict):
     def _approved_summary(self) -> "RunStatusView":
         from recon.access import is_safe_ref
         from recon.clock import aware
-        from recon.workflow.state import COMPLETED_REASONS, FAILED_REASONS, WorkflowState
+        from recon.workflow.state import ABANDONABLE_REASONS, COMPLETED_REASONS, FAILED_REASONS, WorkflowState
 
         if not all(is_safe_ref(value) for value in (self.signal_ref, self.graph_version,
                    self.state_schema_version, self.rules_version, self.knowledge_version)):
@@ -724,7 +724,7 @@ class RunStatusView(_Strict):
         elif self.lifecycle == "completed":
             valid = self.reason in COMPLETED_REASONS and self.analysis == COMPLETED_REASONS[self.reason]
         else:
-            valid = self.analysis is None and self.reason in FAILED_REASONS | {
+            valid = self.analysis is None and self.reason in FAILED_REASONS | ABANDONABLE_REASONS | {
                 "checkpoint_write_refused", "node_failed",
             }
         if not valid:
