@@ -10,8 +10,8 @@ import logging
 import os
 from threading import Lock
 from time import perf_counter
-from types import MappingProxyType
-from typing import Annotated, ContextManager, Literal, Protocol
+from types import MappingProxyType, UnionType
+from typing import Annotated, ContextManager, Literal, Protocol, Union, get_args, get_origin
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -37,6 +37,19 @@ _FORMAT_VALIDATED_FIELDS = frozenset({
 Count = Annotated[int, Field(ge=0, le=2**63 - 1)]
 
 
+def _integer_annotation(annotation):
+    if annotation is int:
+        return True
+    origin = get_origin(annotation)
+    args = get_args(annotation)
+    if origin is Annotated:
+        return _integer_annotation(args[0])
+    if origin not in (Union, UnionType):
+        return False
+    return bool(args) and any(_integer_annotation(arg) for arg in args) and all(
+        arg is type(None) or _integer_annotation(arg) for arg in args)
+
+
 class CompletionCounter(Protocol):
     def count_call(self) -> None: ...
     def mark_broken(self, error: Exception) -> None: ...
@@ -54,6 +67,7 @@ class Tracer(RunObserver, Protocol):
     def count_api_request(self) -> None: ...
     def count_usage(self, input_tokens: int | None, output_tokens: int | None) -> None: ...
     def fail(self, code: str) -> None: ...
+    def node_exception(self) -> None: ...
 
 
 class NullTracer:
@@ -79,6 +93,9 @@ class NullTracer:
         pass
 
     def fail(self, code: str) -> None:
+        pass
+
+    def node_exception(self) -> None:
         pass
 
     def mark_broken(self, error: Exception) -> None:
@@ -143,6 +160,7 @@ class TraceProfile:
     isolated_steps: frozenset[str] = frozenset()
     error_field: str | None = None
     root_outputs: Callable[[int, bool], Mapping[str, object]] | None = None
+    outcome_error: Callable[[str, dict, str | None], str | None] | None = None
 
     def outputs(self, span: _Span, elapsed_ms: int, truncated: bool) -> dict:
         outputs = {"elapsed_ms": elapsed_ms}
@@ -162,6 +180,8 @@ class TraceProfile:
         if not required <= row.outputs.keys():
             raise ValueError("incomplete_trace_record")
         outputs = model.model_validate(row.outputs)
+        if self.outcome_error is not None and row.error != self.outcome_error(row.name, row.outputs, row.error):
+            raise ValueError("inconsistent_trace_error")
         if self.error_field is not None and row.outputs.get(self.error_field) != row.error:
             raise ValueError("inconsistent_trace_error")
         for name, counter in self.counters.items():
@@ -343,6 +363,10 @@ class LangSmithTracer:
             for span in self.stack:
                 span.error_code = code
 
+    def node_exception(self) -> None:
+        if not self.broken and not self.closed:
+            self.root.error_code = "node_failed"
+
     def _reject_payload(self) -> None:
         self.broken = self.payload_rejected = True
         _LOG.debug("trace_payload_rejected")
@@ -361,6 +385,8 @@ class LangSmithTracer:
     def _record(self, span: _Span) -> None:
         elapsed_ms = max(0, round((perf_counter() - span.start) * 1000))
         outputs = self.profile.outputs(span, elapsed_ms, self._truncated)
+        if self.profile.outcome_error is not None:
+            span.error_code = self.profile.outcome_error(span.step, outputs, span.error_code)
         self.records.append(dict(id=span.id, name=span.step, run_type="chain", inputs={},
                                  outputs=outputs, parent_run_id=span.parent,
                                  trace_id=self.root.id, project_name=self.profile.project,
@@ -434,8 +460,13 @@ class LangSmithTracer:
         scan_payload = []
         for record in payload:
             scan_record = {key: value for key, value in record.items() if key not in _FORMAT_VALIDATED_FIELDS}
-            scan_record["outputs"] = {key: value for key, value in record["outputs"].items()
-                                      if key != "correlation_ref"}
+            model = self.profile.models[record["name"]]
+            scan_record["outputs"] = {
+                key: value for key, value in record["outputs"].items()
+                if key != "correlation_ref" and not (
+                    type(value) is int and key in model.model_fields
+                    and _integer_annotation(model.model_fields[key].annotation))
+            }
             scan_payload.append(scan_record)
         if check_model_input("", json.dumps(scan_payload, default=str, ensure_ascii=False)):
             raise ValueError("unsafe_trace_payload")

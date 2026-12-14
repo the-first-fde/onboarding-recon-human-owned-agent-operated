@@ -72,6 +72,7 @@ def test_workflow_records_only_executed_steps(deps, scenario, clock, request):
     outputs = root["outputs"]
     assert outputs["reason"] == result.state.reason
     assert outputs["lifecycle"] == result.state.run_status
+    assert root["error"] == (result.state.reason if result.state.run_status == "failed" else None)
     assert outputs["nodes_executed"] == len(result.state.steps)
     assert outputs["entry"] == "run_signal"
     assert outputs["correlation_ref"].startswith("obs-")
@@ -84,6 +85,8 @@ def test_workflow_records_only_executed_steps(deps, scenario, clock, request):
     assert outputs["input_tokens"] is outputs["output_tokens"] is None
     assert [(row["name"], row["outputs"]["status"], row["outputs"]["reason"]) for row in children] == [
         (step.node, step.status, step.reason) for step in result.state.steps]
+    assert [row["error"] for row in children] == [
+        step.reason if step.status == "failed" else None for step in result.state.steps]
     assert not receiver.broken
     timestamps = [root["start_time"]]
     for child in children:
@@ -325,6 +328,7 @@ def test_resume_refusal_has_no_correlation_and_sends_after_close(deps, monkeypat
     assert outcome.status is None
     assert checks == ([(principal, run_id, "resume")] if refusal == "revoked" else [])
     trace, = receiver.runs
+    assert trace["error"] is None
     assert trace["outputs"]["reason"] == "run_not_found"
     assert trace["outputs"]["correlation_ref"] is None
     assert trace["outputs"]["execution_epoch"] is None
@@ -379,6 +383,7 @@ def test_persisted_entry_reports_only_confirmed_outcome(deps, monkeypatch, entry
     root, = receiver.runs
     outputs = root["outputs"]
     assert outputs["analysis"] is None
+    assert root["error"] == ("invalid_input" if exception_kind == "entry_validation" else None)
     assert (outputs["lifecycle"], outputs["reason"]) == {
         "entry_validation": ("failed", "invalid_input"),
         "internal_validation": (None, None),
@@ -471,3 +476,127 @@ def test_second_authorization_refusal_clears_correlation(deps, monkeypatch, entr
     assert root["outputs"]["reason"] == "run_not_found"
     assert root["outputs"]["correlation_ref"] is None
     assert root["outputs"]["execution_epoch"] is None
+
+
+def test_workflow_error_payload_tracks_failed_outcomes(deps):
+    receiver = Receiver()
+    result = graph.run_signal(REQUEST, deps(records=[]), tracer=observation(receiver))
+    root, *children = receiver.runs
+    assert root['error'] == (result.state.reason if result.state.run_status == 'failed' else None)
+    for child in children:
+        outputs = child['outputs']
+        assert child['error'] == (outputs['reason'] if outputs['status'] == 'failed' else None)
+
+
+def test_rehydrate_failure_leaves_count_unknown():
+    receiver = Receiver()
+    tracer = observation(receiver)
+    tracer.annotate(entry='resume_run')
+    with pytest.raises(RuntimeError), tracer.span('rehydrate'):
+        tracer.count_cache(True)
+        raise RuntimeError('synthetic')
+    tracer.close()
+    root, child = receiver.runs
+    assert child['outputs']['nodes_rehydrated'] is None
+    assert child['outputs']['cache_hits'] == 1
+    assert root['outputs']['cache_hits'] == root['outputs']['nodes_executed'] == 0
+
+
+def test_inconsistent_node_error_rejects_trace():
+    receiver = Receiver()
+    tracer = observation(receiver)
+    tracer.annotate(entry='run_signal')
+    with tracer.span('collect'):
+        tracer.annotate(status='ok', reason=None)
+    tracer.records[0]['error'] = 'node_failed'
+    tracer.close()
+    assert tracer.payload_rejected and receiver.send_attempts == 0
+
+
+def test_node_exception_and_interrupt_final_payload(deps):
+    from langgraph.errors import GraphInterrupt
+    from langgraph.runtime import Runtime
+    from recon.workflow.observe import observed, workflow_tracer
+    from recon.workflow.scope import open_scope
+    from recon.workflow.state import WorkflowInput, WorkflowState
+
+    for failure, expected in ((RuntimeError('synthetic'), 'node_failed'), (GraphInterrupt(()), None)):
+        receiver = Receiver()
+        observer = workflow_tracer(observation(receiver))
+        observer.annotate(entry='run_signal')
+        scope = open_scope(WorkflowInput.model_validate(REQUEST), deps())
+        scope.observer = observer
+
+        def raise_failure(state, runtime):
+            raise failure
+
+        with pytest.raises(type(failure)) as raised:
+            observed('collect', raise_failure)(WorkflowState(**REQUEST), Runtime(context=scope))
+        assert raised.value is failure
+        observer.close()
+        root, node = receiver.runs
+        assert root['error'] == node['error'] == expected
+        assert root['outputs']['lifecycle'] is root['outputs']['reason'] is None
+        if expected:
+            assert (node['outputs']['status'], node['outputs']['reason']) == ('failed', 'node_failed')
+        else:
+            assert 'status' not in node['outputs'] and 'reason' not in node['outputs']
+
+
+@pytest.mark.parametrize('completed, failure_at', [(3, None), (3, 0), (3, 2)])
+def test_resume_rehydration_count_is_only_confirmed_on_success(monkeypatch, completed, failure_at):
+    from types import SimpleNamespace
+    from recon.workflow import runs
+    from recon.workflow.observe import workflow_tracer
+
+    class Connection:
+        def execute(self, *args):
+            return []
+
+    state = SimpleNamespace(steps=list(range(completed)), run_status="running")
+    scope = SimpleNamespace()
+    row = {'lifecycle': 'running', 'run_id': 'synthetic', 'thread_id': 'synthetic'}
+    monkeypatch.setattr(runs, '_current_approval_list', lambda: None)
+    monkeypatch.setattr(runs, '_recorded_knowledge_permitted', lambda *args: None)
+    monkeypatch.setattr(runs, '_row_versions', lambda row: runs._VERSIONS)
+    monkeypatch.setattr(runs, '_request', lambda row: None)
+    monkeypatch.setattr(runs, '_policy_scope', lambda *args, **kwargs: scope)
+    monkeypatch.setattr(runs, '_begin_epoch', lambda *args: 1)
+    monkeypatch.setattr(runs, '_initial', lambda row: None)
+    monkeypatch.setattr(runs, 'load_state', lambda *args: state)
+    monkeypatch.setattr(runs, '_build_graph', lambda saver: None)
+    monkeypatch.setattr(runs, '_matches_registration', lambda *args: state)
+    monkeypatch.setattr(runs, '_snapshot', lambda *args: (state, ('next',)))
+    monkeypatch.setattr(runs, '_execute', lambda *args, **kwargs: 'done')
+
+    def rehydrate(*args):
+        for index in range(completed):
+            scope.observer.count_cache(True)
+            if index == failure_at:
+                raise runs.ContextMismatch()
+
+    monkeypatch.setattr(runs, 'rehydrate_scope', rehydrate)
+    receiver = Receiver()
+    observer = workflow_tracer(observation(receiver))
+    observer.annotate(entry='resume_run')
+    if failure_at is None:
+        assert runs._resume_locked(Connection(), None, row, None, None, None, observer) == 'done'
+    else:
+        with pytest.raises(runs.ContextMismatch):
+            runs._resume_locked(Connection(), None, row, None, None, None, observer)
+    observer.close()
+    root, child = receiver.runs
+    assert child['outputs']['nodes_rehydrated'] == (completed if failure_at is None else None)
+    assert child['outputs']['cache_hits'] == (completed if failure_at is None else failure_at + 1)
+    assert root['outputs']['cache_hits'] == root['outputs']['nodes_executed'] == 0
+
+
+def test_node_exception_is_part_of_tracer_interface():
+    from recon.tracing import NullTracer, Tracer
+    from recon.workflow.observe import _Observation
+
+    assert callable(Tracer.node_exception)
+    tracer = NullTracer()
+    tracer.node_exception()
+    observation = _Observation(tracer)
+    observation.node_exception()

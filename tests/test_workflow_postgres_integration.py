@@ -1220,3 +1220,5 @@ def test_resume_observation_separates_rehydration_and_requires_authorization(wor
     assert root["outputs"]["cache_hits"] == root["outputs"]["completion_attempts"] == 0
     assert reconstructed["outputs"]["nodes_rehydrated"] == 4
     assert reconstructed["outputs"]["cache_hits"] == reconstructed["outputs"]["completion_attempts"] == 1
+    assert all(node["outputs"]["cache_hits"] == node["outputs"]["completion_attempts"] == 0
+               for node in (judge, verify))

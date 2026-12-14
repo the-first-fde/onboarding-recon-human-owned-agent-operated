@@ -49,7 +49,7 @@ class _NodeFields(_ResultFields):
 
 
 class _RehydrateFields(TraceFields):
-    nodes_rehydrated: Count = 0
+    nodes_rehydrated: Count | None = None
 
 
 class _Measurements(TraceFields):
@@ -74,6 +74,8 @@ class _NodeOutputs(_NodeFields, _Measurements):
         fields = {"status", "reason"} & self.model_fields_set
         if fields and (fields != {"status", "reason"} or self.status is None):
             raise ValueError("incomplete_node_outcome")
+        if self.status == "failed" and self.reason is None:
+            raise ValueError("incomplete_node_outcome")
         return self
 
 
@@ -87,6 +89,20 @@ def _root_outputs(requests: int, truncated: bool) -> dict:
             "cost_status": "not_measured" if requests else "no_provider_requests"}
 
 
+def _outcome_error(name: str, outputs: dict, current: str | None) -> str | None:
+    if name == "run":
+        if outputs.get("lifecycle") == "failed":
+            if outputs.get("reason") is None:
+                raise ValueError("incomplete_run_outcome")
+            return outputs.get("reason")
+        if outputs.get("lifecycle") is None and outputs.get("reason") is None and current == "node_failed":
+            return current
+        return None
+    if name == "rehydrate":
+        return None
+    return outputs.get("reason") if outputs.get("status") == "failed" else None
+
+
 WORKFLOW_PROFILE = register_trace_profile(TraceProfile(
     project="recon-v2-workflow",
     steps=frozenset(("run", "rehydrate", *NODES)),
@@ -96,11 +112,12 @@ WORKFLOW_PROFILE = register_trace_profile(TraceProfile(
     annotations={"run": _RunFields, "rehydrate": _RehydrateFields,
                  **dict.fromkeys(NODES, _NodeFields)},
     counters={name: name for name in ("completion_attempts", "cache_hits", "cache_misses", "provider_requests")},
-    span_defaults={"run": {"nodes_executed": 0}, "rehydrate": {"nodes_rehydrated": 0}},
+    span_defaults={"run": {"nodes_executed": 0}, "rehydrate": {"nodes_rehydrated": None}},
     optional_outputs=dict.fromkeys(NODES, frozenset({"status", "reason"})),
     counted_steps=frozenset(NODES),
     isolated_steps=frozenset({"rehydrate"}),
     root_outputs=_root_outputs,
+    outcome_error=_outcome_error,
 ))
 
 
@@ -156,6 +173,9 @@ class _Observation:
 
     def annotate(self, **fields):
         self._call("annotate", **fields)
+
+    def node_exception(self):
+        self._call("node_exception")
 
     def count_call(self):
         self._call("count_call")
@@ -239,6 +259,7 @@ def observed(name, handler):
                 raise
             except BaseException:
                 observer.annotate(status="failed", reason="node_failed")
+                observer.node_exception()
                 raise
             try:
                 step = result["steps"][0]

@@ -99,7 +99,7 @@ v1 이력(BACKLOG E0 ~ E8)과 병합 PR 은 그대로 두고, v2 이슈가 재�
 |---|---|---|---|
 | 실행 경과 시간 | `elapsed_ms` (루트) | ms, `perf_counter` | 그 실행 **시도**의 활성 처리 시간. 재개의 문맥 재구성 포함, 외부 전송 시간 제외. 시도 사이의 중단 · 대기 시간은 측정하지 않는다. 재개 전후 합은 활성 처리 합이다 |
 | 노드 실행 시간 | `elapsed_ms` (노드) | ms, `perf_counter` | 노드 handler 만. 단계 digest 기록 · 체크포인트 쓰기는 루트에만 들어간다. 그래서 digest · 체크포인트 쓰기에서 실패한 노드도 노드 span 은 `ok` 로 남을 수 있다 |
-| 문맥 재구성 | `rehydrate` span `elapsed_ms` · `nodes_rehydrated` | ms · 개 | 재개 때 완료 노드 결과를 다시 만든 시간과 노드 수. 노드 span · `nodes_executed` 와 겹치지 않는다 |
+| 문맥 재구성 | `rehydrate` span `elapsed_ms` · `nodes_rehydrated` | ms · 개 | 재개 때 완료 노드 결과를 다시 만든 시간과 노드 수. 노드 수는 재구성이 끝까지 성공했을 때만 확정하고, 도중에 실패하면 `null`(미확정)이다 — 처리량 0 과 구분하며 부분 재구성 수는 세지 않는다. 재구성 중 캐시 접근은 `rehydrate` span 에만 잡히고 노드 span · `nodes_executed` 와 겹치지 않는다 |
 | 노드 실행 횟수 | `nodes_executed` (루트) · 노드 span 수 | 회 | 이번 시도에서 실제로 실행한 노드만 |
 | 모델 completion 시도 | `completion_attempts` | 회, `CountingClient` | 모델 입력 관문을 통과한 요청 시도. 관문 차단은 노드 사유 `model_input_blocked` 로 보인다 |
 | 캐시 적중 · 미적중 | `cache_hits` · `cache_misses` | 회, `CachedClient` 판정 지점 | 저장 응답이 메타데이터 · 형식 검증을 통과해 반환되면 적중, 없거나 검증에 실패하면 미적중 |
@@ -112,6 +112,18 @@ v1 이력(BACKLOG E0 ~ E8)과 병합 PR 은 그대로 두고, v2 이슈가 재�
 | 잘림 | `truncated` (루트) | bool | span 상한(16) 초과 시 기록을 멈춘 표시 |
 
 LangGraph 제어 흐름 예외(interrupt 계열)는 노드 실패로 기록하지 않는다.
+
+**오류 칸 (`error`).** LangSmith 레코드의 최상위 `error` 는 업무 lifecycle 이 아니라 그 **실행 시도의 결과**다. 값은 결과 코드 허용 목록 안의 고정 코드만 쓰고 예외 원문은 넣지 않는다. LangSmith 기본 오류 필터 · 오류율은 아래 표에서 루트 `error` 가 채워지는 행(확정 실패 · 노드 예외 전파)을 센다.
+
+| 경우 | 루트 `error` | 노드 `error` | 루트 출력 `lifecycle` · `reason` |
+|---|---|---|---|
+| 정상 종료 · 업무상 조기 종료(`completed`, 캐시 미적중 `not_measured` 포함) | `null` | `null` | 확정 값 |
+| 확정 실패(`lifecycle=failed`, 노드 step `failed` · `checkpoint_write_refused` 등) | 최종 `reason` | 실패한 노드만 그 step `reason` | `failed` · 사유 |
+| 노드 예외 전파(DB lifecycle 은 `running` 그대로) | `node_failed` | 그 노드 `node_failed` | `null` · `null` |
+| 정책 거부 · 재개 거부 · interrupt · `resumed` | `null` | `null` | 거부 코드 또는 확정 값 |
+| 노드 밖 인프라 예외(DB 등) | `null` | `null` | `null` · `null` |
+
+노드 밖 인프라 예외는 맞는 허용 코드가 없어 `error` 를 채우지 않는다. 이 경우는 「루트 `error` 가 `null` 이고 출력 `lifecycle` 과 `reason` 이 모두 `null`」로 조회한다(결과 미확정 시도). 새 오류 코드는 만들지 않았다.
 
 ### 5-3. 전송 시간 · 자원 한도
 

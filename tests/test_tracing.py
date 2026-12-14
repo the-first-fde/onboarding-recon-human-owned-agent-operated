@@ -784,3 +784,85 @@ def test_equivalence_loopback_check_uses_pinned_session(monkeypatch, no_external
         "hosted_langsmith": "not_run",
     }
     assert calls == [(False, "POST", "http://127.0.0.1:9/runs", False, (0.1, 0.1))]
+
+
+@pytest.mark.parametrize('measurement', [1012345678, 9001011234567])
+def test_strict_integer_measurements_are_excluded_from_secondary_scan(measurement):
+    receiver = Receiver()
+    tracer = LangSmithTracer(receiver.factory)
+    tracer.root.counts.completion_attempts = measurement
+    tracer.close()
+    assert not tracer.payload_rejected
+    assert receiver.runs[0]['outputs']['completion_attempts'] == measurement
+
+
+def test_numeric_string_remains_in_secondary_scan(monkeypatch):
+    from recon import tracing
+    from recon.access import check_model_input
+
+    marker = '9001011234567'
+    assert check_model_input('', marker) == 'pii_pattern'
+    validate = tracing.TraceProfile.validate_outputs
+
+    def inject(profile, row):
+        return validate(profile, row) | {'error_code': marker}
+
+    monkeypatch.setattr(tracing.TraceProfile, 'validate_outputs', inject)
+    receiver = Receiver()
+    tracer = LangSmithTracer(receiver.factory)
+    tracer.close()
+    assert tracer.payload_rejected and receiver.send_attempts == 0
+
+
+def test_integer_output_rejects_numeric_string():
+    receiver = Receiver()
+    tracer = LangSmithTracer(receiver.factory)
+    with tracer.span('freshness'):
+        pass
+    tracer.records[0]['outputs']['elapsed_ms'] = '9001011234567'
+    tracer.close()
+    assert tracer.payload_rejected and receiver.send_attempts == 0
+
+
+@pytest.mark.parametrize("annotation, expected", [
+    (int, True),
+    ("count", True),
+    ("optional_count", True),
+    (int | str, False),
+    (bool, False),
+    ("literal", False),
+    (list[int], False),
+    (str, False),
+])
+def test_integer_annotation_only_accepts_integer_or_optional_integer(annotation, expected):
+    from typing import Literal
+    from recon.tracing import Count, _integer_annotation
+
+    aliases = {"count": Count, "optional_count": Count | None, "literal": Literal[1]}
+    assert _integer_annotation(aliases.get(annotation, annotation)) is expected
+
+
+@pytest.mark.parametrize("field, value", [
+    ("elapsed_ms", "9001011234567"),
+    ("elapsed_ms", True),
+    ("error_code", 9001011234567),
+])
+def test_non_integer_values_remain_in_secondary_scan(monkeypatch, field, value):
+    from recon import tracing
+
+    validate = tracing.TraceProfile.validate_outputs
+    monkeypatch.setattr(tracing.TraceProfile, "validate_outputs",
+                        lambda profile, row: validate(profile, row) | {field: value})
+    inspected = []
+
+    def reject_injected(_instructions, payload):
+        outputs = json.loads(payload)[0]["outputs"]
+        inspected.append(outputs)
+        return "pii_pattern" if field in outputs and type(outputs[field]) is type(value) and outputs[field] == value else None
+
+    monkeypatch.setattr(tracing, "check_model_input", reject_injected)
+    receiver = Receiver()
+    tracer = LangSmithTracer(receiver.factory)
+    tracer.close()
+    assert inspected and inspected[0][field] == value
+    assert tracer.payload_rejected and receiver.send_attempts == 0
