@@ -113,17 +113,18 @@ v1 이력(BACKLOG E0 ~ E8)과 병합 PR 은 그대로 두고, v2 이슈가 재�
 
 LangGraph 제어 흐름 예외(interrupt 계열)는 노드 실패로 기록하지 않는다.
 
-**오류 칸 (`error`).** LangSmith 레코드의 최상위 `error` 는 업무 lifecycle 이 아니라 그 **실행 시도의 결과**다. 값은 결과 코드 허용 목록 안의 고정 코드만 쓰고 예외 원문은 넣지 않는다. LangSmith 기본 오류 필터 · 오류율은 아래 표에서 루트 `error` 가 채워지는 행(확정 실패 · 노드 예외 전파)을 센다.
+**오류 칸 (`error`).** LangSmith 레코드의 최상위 `error` 는 업무 lifecycle 이 아니라 그 **실행 시도의 결과**다. 값은 결과 코드 허용 목록 안의 고정 코드만 쓰고 예외 원문은 넣지 않는다. LangSmith 기본 오류 필터 · 오류율은 아래 표에서 루트 `error` 가 채워지는 행(확정 실패 · 노드 예외 전파 · 확인된 DB 장애)을 센다.
 
 | 경우 | 루트 `error` | 노드 `error` | 루트 출력 `lifecycle` · `reason` |
 |---|---|---|---|
 | 정상 종료 · 업무상 조기 종료(`completed`, 캐시 미적중 `not_measured` 포함) | `null` | `null` | 확정 값 |
 | 확정 실패(`lifecycle=failed`, 노드 step `failed` · `checkpoint_write_refused` 등) | 최종 `reason` | 실패한 노드만 그 step `reason` | `failed` · 사유 |
 | 노드 예외 전파(DB lifecycle 은 `running` 그대로) | `node_failed` | 그 노드 `node_failed` | `null` · `null` |
-| 정책 거부 · 재개 거부 · interrupt · `resumed` | `null` | `null` | 거부 코드 또는 확정 값 |
-| 노드 밖 인프라 예외(DB 등) | `null` | `null` | `null` · `null` |
+| 확인된 DB 장애(`start_run` · `resume_run` 이 `db_unavailable` 로 바꾼 경우, DB lifecycle 은 그대로) | `db_unavailable` | `null` | `null` · `db_unavailable` |
+| 정책 거부 · 권한 거부 · `run_busy` · 재개 거부 · interrupt · `resumed` | `null` | `null` | 거부 코드 또는 확정 값 |
+| 그 밖의 노드 밖 예외(허용 코드로 바뀌지 않고 전파된 예외) | `null` | `null` | `null` · `null` |
 
-노드 밖 인프라 예외는 맞는 허용 코드가 없어 `error` 를 채우지 않는다. 이 경우는 「루트 `error` 가 `null` 이고 출력 `lifecycle` 과 `reason` 이 모두 `null`」로 조회한다(결과 미확정 시도). 새 오류 코드는 만들지 않았다.
+확인된 DB 장애는 기존 허용 코드 `db_unavailable` 을 그대로 `error` 에 쓴다. 업무 lifecycle · 예외 · 재개 계약은 바꾸지 않는다. 허용 코드로 바뀌지 않고 전파된 노드 밖 예외는 맞는 코드가 없어 `error` 를 채우지 않는다. 이 경우는 「루트 `error` 가 `null` 이고 출력 `lifecycle` 과 `reason` 이 모두 `null`」로 조회한다(결과 미확정 시도). 새 오류 코드는 만들지 않았다.
 
 ### 5-3. 전송 시간 · 자원 한도
 

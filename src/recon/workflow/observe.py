@@ -91,6 +91,8 @@ def _root_outputs(requests: int, truncated: bool) -> dict:
 
 def _outcome_error(name: str, outputs: dict, current: str | None) -> str | None:
     if name == "run":
+        if outputs.get("reason") == "db_unavailable":
+            return "db_unavailable"
         if outputs.get("lifecycle") == "failed":
             if outputs.get("reason") is None:
                 raise ValueError("incomplete_run_outcome")

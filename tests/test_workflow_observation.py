@@ -383,13 +383,73 @@ def test_persisted_entry_reports_only_confirmed_outcome(deps, monkeypatch, entry
     root, = receiver.runs
     outputs = root["outputs"]
     assert outputs["analysis"] is None
-    assert root["error"] == ("invalid_input" if exception_kind == "entry_validation" else None)
+    assert root["error"] == {"entry_validation": "invalid_input", "refused": "db_unavailable"}.get(exception_kind)
     assert (outputs["lifecycle"], outputs["reason"]) == {
         "entry_validation": ("failed", "invalid_input"),
         "internal_validation": (None, None),
         "runtime": (None, None),
         "refused": (None, "db_unavailable"),
     }[exception_kind]
+
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("database", "db_unavailable"),
+    ("busy", "run_busy"),
+    ("unauthorized", "run_not_found"),
+    ("policy", "knowledge_unapproved"),
+])
+def test_resume_attempt_error_matches_confirmed_database_failure(deps, monkeypatch, case, expected):
+    from contextlib import nullcontext
+    from recon.workflow import runs
+
+    principal = runs.RunPrincipal(actor_ref="fixture-owner")
+    run_id = "run-" + "b" * 32
+    row = {"run_id": run_id, "requested_by": principal.actor_ref, "lifecycle": "running"}
+    original = row.copy()
+    monkeypatch.setattr(runs, "_runtime", lambda: None)
+    monkeypatch.setattr(runs, "_connect", lambda settings: (nullcontext(), None))
+    monkeypatch.setattr(runs, "_record", lambda *args: row)
+    monkeypatch.setattr(runs, "_audit", lambda *args: None)
+    monkeypatch.setattr(runs, "_current_approval_list", lambda: None)
+
+    def check_knowledge(*args):
+        if case == "policy":
+            raise runs.RunRefused("knowledge_unapproved")
+
+    def lock(*args):
+        if case == "database":
+            raise runs.db.DbError("synthetic")
+        return False
+
+    monkeypatch.setattr(runs, "_recorded_knowledge_permitted", check_knowledge)
+    monkeypatch.setattr(runs, "_row_versions", lambda record: None)
+    monkeypatch.setattr(runs, "_try_lock", lock)
+    receiver = Receiver()
+    outcome = runs.resume_run(run_id, deps(), principal, lambda *_: case != "unauthorized",
+                              None, tracer=observation(receiver))
+    assert outcome.code == expected and outcome.status is None
+    assert row == original
+    root, = receiver.runs
+    assert root["outputs"]["lifecycle"] is None
+    assert root["outputs"]["reason"] == expected
+    assert root["error"] == ("db_unavailable" if case == "database" else None)
+
+
+def test_database_failure_with_missing_error_rejects_trace(monkeypatch):
+    receiver = Receiver()
+    tracer = observation(receiver)
+    tracer.annotate(entry="resume_run", reason="db_unavailable")
+    record = tracer._record
+
+    def tamper(span):
+        record(span)
+        if span.step == "run":
+            tracer.records[-1]["error"] = None
+
+    monkeypatch.setattr(tracer, "_record", tamper)
+    tracer.close()
+    assert tracer.payload_rejected and receiver.send_attempts == 0
 
 
 def test_start_refusal_has_no_correlation_before_first_authorization(deps, monkeypatch):
