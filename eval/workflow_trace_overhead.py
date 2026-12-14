@@ -114,7 +114,7 @@ def _loopback():
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            url = f"http://127.0.0.1:{server.server_port}"
+            url = f"http://127.0.0.1:{server.server_port}"  # NOSONAR - loopback-only measurement server; HTTPS is not applicable
 
             def factory(**options):
                 options["api_urls"] = {url: "synthetic-key"}
