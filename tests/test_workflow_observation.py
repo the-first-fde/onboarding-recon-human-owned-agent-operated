@@ -478,14 +478,45 @@ def test_second_authorization_refusal_clears_correlation(deps, monkeypatch, entr
     assert root["outputs"]["execution_epoch"] is None
 
 
-def test_workflow_error_payload_tracks_failed_outcomes(deps):
+@pytest.mark.parametrize("scenario, lifecycle, analysis, reason, expected_nodes", [
+    ("analyzed", "completed", "analyzed", "proposals_ready", [
+        ("collect", "ok", None, None),
+        ("classify_signal", "ok", None, None),
+        ("select_template", "ok", None, None),
+        ("draft", "ok", None, None),
+        ("judge_rules", "ok", None, None),
+        ("verify_reflection", "stopped", "proposals_ready", None),
+    ]),
+    ("early", "completed", "not_applicable", "not_signal_kind", [
+        ("collect", "ok", None, None),
+        ("classify_signal", "stopped", "not_signal_kind", None),
+    ]),
+    ("failed", "failed", None, "dependency_failed", [
+        ("collect", "ok", None, None),
+        ("classify_signal", "ok", None, None),
+        ("select_template", "ok", None, None),
+        ("draft", "failed", "dependency_failed", "dependency_failed"),
+    ]),
+])
+def test_workflow_error_payload_tracks_failed_outcomes(
+    deps, tmp_path, scenario, lifecycle, analysis, reason, expected_nodes,
+):
+    from dataclasses import replace
+
+    current = deps(records=[event(channel="calendar", kind="event_created")]) if scenario == "early" else deps()
+    if scenario == "analyzed":
+        seed_cache(current, json.dumps({"drafts": [candidate()]}))
+    elif scenario == "failed":
+        current = replace(current, llm_cache_dir=tmp_path / "invalid-cache")
     receiver = Receiver()
-    result = graph.run_signal(REQUEST, deps(records=[]), tracer=observation(receiver))
+    graph.run_signal(REQUEST, current, tracer=observation(receiver))
     root, *children = receiver.runs
-    assert root['error'] == (result.state.reason if result.state.run_status == 'failed' else None)
-    for child in children:
-        outputs = child['outputs']
-        assert child['error'] == (outputs['reason'] if outputs['status'] == 'failed' else None)
+    assert (root["outputs"]["lifecycle"], root["outputs"]["analysis"], root["outputs"]["reason"]) == (
+        lifecycle, analysis, reason,
+    )
+    assert root["error"] == {"analyzed": None, "early": None, "failed": "dependency_failed"}[scenario]
+    assert [(child["name"], child["outputs"]["status"], child["outputs"]["reason"], child["error"])
+            for child in children] == expected_nodes
 
 
 def test_rehydrate_failure_leaves_count_unknown():
