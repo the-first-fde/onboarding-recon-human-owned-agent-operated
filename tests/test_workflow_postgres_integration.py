@@ -1,0 +1,541 @@
+"""E13-02 on an isolated, explicitly selected PostgreSQL test database."""
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import yaml
+
+from conftest import clear_db_credentials
+from recon import db, kms_db
+from recon.workflow import checkpoint, ledger, runs
+from test_db_integration import isolated_objects
+from test_kms_import_integration import kms
+from test_workflow_graph import REQUEST, candidate, deps, seed_cache
+
+pytestmark = pytest.mark.skipif(os.environ.get("RECON_DB_TESTS") != "1",
+                                reason="RECON_DB_TESTS is not enabled")
+PRINCIPAL = runs.RunPrincipal(actor_ref="fixture-owner")
+REQUEST_FIELDS = {key: value for key, value in REQUEST.items() if key != "run_id"}
+OPERATIONS = SimpleNamespace(halted=lambda: False)
+
+
+def allow(*args):
+    return True
+
+
+@pytest.fixture
+def workflow_database(kms, isolated_objects, deps, tmp_path, monkeypatch):
+    engine, _, _ = kms
+    current = deps()
+    monkeypatch.setenv("RECON_DRAFT_MODEL", "workflow-fixture-model")
+    seed_cache(current, json.dumps({"drafts": [candidate()]}))
+    approvals = []
+    fixture_hash = "a" * 64
+    app = db.DbSettings(isolated_objects["env"]["RECON_DATABASE_URL"])
+    owner = db.DbSettings(isolated_objects["env"]["RECON_DB_MIGRATION_URL"])
+    with db.connect_psycopg(owner, autocommit=True) as conn:
+        index = conn.execute(
+            "INSERT INTO recon.index_version(status,manifest_digest) VALUES ('building',%s) RETURNING index_version_id",
+            (fixture_hash,),
+        ).fetchone()[0]
+        for doc in current.kb.docs:
+            digest = kms_db.content_hash(doc)
+            approvals.append(dict(doc_id=doc.id, version=doc.version, access_scope=doc.access_scope,
+                                  content_hash=digest, edition_hash=kms_db.edition_hash(doc)))
+            conn.execute(
+                """INSERT INTO recon.knowledge_doc
+                   (doc_id,version,kind,title,source,kms_path,body,content_hash,file_hash,observed_at,
+                    observed_basis,observed_precision,observed_kind,first_index_version_id,effective_from,
+                    approval_status,approval_source_kind,approval_source_path,approval_source_hash)
+                   VALUES (%s,%s,%s,%s,%s,'fixture.md',%s,%s,%s,%s,%s,%s,%s,%s,%s,
+                           'approved','repo_approval_list','fixture.yaml',%s)""",
+                (doc.id, doc.version, doc.kind, doc.title, doc.source, doc.body, digest, fixture_hash,
+                 doc.observed_at, doc.observed_basis, doc.observed_precision, doc.observed_kind,
+                 index, doc.effective_from, fixture_hash),
+            )
+            conn.execute("""INSERT INTO recon.access_current(doc_id,version,access_scope,source_file_hash)
+                            VALUES (%s,%s,%s,%s)""", (doc.id, doc.version, doc.access_scope, fixture_hash))
+        conn.execute("""INSERT INTO recon.access_sync_state(id,status,checked_at,manifest_digest)
+                        VALUES (1,'verified',now(),%s)""", (fixture_hash,))
+    path = tmp_path / "approvals.yaml"
+    path.write_text(yaml.safe_dump({"editions": approvals}), encoding="utf-8", newline="\n")
+    monkeypatch.setattr(runs, "_APPROVAL_LIST", path.resolve())
+    admin_settings = db.DbSettings(isolated_objects["env"]["RECON_DB_ADMIN_URL"])
+    clear_db_credentials(monkeypatch)
+    return SimpleNamespace(app=app, owner=owner, engine=engine, deps=current, approval=path.resolve(),
+                           root=tmp_path, admin=admin_settings, dbname=isolated_objects["db"])
+
+
+def start(fixture):
+    return runs.start_run(REQUEST_FIELDS, fixture.deps, PRINCIPAL, allow, fixture.app,
+                          operations_policy=OPERATIONS)
+
+
+def connect(settings):
+    conn = db.connect_psycopg(settings, autocommit=True)
+    checkpoint.open_checkpointer(conn)
+    return conn
+
+
+def test_permissions_audit_privacy_and_purge(workflow_database):
+    fixture = workflow_database
+    result = start(fixture)
+    assert (result.lifecycle, result.reason) == ("completed", "proposals_ready")
+    assert len(result.proposal_ids) == 1
+    db.check_database(fixture.engine)
+    with connect(fixture.app) as conn:
+        saver = checkpoint.open_checkpointer(conn)
+        row = runs._record(conn, result.run_id)
+        subject = ledger.ReviewSubject(knowledge_digest=row["knowledge_digest"],
+                                        rules_digest=row["rules_digest"], prompt_digest=row["prompt_digest"],
+                                        result_digest="1" * 64)
+        assert ledger.open_review_round(conn, result.run_id, result.proposal_ids[0], subject) == 1
+        for operation in (saver.setup, lambda: saver.delete_thread(row["thread_id"]),
+                          lambda: saver.prune([row["thread_id"]], strategy="delete"),
+                          lambda: conn.execute("UPDATE recon.workflow_run SET signal_ref=signal_ref"),
+                          lambda: conn.execute("UPDATE recon.workflow_audit SET event=event"),
+                          lambda: conn.execute("DELETE FROM recon.workflow_audit"),
+                          lambda: conn.execute("TRUNCATE recon.workflow_audit"),
+                          lambda: conn.execute("CREATE TABLE recon.forbidden_test(id int)")):
+            with pytest.raises(checkpoint.DatabaseDriverError) as error:
+                operation()
+            assert error.value.sqlstate == "42501"
+        for table in ("checkpoints", "checkpoint_blobs", "checkpoint_writes"):
+            with pytest.raises(checkpoint.DatabaseDriverError) as error:
+                conn.execute(f"DELETE FROM recon.{table} WHERE thread_id=%s", (row["thread_id"],))
+            assert error.value.sqlstate == "42501"
+
+    def approve():
+        with connect(fixture.app) as conn:
+            return ledger.record_decision(conn, result.run_id, result.proposal_ids[0], "approve",
+                                          PRINCIPAL.actor_ref, subject).code
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(lambda _: approve(), range(2))) == ["duplicate", "recorded"]
+    with connect(fixture.app) as conn:
+        repeated = ledger.record_decision(conn, result.run_id, result.proposal_ids[0], "approve",
+                                          PRINCIPAL.actor_ref, subject)
+        assert (repeated.code, repeated.decision_version) == ("duplicate", 1)
+        assert ledger.record_decision(conn, result.run_id, result.proposal_ids[0], "reject",
+                                      PRINCIPAL.actor_ref, subject).code == "decision_conflict"
+        changed = subject.model_copy(update={"result_digest": "2" * 64})
+        assert ledger.record_decision(conn, result.run_id, result.proposal_ids[0], "approve",
+                                      PRINCIPAL.actor_ref, changed).code == "decision_subject_changed"
+        assert ledger.open_review_round(conn, result.run_id, result.proposal_ids[0], changed) == 2
+        assert ledger.record_decision(conn, result.run_id, result.proposal_ids[0], "approve",
+                                      PRINCIPAL.actor_ref, subject).code == "decision_subject_changed"
+    with connect(fixture.owner) as conn:
+        for statement in ("UPDATE recon.workflow_run SET graph_version=graph_version",
+                          "UPDATE recon.workflow_audit SET event=event",
+                          "DELETE FROM recon.workflow_audit", "TRUNCATE recon.workflow_audit"):
+            with pytest.raises(checkpoint.DatabaseDriverError) as error:
+                conn.execute(statement)
+            assert error.value.sqlstate == "P0001"
+        for statement in ("TABLE recon.checkpoint_migrations", "TABLE recon.checkpoints",
+                          "TABLE recon.checkpoint_blobs", "TABLE recon.checkpoint_writes"):
+            rows = conn.execute(statement).fetchall()
+            corpus = repr(rows).encode("utf-8")
+            markers = ("PRIVATE PROPOSAL TEXT", "PRIVATE EVENT TITLE", "PRIVATE EVENT BODY",
+                       "PRIVATE ACTOR", "PRIVATE CASE NAME", PRINCIPAL.actor_ref,
+                       fixture.app.connection_parameters()["password"])
+            if any(marker.encode("utf-8") in corpus for marker in markers):
+                pytest.fail("Checkpoint table contains a forbidden marker")
+        audit_sql = "SELECT * FROM recon.workflow_audit WHERE run_id=%s ORDER BY audit_id"
+        old_audit = conn.execute(audit_sql, (result.run_id,)).fetchall()
+        ledger.purge_checkpoints(conn, result.run_id, "fixture-approver")
+        assert conn.execute("SELECT count(*) AS n FROM recon.review_decision").fetchone()["n"] == 1
+        assert conn.execute("SELECT count(*) AS n FROM recon.workflow_audit").fetchone()["n"] > 3
+        new_audit = conn.execute(audit_sql, (result.run_id,)).fetchall()
+        assert new_audit[:-1] == old_audit
+        assert (new_audit[-1]["event"], new_audit[-1]["actor_ref"]) == (
+            "checkpoints_purged", "fixture-approver")
+        for statement in ("TABLE recon.checkpoints", "TABLE recon.checkpoint_blobs",
+                          "TABLE recon.checkpoint_writes"):
+            assert conn.execute(statement).fetchall() == []
+    assert runs.get_run_status(result.run_id, PRINCIPAL, allow, fixture.app,
+                               deps=fixture.deps, operations_policy=OPERATIONS) == result
+
+
+def test_denied_queries_and_foreign_resume_have_no_audit(workflow_database):
+    fixture = workflow_database
+    result = start(fixture)
+    stranger = runs.RunPrincipal(actor_ref="fixture-stranger")
+    missing = "run-" + "0" * 32
+    with connect(fixture.owner) as conn:
+        def events():
+            return conn.execute("SELECT event,reason FROM recon.workflow_audit ORDER BY audit_id").fetchall()
+
+        before = events()
+        for key in (result.run_id, missing):
+            with pytest.raises(runs.RunRefused, match="run_not_found"):
+                runs.get_run_status(key, stranger, allow, fixture.app)
+            assert runs.resume_run(key, fixture.deps, stranger, allow, fixture.app).code == "run_not_found"
+        assert events() == before
+        assert runs.resume_run(result.run_id, fixture.deps, PRINCIPAL,
+                               lambda *_: False, fixture.app).code == "run_not_found"
+        assert events()[-1] == {"event": "resume_refused", "reason": "permission_denied"}
+
+
+def test_v0003_matches_postgres_saver_setup(workflow_database):
+    from importlib import import_module
+    from langgraph.checkpoint.postgres import PostgresSaver
+
+    fixture = workflow_database
+    revision = import_module("migrations.versions.0003_workflow_runs")
+    assert len(PostgresSaver.MIGRATIONS) == len(revision.CHECKPOINT_DDL) == 10
+    expected = tuple(ddl.strip().replace("CONCURRENTLY ", "") for ddl in PostgresSaver.MIGRATIONS)
+    assert revision.CHECKPOINT_DDL == expected
+    # Only the admin creates the comparison schema and assigns its owner. Setup runs as migrator.
+    from psycopg import sql
+    with connect(fixture.owner) as conn:
+        current = conn.execute("SELECT current_user AS who").fetchone()["who"]
+    with db.connect_psycopg(fixture.admin, dbname=fixture.dbname, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE SCHEMA saver_reference AUTHORIZATION {}").format(
+            sql.Identifier(current)))
+    with connect(fixture.owner) as conn:
+        conn.execute("SET search_path TO saver_reference, public")
+        PostgresSaver(conn).setup()
+
+        def catalog(schema):
+            columns = conn.execute("""
+                SELECT table_name,column_name,data_type,column_default,is_nullable,ordinal_position
+                FROM information_schema.columns WHERE table_schema=%s
+                  AND table_name IN ('checkpoints','checkpoint_blobs','checkpoint_writes','checkpoint_migrations')
+                ORDER BY table_name,ordinal_position
+            """, (schema,)).fetchall()
+            indexes = conn.execute("""
+                SELECT tablename,indexname,replace(indexdef,%s,'') AS indexdef
+                  FROM pg_indexes WHERE schemaname=%s
+                  AND tablename IN ('checkpoints','checkpoint_blobs','checkpoint_writes','checkpoint_migrations')
+                ORDER BY tablename,indexname
+            """, (schema + ".", schema)).fetchall()
+            return columns, indexes
+
+        assert catalog("recon") == catalog("saver_reference")
+        assert conn.execute("SELECT array_agg(v ORDER BY v) AS v FROM recon.checkpoint_migrations").fetchone()["v"] == list(range(10))
+
+
+def test_interrupt_resumes_with_single_decision_and_no_prior_node_reexecution(workflow_database):
+    from langgraph.graph import START, StateGraph
+    from langgraph.types import Command, interrupt
+
+    from recon.workflow.graph import _without_tracing
+    from recon.workflow.state import WorkflowState
+
+    fixture = workflow_database
+    result = start(fixture)
+    subject = ledger.ReviewSubject(knowledge_digest="1" * 64, rules_digest="2" * 64,
+                                    prompt_digest="3" * 64, result_digest="4" * 64)
+    completed = []
+
+    def collect(state):
+        completed.append("collect")
+        return {"draft_valid": 1}
+
+    def review(state):
+        decision = interrupt("review")
+        assert decision == "approve"
+        return {"run_status": "completed", "analysis": "analyzed", "reason": "no_proposals"}
+
+    with connect(fixture.app) as conn, _without_tracing():
+        proposal = result.proposal_ids[0]
+        assert ledger.open_review_round(conn, result.run_id, proposal, subject) == 1
+        builder = StateGraph(WorkflowState)
+        builder.add_node("collect", collect)
+        builder.add_node("review", review)
+        builder.add_edge(START, "collect")
+        builder.add_edge("collect", "review")
+        graph = builder.compile(checkpointer=checkpoint.open_checkpointer(conn))
+        import uuid
+        config = checkpoint.thread_config(str(uuid.uuid4()))
+        initial = WorkflowState(**REQUEST)
+        paused = graph.invoke(initial, config, durability="sync")
+        assert paused["__interrupt__"]
+        previous = None
+        for expected in ("recorded", "duplicate"):
+            assert ledger.record_decision(conn, result.run_id, proposal, "approve",
+                                          PRINCIPAL.actor_ref, subject).code == expected
+            resumed = graph.invoke(Command(resume="approve"), config, durability="sync")
+            assert resumed["reason"] == "no_proposals"
+            if previous is not None:
+                assert resumed == previous
+            previous = resumed
+        assert completed == ["collect"]
+        assert conn.execute("SELECT count(*) AS n FROM recon.review_decision").fetchone()["n"] == 1
+
+
+def test_kms_policy_and_authority_are_revalidated(workflow_database, monkeypatch):
+    from dataclasses import replace
+
+    fixture = workflow_database
+    original = runs._execute
+
+    def interrupt_after_registration(*args, **kwargs):
+        raise runs.RunRefused("db_unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runs, "_execute", interrupt_after_registration)
+        with pytest.raises(runs.RunRefused, match="db_unavailable"):
+            start(fixture)
+    with connect(fixture.owner) as owner:
+        run_id = owner.execute("SELECT run_id FROM recon.workflow_run").fetchone()["run_id"]
+        original_checks = []
+        def revoked_after_lock(*args):
+            original_checks.append(args)
+            return len(original_checks) == 1
+        assert runs.resume_run(run_id, fixture.deps, PRINCIPAL, revoked_after_lock, fixture.app,
+                               operations_policy=OPERATIONS).code == "run_not_found"
+        assert len(original_checks) == 2
+        assert runs.resume_run(run_id, fixture.deps, PRINCIPAL, allow, fixture.app).code == "operations_halted"
+        changed = replace(fixture.deps, rules={"items": []})
+        assert runs.resume_run(run_id, changed, PRINCIPAL, allow, fixture.app,
+                               operations_policy=OPERATIONS).code == "resume_context_mismatch"
+        owner.execute("UPDATE recon.access_current SET access_scope='code_only'")
+        assert runs.resume_run(run_id, fixture.deps, PRINCIPAL, allow, fixture.app,
+                               operations_policy=OPERATIONS).code == "knowledge_unapproved"
+        owner.execute("UPDATE recon.access_sync_state SET status='syncing'")
+        assert runs.resume_run(run_id, fixture.deps, PRINCIPAL, allow, fixture.app,
+                               operations_policy=OPERATIONS).code == "access_sync_unverified"
+        assert owner.execute("SELECT count(*) AS n FROM recon.checkpoints").fetchone()["n"] == 0
+    assert runs._execute is original
+
+
+def test_resume_refuses_version_corruption_and_terminal_runs(workflow_database, monkeypatch):
+    fixture = workflow_database
+    terminal = start(fixture)
+    assert runs.resume_run(terminal.run_id, fixture.deps, PRINCIPAL, allow, fixture.app,
+                           operations_policy=OPERATIONS).new_run_required
+
+    def interrupted(*args, **kwargs):
+        raise runs.RunRefused("db_unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runs, "_finish", interrupted)
+        with pytest.raises(runs.RunRefused, match="db_unavailable"):
+            start(fixture)
+    with connect(fixture.owner) as conn:
+        row = conn.execute("SELECT * FROM recon.workflow_run WHERE lifecycle='running'").fetchone()
+        with monkeypatch.context() as patch:
+            patch.setattr(runs, "_VERSIONS", ("later-graph", row["state_schema_version"]))
+            result = runs.resume_run(row["run_id"], fixture.deps, PRINCIPAL, allow, fixture.app,
+                                     operations_policy=OPERATIONS)
+            assert result.code == "resume_version_incompatible" and result.new_run_required
+        conn.execute("""UPDATE recon.checkpoints SET checkpoint=jsonb_set(
+                        checkpoint, '{channel_values,signal_ref}', to_jsonb('different-fixture'::text))
+                        WHERE thread_id=%s""", (row["thread_id"],))
+        view = runs.get_run_status(row["run_id"], PRINCIPAL, allow, fixture.app,
+                                   deps=fixture.deps, operations_policy=OPERATIONS)
+        assert view.lifecycle == "running" and view.reason == "checkpoint_invalid" and not view.steps
+        result = runs.resume_run(row["run_id"], fixture.deps, PRINCIPAL, allow, fixture.app,
+                                 operations_policy=OPERATIONS)
+        assert result.code == "checkpoint_invalid" and result.new_run_required
+        conn.execute("DELETE FROM recon.checkpoints WHERE thread_id=%s", (row["thread_id"],))
+        assert runs.resume_run(row["run_id"], fixture.deps, PRINCIPAL, allow, fixture.app,
+                               operations_policy=OPERATIONS).code == "checkpoint_invalid"
+
+
+def test_review_decision_waits_for_round_commit(workflow_database):
+    from queue import Queue
+    from time import monotonic, sleep
+
+    fixture = workflow_database
+    status = start(fixture)
+    run_id, proposal_id = status.run_id, status.proposal_ids[0]
+    old = ledger.ReviewSubject(knowledge_digest="1" * 64, rules_digest="2" * 64,
+                               prompt_digest="3" * 64, result_digest="4" * 64)
+    new = old.model_copy(update={"result_digest": "5" * 64})
+    backend = Queue()
+
+    def record_old_subject():
+        with connect(fixture.app) as conn, conn.transaction():
+            conn.execute("SET LOCAL lock_timeout = '10s'")
+            backend.put(conn.info.backend_pid)
+            return ledger.record_decision(conn, run_id, proposal_id, "approve", PRINCIPAL.actor_ref, old)
+
+    with ThreadPoolExecutor(max_workers=1) as pool, connect(fixture.app) as opener:
+        assert ledger.open_review_round(opener, run_id, proposal_id, old) == 1
+        with opener.transaction():
+            assert ledger.open_review_round(opener, run_id, proposal_id, new) == 2
+            with connect(fixture.app) as contender:
+                assert ledger.open_review_round(contender, run_id, proposal_id, old) is None
+            result = pool.submit(record_old_subject)
+            pid = backend.get(timeout=5)
+            deadline = monotonic() + 5
+            with connect(fixture.owner) as observer:
+                while True:
+                    waiting = observer.execute(
+                        "SELECT EXISTS (SELECT FROM pg_locks WHERE pid=%s AND locktype='advisory' "
+                        "AND NOT granted) AS waiting", (pid,),
+                    ).fetchone()["waiting"]
+                    if waiting:
+                        break
+                    assert not result.done() and monotonic() < deadline
+                    sleep(0.02)
+        assert result.result(timeout=10).code == "decision_subject_changed"
+        assert opener.execute("SELECT count(*) AS n FROM recon.review_decision").fetchone()["n"] == 0
+        recorded = ledger.record_decision(opener, run_id, proposal_id, "approve", PRINCIPAL.actor_ref, new)
+        assert (recorded.code, recorded.decision_version) == ("recorded", 2)
+
+
+def test_terminal_status_policy_refusals_leave_database_unchanged(workflow_database, monkeypatch):
+    from recon.snapshot import CollectionFailed
+
+    fixture = workflow_database
+    status = start(fixture)
+    with connect(fixture.owner) as owner:
+        def records():
+            return [owner.execute(query).fetchall() for query in (
+                "SELECT * FROM recon.workflow_run ORDER BY run_id",
+                "SELECT * FROM recon.workflow_audit ORDER BY audit_id",
+                "SELECT * FROM recon.workflow_step_digest ORDER BY run_id,node",
+                "SELECT * FROM recon.checkpoints ORDER BY thread_id,checkpoint_id",
+                "SELECT * FROM recon.checkpoint_blobs ORDER BY thread_id,channel,version",
+                "SELECT * FROM recon.checkpoint_writes ORDER BY thread_id,checkpoint_id,task_id,idx",
+            )]
+
+        ledger.purge_checkpoints(owner, status.run_id, "fixture-approver")
+        before = records()
+
+        def query(check=allow, *, operations=OPERATIONS):
+            return runs.get_run_status(status.run_id, PRINCIPAL, check, fixture.app,
+                                       deps=fixture.deps, operations_policy=operations)
+
+        assert query() == status
+        with pytest.raises(runs.RunRefused, match="^run_not_found$"):
+            query(lambda *_: False)
+        with pytest.raises(runs.RunRefused, match="^operations_halted$"):
+            query(operations=SimpleNamespace(halted=lambda: True))
+        with monkeypatch.context() as patch:
+            def unavailable(*_):
+                raise CollectionFailed("access_denied")
+            patch.setattr(runs, "require_collection", unavailable)
+            with pytest.raises(runs.RunRefused, match="^access_denied$"):
+                query()
+        owner.execute("UPDATE recon.access_sync_state SET status='syncing'")
+        with pytest.raises(runs.RunRefused, match="^access_sync_unverified$"):
+            query()
+        assert records() == before
+
+
+def test_postgres_entry_points_suppress_inherited_tracing(workflow_database, monkeypatch):
+    """Exercise real checkpoint writes and reads under an inherited tracer."""
+    import socket
+
+    from langchain_core.callbacks import BaseCallbackHandler
+    from langchain_core.runnables.config import var_child_runnable_config
+    from langchain_core.tracers.context import tracing_v2_callback_var
+    from langsmith import Client, tracing_context
+
+    from recon.workflow import nodes
+
+    fixture = workflow_database
+    forbidden = []
+    restored = []
+    interrupted_runs = []
+    interrupt_after_collect = False
+    original_record = runs._record_digest
+    original_get_tuple = checkpoint.SafePostgresSaver.get_tuple
+    original_connect = socket.socket.connect
+    original_connect_ex = socket.socket.connect_ex
+    original_create_connection = socket.create_connection
+    original_getaddrinfo = socket.getaddrinfo
+    db_params = fixture.app.connection_parameters()
+    db_port = db_params["port"]
+
+    def reject(kind):
+        def called(*args, **kwargs):
+            forbidden.append(kind)
+            raise AssertionError(kind)
+        return called
+
+    class CallbackSpy(BaseCallbackHandler):
+        on_chain_start = reject("callback")
+        on_chain_end = reject("callback")
+        on_chain_error = reject("callback")
+
+    def is_database_address(address):
+        return (isinstance(address, tuple) and len(address) >= 2
+                and address[0] in {"127.0.0.1", "::1", "localhost"}
+                and address[1] == db_port)
+
+    def guarded_connect(sock, address):
+        if not is_database_address(address):
+            return reject("socket")(sock, address)
+        return original_connect(sock, address)
+
+    def guarded_connect_ex(sock, address):
+        if not is_database_address(address):
+            return reject("socket")(sock, address)
+        return original_connect_ex(sock, address)
+
+    def guarded_create_connection(address, *args, **kwargs):
+        if not is_database_address(address):
+            return reject("socket")(address)
+        return original_create_connection(address, *args, **kwargs)
+
+    def guarded_getaddrinfo(host, port, *args, **kwargs):
+        if not is_database_address((host, port)):
+            return reject("dns")(host, port)
+        return original_getaddrinfo(host, port, *args, **kwargs)
+
+    def record_and_interrupt(conn, row, epoch, name, digest):
+        original_record(conn, row, epoch, name, digest)
+        if interrupt_after_collect and name == "collect":
+            interrupted_runs.append(row["run_id"])
+            raise db.DbConnectionError("db_unavailable")
+
+    def observe_restore(saver, config):
+        saved = original_get_tuple(saver, config)
+        if saved is not None:
+            restored.append(saved.config["configurable"]["thread_id"])
+        return saved
+
+    monkeypatch.setattr(runs, "_record_digest", record_and_interrupt)
+    monkeypatch.setattr(checkpoint.SafePostgresSaver, "get_tuple", observe_restore)
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setattr(Client, "__init__", reject("client"))
+    monkeypatch.setattr(socket.socket, "connect", guarded_connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", guarded_connect_ex)
+    monkeypatch.setattr(socket, "create_connection", guarded_create_connection)
+    monkeypatch.setattr(socket, "getaddrinfo", guarded_getaddrinfo)
+
+    callback = CallbackSpy()
+    tracer_token = tracing_v2_callback_var.set(callback)
+    callback_token = var_child_runnable_config.set({"callbacks": [callback]})
+    try:
+        with tracing_context(enabled=True, parent=False):
+            finished = start(fixture)
+            assert (finished.lifecycle, finished.reason) == ("completed", "proposals_ready")
+
+            interrupt_after_collect = True
+            with pytest.raises(runs.RunRefused, match="^db_unavailable$"):
+                start(fixture)
+            assert len(interrupted_runs) == 1
+            run_id = interrupted_runs[0]
+            interrupt_after_collect = False
+
+            before = len(restored)
+            status = runs.get_run_status(run_id, PRINCIPAL, allow, fixture.app,
+                                         deps=fixture.deps, operations_policy=OPERATIONS)
+            assert (status.lifecycle, [step.node for step in status.steps]) == ("running", ["collect"])
+            assert len(restored) > before
+
+            before = len(restored)
+            outcome = runs.resume_run(run_id, fixture.deps, PRINCIPAL, allow, fixture.app,
+                                      operations_policy=OPERATIONS)
+            assert (outcome.code, outcome.status.reason) == ("resumed", "proposals_ready")
+            assert len(restored) > before
+
+            def fail_node(state):
+                raise ValueError("synthetic node failure")
+
+            monkeypatch.setattr(nodes, "classify_signal", fail_node)
+            failed = start(fixture)
+            assert (failed.lifecycle, failed.reason) == ("failed", "node_failed")
+    finally:
+        var_child_runnable_config.reset(callback_token)
+        tracing_v2_callback_var.reset(tracer_token)
+    assert forbidden == []

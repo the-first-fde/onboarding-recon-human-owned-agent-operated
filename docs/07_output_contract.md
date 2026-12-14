@@ -322,3 +322,27 @@ ADR-006(원본에 쓰지 않음) · ADR-007(RAG 는 후보, 판정은 코드)의
 ```
 
 샘플은 반영 확인 기준이 실제 데이터팩에서 맞는지까지 맞췄다: 11-19 양식 v3.2 에서 ON-24 비고 · ON-46 항목 · 안내 문서 · ON-47 비고가 `field_contains` 로, ON-30 · ON-32 가 `new_item` 핵심어로 찾아진다. 「반영하지 않음」 · 「확인 필요」는 테스트가 샘플을 바꿔 검사한다.
+
+## 10. 실행 상태 `RunStatusView` — 워크플로 실행 조회 (E13-02 #19)
+
+LangGraph 워크플로 실행 하나의 공개 요약이다. 모델 `recon.output.RunStatusView`, 스키마 `schemas/workflow_run.schema.json`, 샘플 `docs/samples/workflow_run.sample.json`. 지금은 `recon.workflow.runs.get_run_status` · `start_run` · `resume_run` 의 반환 값이고, API 응답으로 내보내는 것은 E13-06 #31 이다. 파일로 쓰지 않는다.
+
+| 필드 | 값 |
+|---|---|
+| `contract_version` | `"run-status.v1"` |
+| `run_id` | 서버가 만든 `run-<32자 hex>` |
+| `mode` | `evaluation` (운영 모드는 E13-05 · 06) |
+| `as_of` · `signal_ref` | 실행 요청의 기준 시각(KST) · 신호 참조 |
+| `lifecycle` | `running` · `completed` · `failed` — 아래 |
+| `analysis` · `reason` | 분석 결과 종류 · 사유 코드 (ADR-011 「E13-01 확정」 매핑표). `lifecycle` 과 따로 본다 |
+| `steps[]` | `{node, status(ok · stopped · failed), reason}` 코드만 |
+| `proposal_ids` | 만든 제안 ID (정렬) — 제안 본문은 여기 없다 |
+| `graph_version` · `state_schema_version` · `rules_version` · `knowledge_version` · `prompt_version` | 이 실행이 고정한 판 |
+| `created_at` · `updated_at` | DB 시각 |
+
+- `lifecycle` 은 **실행의 생명주기**다. `completed` 는 「실행이 끝났다」이지 분석 성공이 아니다(`analysis` 를 본다). `failed` 는 업무 실패 코드(수집 · 권한 · 정책 · 계약) 또는 기술 실패 코드(`node_failed` 노드 예외, `checkpoint_write_refused` 저장 경계 거부)로 끝난 실행이다. `running` 은 **실행 중과 중단 뒤 재개 대기를 함께** 뜻한다 — 프로세스 종료 · DB 끊김 같은 인프라 중단은 `failed` 로 바꾸지 않고 재개 대상으로 남긴다. 둘을 나누는 worker 상태는 E13-05
+- 담지 않는 것: `thread_id` · `checkpoint_id` · 요청자 · 원문 · 초안 문구 · 예외 메시지 · 검토 결정 · 반영 상태 · 업무 완료 여부. 업무 상태(`Status` · `judgement` · `reflection.status`)를 대신하지 않는다
+- 종료된 실행의 요약은 실행 등록 행에 남아 **체크포인트를 정리한 뒤에도 같은 값**으로 조회된다(docs/12 14-4). `running` 실행만 최신 체크포인트에서 단계를 읽고, 체크포인트가 손상됐으면 `reason = checkpoint_invalid` 로 보인다
+- 조회도 재개처럼 매번 현재 권한 · 수집 / 지식 정책 · KMS 권한 동기화 · 운영 멈춤 · 고정 판을 다시 확인하고, 하나라도 실패하면 요약 없이 거부한다(종료 run 포함)
+- 없는 run 과 권한 없는 run 은 같은 결과(`run_not_found`)다. 조회는 DB 에 쓰지 않는다
+- 재개 거부 코드와 「새 실행 필요」 여부는 ADR-011 「E13-02 확정」 · docs/12 14-3. HTTP 매핑은 E13-06

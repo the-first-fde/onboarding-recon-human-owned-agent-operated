@@ -1,0 +1,404 @@
+import json
+
+from recon.workflow import nodes
+from recon.workflow.digests import step_digest
+from recon.workflow.scope import open_scope
+from recon.workflow.state import WorkflowInput, WorkflowState
+from test_workflow_graph import REQUEST, candidate, deps, no_network, seed_cache
+
+
+def test_rejected_response_content_changes_digest(deps):
+    current = deps()
+    valid = candidate()
+
+    def response(wording):
+        return json.dumps({"drafts": [valid, valid | {"quote": "absent from source",
+                                                        "proposed": wording}]})
+
+    cache = seed_cache(current, response("Synthetic variant A"))
+    request = WorkflowInput(**REQUEST)
+    state = WorkflowState(**REQUEST)
+
+    def execute():
+        scope = open_scope(request, current)
+        scope.capture_draft_digest = True
+        for handler in (nodes._collect, nodes._classify_signal, nodes._select_template):
+            handler(state, scope)
+        update = nodes._draft(state, scope)
+        return update, step_digest("draft", scope, update)
+
+    first, first_digest = execute()
+    payload = json.loads(cache.read_text(encoding="utf-8"))
+    payload["response"] = response("Synthetic variant B")
+    cache.write_text(json.dumps(payload), encoding="utf-8", newline="\n")
+    second, second_digest = execute()
+    assert first == second and first["draft_rejected"] == 1
+    assert first_digest != second_digest
+
+
+def test_run_request_forbids_caller_supplied_id():
+    import pytest
+    from pydantic import ValidationError
+    from recon.workflow.runs import RunRequest
+
+    for key in ("run_id", "thread_id", "checkpoint_id"):
+        with pytest.raises(ValidationError):
+            RunRequest.model_validate({k: v for k, v in REQUEST.items() if k != "run_id"} |
+                                      {key: "caller-id"})
+
+
+def test_rehydrate_completed_graph_with_same_inputs(deps):
+    import pytest
+    from langgraph.checkpoint.memory import InMemorySaver
+    from recon.workflow.graph import _build_graph, _without_tracing
+    from recon.workflow.rehydrate import ContextMismatch, rehydrate_scope
+
+    current = deps()
+    seed_cache(current, json.dumps({"drafts": [candidate()]}))
+    request = WorkflowInput(**REQUEST)
+    initial = WorkflowState(**REQUEST)
+    scope = open_scope(request, current)
+    scope.capture_draft_digest = True
+    saver = InMemorySaver()
+    config = {"configurable": {"thread_id": "test-thread"}}
+    with _without_tracing():
+        graph = _build_graph(saver)
+        recorded = {
+            name: step_digest(name, scope, result)
+            for updates in graph.stream(initial, config, context=scope, stream_mode="updates",
+                                        durability="sync")
+            for name, result in updates.items()
+        }
+        state = WorkflowState.model_validate(graph.get_state(config).values)
+    rebuilt = open_scope(request, current)
+    rebuilt.capture_draft_digest = True
+    assert rehydrate_scope(state, initial, rebuilt, recorded).proposals == scope.proposals
+    assert state.reason == "proposals_ready"
+    with pytest.raises(ContextMismatch):
+        rehydrate_scope(state, initial, rebuilt, recorded | {"collect": "0" * 64})
+
+
+def test_run_view_separates_execution_and_analysis():
+    import pytest
+    from pydantic import ValidationError
+    from recon.output import RunStatusView
+    from recon.workflow.runs import _view
+
+    fields = dict(REQUEST, run_id="run-" + "a" * 32, lifecycle="completed",
+                  analysis="not_applicable", reason="not_signal_kind", proposal_ids=[],
+                  graph_version="workflow.v1", state_schema_version="workflow-state.v1",
+                  rules_version="rules-v1", knowledge_version="sha256:" + "0" * 64,
+                  steps=[], prompt_version=None, created_at=REQUEST["as_of"],
+                  updated_at=REQUEST["as_of"], thread_id="internal")
+    view = _view(fields)
+    assert view.lifecycle == "completed" and view.analysis == "not_applicable"
+    assert "thread_id" not in view.model_dump()
+    with pytest.raises(ValidationError):
+        RunStatusView.model_validate(view.model_dump() | {"analysis": "analyzed"})
+
+
+def test_all_public_entry_points_disable_inherited_tracing(monkeypatch, deps):
+    from contextlib import nullcontext
+
+    import pytest
+    from langchain_core.runnables.config import var_child_runnable_config
+    from langchain_core.tracers.context import tracing_v2_callback_var
+    from langsmith import tracing_context
+    from langsmith.utils import tracing_is_enabled
+    from recon.workflow import runs
+
+    examined = []
+
+    def connect(_):
+        assert tracing_is_enabled() is False
+        assert tracing_v2_callback_var.get() is None
+        assert var_child_runnable_config.get() is None
+        examined.append(True)
+        return nullcontext(object()), object()
+
+    monkeypatch.setattr(runs, "_connect", connect)
+    monkeypatch.setattr(runs, "_record", lambda *_: None)
+    monkeypatch.setattr(runs, "_policy_scope",
+                        lambda *args: (_ for _ in ()).throw(runs.RunRefused("operations_halted")))
+    principal = runs.RunPrincipal(actor_ref="fixture-owner")
+    request = {key: value for key, value in REQUEST.items() if key != "run_id"}
+    check = lambda *_: True
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    tracer = tracing_v2_callback_var.set(object())
+    child = var_child_runnable_config.set({"callbacks": [object()]})
+    try:
+        with tracing_context(enabled=True, parent=False):
+            with pytest.raises(runs.RunRefused, match="operations_halted"):
+                runs.start_run(request, deps(), principal, check, object())
+            assert runs.resume_run("run-test", deps(), principal, check, object()).code == "run_not_found"
+            with pytest.raises(runs.RunRefused, match="run_not_found"):
+                runs.get_run_status("run-test", principal, check, object())
+    finally:
+        var_child_runnable_config.reset(child)
+        tracing_v2_callback_var.reset(tracer)
+    assert len(examined) == 3
+
+
+def test_approval_checks_original_edition_when_observation_projects_dates(deps, monkeypatch):
+    from dataclasses import replace
+    from datetime import timedelta
+    from types import SimpleNamespace
+
+    import pytest
+    from recon import kms_db
+    from recon.knowledge import KnowledgeBase
+    from recon.workflow import runs
+
+    current = deps()
+    template, source = current.kb.docs
+    future = template.model_copy(update={
+        "version": "v2", "observed_at": REQUEST["as_of"] + timedelta(days=1),
+        "effective_from": REQUEST["as_of"].date() + timedelta(days=2),
+    })
+    template = template.model_copy(update={"effective_to": future.effective_from})
+    current = replace(current, kb=KnowledgeBase((template, future, source)))
+    approved = {
+        (doc.id, doc.version): {"content_hash": kms_db.content_hash(doc),
+                                "edition_hash": kms_db.edition_hash(doc),
+                                "access_scope": doc.access_scope}
+        for doc in (template, source)
+    }
+    monkeypatch.setattr(kms_db, "_read_approval_list", lambda _: (approved, "fixture-hash"))
+
+    class Connection:
+        def execute(self, statement, params=()):
+            assert "recon.access_sync_state" in statement
+            return SimpleNamespace(
+                fetchone=lambda: {"status": "verified"},
+                fetchall=lambda: [{"status": "verified", "doc_id": doc.id, "version": doc.version,
+                                   "access_scope": doc.access_scope} for doc in (template, source)],
+            )
+
+    request = WorkflowInput(**REQUEST)
+    operations = SimpleNamespace(halted=lambda: False)
+    scope = runs._policy_scope(Connection(), request, current, operations)
+    assert scope.kb.get(template.id)[0].effective_to is None
+    approved[template.id, template.version]["edition_hash"] = "0" * 64
+    with pytest.raises(runs.RunRefused, match="knowledge_unapproved"):
+        runs._policy_scope(Connection(), request, current, operations)
+
+
+def test_workflow_run_sample_matches_exported_schema():
+    from pathlib import Path
+
+    from recon.output import RunStatusView
+
+    root = Path(__file__).resolve().parents[1]
+    schema = json.loads((root / "schemas" / "workflow_run.schema.json").read_text(encoding="utf-8"))
+    sample = (root / "docs" / "samples" / "workflow_run.sample.json").read_text(encoding="utf-8")
+    assert schema == RunStatusView.model_json_schema(by_alias=True)
+    assert RunStatusView.model_validate_json(sample).model_dump(mode="json") == json.loads(sample)
+
+
+def test_workflow_run_sample_validates_as_json_schema():
+    from pathlib import Path
+
+    import pytest
+
+    # jsonschema is available through the optional UI/Notion dependencies.
+    # The model-and-export test above runs even in a minimal workflow environment.
+    jsonschema = pytest.importorskip("jsonschema")
+    root = Path(__file__).resolve().parents[1]
+    schema = json.loads((root / "schemas" / "workflow_run.schema.json").read_text(encoding="utf-8"))
+    sample = json.loads((root / "docs" / "samples" / "workflow_run.sample.json").read_text(encoding="utf-8"))
+    jsonschema.Draft202012Validator.check_schema(schema)
+    jsonschema.Draft202012Validator(schema, format_checker=jsonschema.Draft202012Validator.FORMAT_CHECKER).validate(sample)
+
+
+def test_status_rechecks_current_policy_without_writes(deps, monkeypatch):
+    from types import SimpleNamespace
+
+    import pytest
+    from recon.workflow import runs
+    from recon.workflow.digests import input_digests, knowledge_version
+
+    current = deps()
+    scope = open_scope(WorkflowInput(**REQUEST), current)
+    principal = runs.RunPrincipal(actor_ref="fixture-owner")
+    run_id = "run-" + "a" * 32
+    row = dict(REQUEST, run_id=run_id, requested_by=principal.actor_ref,
+               thread_id="0e439fcb-12e8-4a16-89b4-e1b0b0930b49",
+               lifecycle="completed", analysis="not_applicable", reason="not_signal_kind", steps=[],
+               proposal_ids=[], graph_version=runs.GRAPH_VERSION, state_schema_version=runs.STATE_SCHEMA_VERSION,
+               rules_version=current.rules_version, knowledge_version=knowledge_version(scope), prompt_version=None,
+               created_at=REQUEST["as_of"], updated_at=REQUEST["as_of"], **input_digests(scope, current.kb))
+
+    class ReadOnly:
+        verified = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def execute(self, statement, params=()):
+            assert statement.lstrip().startswith("SELECT") and "pg_advisory" not in statement
+            assert "recon.access_sync_state" in statement
+            return SimpleNamespace(
+                fetchone=lambda: {"status": "verified" if self.verified else "syncing"},
+                fetchall=lambda: [{"status": "verified", "doc_id": doc.id, "version": doc.version,
+                                   "access_scope": doc.access_scope} for doc in current.kb.docs],
+            )
+
+    connection = ReadOnly()
+    monkeypatch.setattr(runs, "_connect", lambda _: (connection, None))
+    monkeypatch.setattr(runs, "_record", lambda *_: row)
+    monkeypatch.setattr(runs, "_audit", lambda *_: pytest.fail("status wrote audit"))
+    monkeypatch.setattr(runs, "_try_lock", lambda *_: pytest.fail("status acquired lock"))
+    monkeypatch.setattr(runs, "load_state", lambda *_: pytest.fail("terminal status used checkpoint"))
+    from recon import kms_db
+    approved = {(doc.id, doc.version): dict(content_hash=kms_db.content_hash(doc),
+                                           edition_hash=kms_db.edition_hash(doc),
+                                           access_scope=doc.access_scope) for doc in current.kb.docs}
+    monkeypatch.setattr(kms_db, "_read_approval_list", lambda _: (approved, "fixture"))
+
+    def query(*, deps=current, allowed=True, operations=SimpleNamespace(halted=lambda: False)):
+        return runs.get_run_status(run_id, principal, lambda *_: allowed, object(),
+                                   deps=deps, operations_policy=operations)
+
+    with pytest.raises(runs.RunRefused, match="run_not_found"):
+        query(allowed=False)
+    with pytest.raises(runs.RunRefused, match="access_sync_unverified"):
+        query()
+    connection.verified = True
+    with pytest.raises(runs.RunRefused, match="operations_halted"):
+        query(operations=SimpleNamespace(halted=lambda: True))
+    with pytest.raises(runs.RunRefused, match="access_policy_unavailable"):
+        query(deps=None)
+    calls = []
+    require_collection = runs.require_collection
+
+    def track_collection(*args):
+        calls.append(True)
+        return require_collection(*args)
+
+    monkeypatch.setattr(runs, "require_collection", track_collection)
+    assert query().reason == "not_signal_kind"
+    assert calls == [True]
+    row["rules_version"] = "old-rules"
+    with pytest.raises(runs.RunRefused, match="resume_context_mismatch"):
+        query()
+    row["rules_version"] = current.rules_version
+    row.update(lifecycle="running", analysis=None, reason=None)
+    state = runs._initial(row).model_copy(update={"source_ref": "kms:missing-edition@v1"})
+    monkeypatch.setattr(runs, "load_state", lambda *_: state)
+    with pytest.raises(runs.RunRefused, match="^resume_context_mismatch$"):
+        query()
+    from recon.workflow.checkpoint import DatabaseDriverError
+
+    def unavailable(*_):
+        raise DatabaseDriverError("private details")
+
+    monkeypatch.setattr(runs, "load_state", unavailable)
+    with pytest.raises(runs.RunRefused, match="^db_unavailable$"):
+        query()
+
+
+def test_snapshot_preserves_driver_errors():
+    from types import SimpleNamespace
+
+    import pytest
+    from recon.workflow import runs
+    from recon.workflow.checkpoint import DatabaseDriverError
+
+    def read(_):
+        raise DatabaseDriverError("private details")
+
+    with pytest.raises(DatabaseDriverError):
+        runs._snapshot(SimpleNamespace(get_state=read), {"thread_id": "thread"}, None)
+
+
+def test_start_regenerates_unsafe_server_run_id_before_authorization(monkeypatch):
+    import re
+    from uuid import UUID
+
+    import pytest
+    from recon.access import is_safe_ref
+    from recon.workflow import runs
+
+    rejected = UUID("04364106-70ff-4ac6-abbb-3ae43653634a")
+    accepted = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+    generated = iter((rejected, accepted))
+    seen = []
+    monkeypatch.setattr(runs, "uuid4", lambda: next(generated))
+
+    def authorize(principal, run_id, action):
+        seen.append((run_id, action))
+        return False
+
+    principal = runs.RunPrincipal(actor_ref="fixture-owner")
+    request = {key: value for key, value in REQUEST.items() if key != "run_id"}
+    with pytest.raises(runs.RunRefused, match="^run_not_found$"):
+        runs.start_run(request, None, principal, authorize, None)
+    assert seen == [("run-" + accepted.hex, "start")]
+    assert is_safe_ref(seen[0][0])
+    assert re.fullmatch(r"run-[0-9a-f]{32}", seen[0][0])
+
+
+def test_start_rejects_exhausted_run_id_generation_before_side_effects(monkeypatch):
+    from uuid import UUID
+
+    import pytest
+    from recon.workflow import runs
+
+    rejected = UUID("04364106-70ff-4ac6-abbb-3ae43653634a")
+    attempts = []
+    def generate():
+        attempts.append(True)
+        return rejected
+
+    monkeypatch.setattr(runs, "uuid4", generate)
+    monkeypatch.setattr(runs, "_connect", lambda *_: pytest.fail("connected"))
+    principal = runs.RunPrincipal(actor_ref="fixture-owner")
+    request = {key: value for key, value in REQUEST.items() if key != "run_id"}
+    with pytest.raises(runs.RunRefused, match="^dependency_failed$"):
+        runs.start_run(request, None, principal, lambda *_: pytest.fail("authorized"), None)
+    assert 1 < len(attempts) <= 100
+
+
+def test_start_registers_regenerated_safe_run_id(monkeypatch, deps):
+    from uuid import UUID
+
+    from recon.workflow import runs
+
+    rejected = UUID("04364106-70ff-4ac6-abbb-3ae43653634a")
+    accepted = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+    generated = iter((rejected, accepted))
+    seen = []
+
+    class Connection:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+    def register(conn, request, scope, dependencies, principal):
+        seen.append(("registered", request.run_id))
+        return {"run_id": request.run_id}
+
+    monkeypatch.setattr(runs, "uuid4", lambda: next(generated))
+    monkeypatch.setattr(runs, "_connect", lambda _: (Connection(), object()))
+    monkeypatch.setattr(runs, "_policy_scope", lambda *args: object())
+    monkeypatch.setattr(runs, "_register", register)
+    monkeypatch.setattr(runs, "_try_lock", lambda *_: True)
+    monkeypatch.setattr(runs, "_begin_epoch", lambda *_: 1)
+    monkeypatch.setattr(runs, "_build_graph", lambda *_: object())
+    monkeypatch.setattr(runs, "_initial", lambda *_: object())
+    monkeypatch.setattr(runs, "_execute", lambda *args: "completed")
+
+    def authorize(principal, run_id, action):
+        seen.append(("authorized", run_id))
+        return True
+
+    request = {key: value for key, value in REQUEST.items() if key != "run_id"}
+    assert runs.start_run(request, deps(), runs.RunPrincipal(actor_ref="fixture-owner"),
+                          authorize, None) == "completed"
+    run_id = "run-" + accepted.hex
+    assert seen == [("authorized", run_id), ("registered", run_id), ("authorized", run_id)]

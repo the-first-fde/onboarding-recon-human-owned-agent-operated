@@ -313,6 +313,7 @@ docker compose down -v            # 컨테이너와 그 프로젝트 볼륨 삭�
 
 - `langgraph-checkpoint-postgres` 에는 `recon.db.connect_psycopg(settings, autocommit=...)` 로 만든 연결을 넘기는 것을 우선한다(연결마다 환경 변수 재검사 · 루프백 `hostaddr` 고정 · 연결 뒤 실제 주소 확인). 문자열이 꼭 필요하면 `DbSettings.psycopg_conninfo()` (시간대 · `search_path` 옵션 · 루프백 `hostaddr` 포함)를 쓰되, 이때는 연결 뒤 주소 확인이 빠진다. 주소 문자열을 따로 조합하지 않는다. 돌려받는 값은 `repr` 만 가려진다. `str()` · f-string · `%s` 로그 형식은 비밀번호가 든 원문을 그대로 내므로 로그 · 체크포인트 · 오류 메시지에 넣지 않는다. `hostaddr` 는 문자열을 만든 시점에 해석해 고정하므로 오래 보관하지 말고 연결할 때마다 새로 만든다. 연결 뒤 실제 주소 확인은 이 경로에서 빠진다. `psycopg-pool` 은 #19 가 더한다. `setup()` 은 autocommit 연결을 요구할 수 있으니 #19 에서 확인한다
 - 체크포인트 테이블 위치와 `setup()` 권한은 13-5 의 역할 분리 계약을 따른다. 체크포인트에 원문 · 개인정보 · 비밀을 넣지 않는다
+- **결과 (2026-12-11)**: `connect_psycopg` 연결을 실행 하나에 하나씩 넘긴다(14-2). `setup()` 은 `CREATE INDEX CONCURRENTLY` 때문에 autocommit 이 필요하지만 앱 경로에서 부르지 않는다 — 표는 0003 이 만들고 실행 역할로 부르면 42501 이다. `psycopg-pool` 은 체크포인터의 전이 의존으로만 들어오고 쓰지 않는다
 
 **#18 이 넘기는 계약 (2026-12-11)** — 상세는 12절
 
@@ -341,6 +342,8 @@ python scripts/db_run.py migration -- python -m alembic current        # 버전 
 - 리비전 `0001_kms_schema` 은 `recon` 스키마에 다음 표를 만든다: `index_version` · `knowledge_doc` · `knowledge_pending` · `knowledge_doc_item` · `index_version_doc` · `access_current` · `doc_relation` · `knowledge_history` · `access_sync_state`
 - 리비전 `0002_runtime_grants` 는 표를 바꾸지 않고 실행 역할 권한만 13-1 매트릭스로 맞춘다 (#68). 마이그레이션은 마이그레이션 역할로만 실행하고, 실행 역할 접속 정보로는 실패한다
 - 이 PR 이 머지되기 전에 0001 을 고쳐 왔으므로, 그 사이 이전 0001 로 만든 로컬 DB 는 `alembic downgrade base` 뒤 다시 `upgrade head` 한다(이력이 지워지므로 개발 DB 에서만)
+- 리비전 `0003_workflow_runs` 는 LangGraph 체크포인트 표 4개(`checkpoint_migrations` · `checkpoints` · `checkpoint_blobs` · `checkpoint_writes`, `langgraph-checkpoint-postgres` 3.2.1 의 `MIGRATIONS` 10개와 같은 정의, 인덱스는 빈 표라 비동시 생성)와 실행 등록 `workflow_run` · 단계 digest `workflow_step_digest` · 감사 원장 `workflow_audit` · 검토 회차 `review_round` · 검토 결정 `review_decision` 을 만들고 실행 역할 권한을 13-1 매트릭스로 준다 (E13-02 #19, 14절). `checkpoint_migrations` 에 v0 ~ 9 를 넣어 라이브러리 버전 표와 맞춘다 — 라이브러리 `setup()` 을 쓰지 않는다
+- `downgrade 0002_runtime_grants` 는 0003 의 표 · 함수를 지운다. 감사 · 결정 이력도 사라지므로 개발 · 테스트 DB 에서만 쓴다
 - `downgrade base` 는 이 리비전이 만든 표 · 함수만 지운다. 이력도 함께 사라지므로 개발 · 테스트 DB 에서만 쓴다. `downgrade 0001_kms_schema` 는 실행 역할 권한만 회수한다(13-3 롤백)
 
 ### 12-2. import
@@ -460,10 +463,17 @@ Phase B 가 실패해 롤백돼도 Phase A 에서 막은 권한은 되살아나�
 | `access_current` | ● | ● | `access_scope` · `source_file_hash` · `updated_at` 칸만 | ● |
 | `doc_relation` | ● | ● | `approval_status` · `origin_hash` · `approval_source_hash` 칸만 | |
 | `access_sync_state` | ● | ● | `status` · `checked_at` · `manifest_digest` 칸만 | |
+| `checkpoint_migrations` | | | | |
+| `checkpoints` | ● | ● | `checkpoint` · `metadata` 칸만 (라이브러리 UPSERT) | |
+| `checkpoint_blobs` | ● | ● | | |
+| `checkpoint_writes` | ● | ● | `channel` · `type` · `blob` 칸만 (라이브러리 UPSERT) | |
+| `workflow_run` | ● | ● | `lifecycle` · `analysis` · `reason` · `steps` · `proposal_ids` · `prompt_version` · `execution_epoch` · `finished_at` · `updated_at` 칸만 | |
+| `workflow_step_digest` · `workflow_audit` · `review_round` · `review_decision` | ● | ● | | |
 
 - 모든 표: TRUNCATE · REFERENCES · TRIGGER · MAINTAIN 없음. ALTER · DROP · `DISABLE TRIGGER` 는 소유자만 된다
 - identity 시퀀스 3개는 SELECT 만(`kms_consistency` 가 `last_value` 를 읽음). identity 칸 INSERT 는 시퀀스 권한을 쓰지 않으며, `nextval` · `setval` 직접 호출은 거부된다 (2026-12-11 PG 18.7 실측)
-- `recon` 함수 3개는 `PUBLIC` EXECUTE 를 회수한다. 트리거는 EXECUTE 권한 없이도 발화한다(실측)
+- 체크포인트 세 표에 실행 역할 DELETE 가 없다. 라이브러리 `setup()` · `delete_thread()` · `prune()` 은 실행 역할로 42501 이다. 정리는 14-4 의 사람 승인 운영 명령만 한다 (#19 Q6)
+- `recon` 함수 4개(0003 의 `protect_workflow_run` 포함)는 `PUBLIC` EXECUTE 를 회수한다. 트리거는 EXECUTE 권한 없이도 발화한다(실측)
 - `recon` 스키마: 실행 역할 USAGE 만(CREATE 없음). `PUBLIC` 에는 스키마 · 표 · 칸 · 시퀀스 · 함수 권한이 없다. `recon` 대상 · 실행 역할 소유의 기본 권한(`pg_default_acl`)은 두지 않는다. GRANT OPTION 은 누구에게도 주지 않는다
 - 두 겹 보호: 실행 역할의 금지 작업은 권한 오류(SQLSTATE 42501), 소유자의 이력 UPDATE · TRUNCATE · 불변 칸 변경은 트리거 오류(P0001 `immutable_record`)로 거부된다
 - `check` 가 실패로 보는 것: 기대 리비전 아님, 실행 역할의 관리 속성 · 멤버십 · `SET ROLE` 가능한 다른 역할, `recon` 소유자(마이그레이션 역할)의 NOLOGIN · 관리 속성 · 멤버십(양방향), 어느 DB 에서든 실행 역할의 CREATE 또는 DB 권한 GRANT OPTION(`CONNECT` · `TEMPORARY` 자체는 허용), 실행 역할 소유 객체(공유 객체 포함), 위 매트릭스와 다른 표 · 칸 · 시퀀스 · 함수 유효 권한(빠진 권한 포함), GRANT OPTION, `PUBLIC` 권한, 기본 권한
@@ -681,7 +691,7 @@ SELECT pg_advisory_unlock(4985820345547836755);
 - **자격 증명 격리 (모든 후속 런타임)**: 새 런타임 진입점은 시작할 때 `recon.db.assert_runtime_environment()` 를 부르고 3-1 실행기의 `runtime` 역할로 돈다. 런타임 환경에 관리 · 마이그레이션 자격 증명을 두지 않는다
 - **배포 때 파일 격리 (#68 리뷰 4차)**: 3-1 실행기는 환경 변수 격리만 준다. 서비스 · 컨테이너로 배포할 때는 런타임 컨테이너 · 프로세스에 관리 · 마이그레이션 자격 증명 파일(`.env` · `.env.migration` 또는 그에 해당하는 비밀)을 **마운트 · 복사하지 않는다**. 마이그레이션은 런타임과 분리된 작업(별도 컨테이너 · 일회성 작업)에서 그 자격 증명만 받아 실행한다
 - **공통**: 새 표 · 권한은 각 이슈의 Alembic 리비전으로 마이그레이션 역할이 만든다. 같은 PR 에서 ① 그 리비전에서 실행 역할에 필요한 최소 권한만 부여(`RECON_DB_APP_ROLE`, 식별자 인용) ② `recon.db.RUNTIME_PRIVILEGES` · `RUNTIME_SEQUENCES` ③ `recon.db.EXPECTED_SCHEMA_REVISION`(import · `check` 가 함께 씀) ④ 13-1 매트릭스 ⑤ 이전 허용 목록이 바뀌면 13-2 질의를 고친다. 미래 기능을 예상해 권한을 미리 주지 않는다
-- **#19 체크포인터**: 체크포인트 표는 마이그레이션 역할이 리비전으로 만든다. `setup()` 같은 DDL 을 실행 역할 런타임에서 부르지 않는다(필요하면 앱 경로 밖의 초기화 명령을 마이그레이션 역할로). 실행 역할에는 체크포인트 표 DML 만 준다. 체크포인트(삭제 · 덮어쓰기 가능)와 감사 이력(추가 전용)은 같은 표에 두지 않는다
+- **#19 체크포인터**: 끝났다 — 표 · 권한 · 정리 절차는 14절
 - **#21 임베딩 · #24 검색**: 검색은 SELECT 만 필요할 가능성이 높다 — 쓰기 권한을 미리 주지 않는다. 12-3 · 11절 계약(`access_sync_state` 확인 · 운영 멈춤)은 그대로다
 - **#27 사람 승인**: `pending` · `rejected` · `revoked` 와 승인 기록 쓰기는 지금 실행 역할의 `approval_status` · `approval_source_*` 칸 UPDATE 로 기술적으로 가능하다. 사람 승인 경로를 별도 역할로 나눌지는 #27 에서 정한다
 
@@ -716,3 +726,45 @@ DELETE FROM recon.alembic_version;
    `pg_restore` 와 `psql` 을 파이프로 바로 잇지 않는다 — 앞 단계가 도중에 실패해도 `psql` 은 받은 만큼을 커밋할 수 있다
 4. `SELECT version_num FROM recon.alembic_version` 이 `0001_kms_schema` 한 행인지 확인한다. 아니면 멈춘다(백업 리비전이 다름)
 5. `python scripts/db_run.py migration -- python -m alembic upgrade head` → `bootstrap`(admin) → `check`(runtime) → `kms_consistency.py`(runtime) 출력이 1 과 같은지 확인한다
+
+## 14. 워크플로 실행 영속화 (E13-02 #19, ADR-011 「E13-02 확정」)
+
+### 14-1. 표의 책임
+
+| 표 | 무엇 | 바뀔 수 있나 |
+|---|---|---|
+| 체크포인트 4개 | LangGraph 재개용 기술 데이터. 상태 채널(`WorkflowState`)과 내부 채널만 | 실행 역할은 쓰기(UPSERT)만. 삭제는 14-4 |
+| `workflow_run` | run ↔ thread 1:1 고정 · 요청자 · 판 · 입력 digest(고정 칸) + 공개 결과 요약(종료 처리 때 기록) | 고정 칸은 권한 · 트리거로 변경 불가. 종료 상태 행은 트리거가 모든 변경 거부 |
+| `workflow_step_digest` | 노드별 임시 결과 digest(재개 때 문맥 재구성 검증) | 추가 전용 |
+| `workflow_audit` | 누가 언제 실행 · 재개 · 정리했는지, 거부 사유 코드 | 추가 전용(UPDATE · DELETE · TRUNCATE 트리거 거부, `recorded_at` 은 DB 시각) |
+| `review_round` · `review_decision` | 서버가 연 검토 회차(대상 판 digest 고정)와 결정. 키 `(run_id, proposal_id, decision_version)` | 추가 전용. 결정 값은 `approve` · `reject` 저장 값만(업무 흐름은 #30) |
+
+체크포인트 이력을 감사 원장으로 쓰지 않는다. 체크포인트를 지워도 등록 · 요약 · 감사 · 결정은 남는다. 모든 칸에는 안전 식별자 · 코드 · 판 · digest · 시각만 들어간다(원문 · 예외 메시지 · 접속 주소 · 비밀 없음).
+
+### 14-2. 연결과 잠금
+
+- 실행 하나는 `recon.db.connect_psycopg` 로 연 **전용 연결 하나**로 세션 advisory lock · 체크포인터 · digest · 종료 기록을 모두 한다. 재연결하지 않는다 — 연결이 끊기면 잠금이 풀리고 그 실행은 더 이상 쓰지 못한다
+- `workflow_run.execution_epoch` 로 펜싱한다. 잠금을 얻은 실행이 epoch 를 올리고, digest · 종료 기록은 epoch 일치와 잠금 보유를 조건으로 한다
+- 같은 run 을 동시에 재개하면 하나만 잠금을 얻고 나머지는 `run_busy` 다. 연결 풀은 쓰지 않는다
+
+### 14-3. 재개가 확인하는 것
+
+요청자 일치 · 현재 권한(잠금 전과 뒤 두 번) · 종료 여부 · 그래프 / 상태 스키마 판 · `access_sync_state='verified'` · 파일 KMS 실제 입력(승인 목록 판 · 내용 · 권한 상한)과 `access_current` · 운영 멈춤 · 체크포인트 strict 복원 · 등록 행 대조 · 입력 digest · 노드별 digest. 하나라도 실패하면 노드를 돌리지 않고 고정 코드로 거부한다. 요청자가 아니거나 없는 run 은 같은 `run_not_found` 이고 감사 행을 남기지 않는다(임의 run 에 기록을 쌓거나 존재를 추론하는 경로 차단). 조회도 같은 현재 정책 · 판 확인을 거치되(종료 run 포함) DB 에 쓰지 않고 잠금도 잡지 않는다. 드라이버 · 연결 장애는 `db_unavailable` 이고 체크포인트 손상(`checkpoint_invalid`)과 구분한다.
+
+### 14-4. 체크포인트 정리 (사람 승인 운영 명령)
+
+실행 역할에는 체크포인트 DELETE 가 없다. 정리는 사람이 승인한 종료 run 하나씩만, 마이그레이션 역할로 한다. 자동 · 일괄 정리는 없다.
+
+```bash
+python scripts/db_run.py migration -- python scripts/workflow_checkpoint_purge.py --run-id <run_id> --approved-by <승인자 참조>
+```
+
+- 종료 상태(`completed` · `failed`) run 만 받는다. 그 thread 의 체크포인트 세 표 행 삭제와 감사 `checkpoints_purged`(승인자 포함)를 한 트랜잭션으로 한다
+- 정리 뒤에도 공개 결과 요약은 `workflow_run` 에서 그대로 조회된다. 감사 · 결정 · digest 는 남는다
+
+### 14-5. 복구 · 롤백
+
+- 감사 · 결정 · 회차 · digest 표는 `knowledge_history` 와 같은 추가 전용 보호다. 데이터 전용 복구는 12-4 처럼 관리 역할이 `--disable-triggers` 로 한다
+- 체크포인트만 잃은 경우: 종료 run 은 요약으로 조회되고, `running` run 은 재개가 `checkpoint_invalid` 또는 처음부터 재실행(체크포인트 · digest 모두 없음)으로 끝난다 — 새 실행으로 대신한다
+- 롤백: 새 진입점을 쓰지 않으면 기존 `run_signal` · 파이프라인 경로는 그대로다. 스키마는 `alembic downgrade 0002_runtime_grants`(개발 · 테스트 DB 만)
+- 라이브러리를 올릴 때: `MIGRATIONS` 수 · DDL 이 바뀌면 호환 테스트가 실패한다. 새 리비전으로 맞춘 뒤 올린다

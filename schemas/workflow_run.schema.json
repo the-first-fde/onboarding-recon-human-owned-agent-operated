@@ -1,0 +1,186 @@
+{
+  "$defs": {
+    "RunStatusStep": {
+      "additionalProperties": false,
+      "properties": {
+        "node": {
+          "enum": [
+            "collect",
+            "classify_signal",
+            "select_template",
+            "draft",
+            "judge_rules",
+            "verify_reflection"
+          ],
+          "title": "Node",
+          "type": "string"
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "title": "Reason"
+        },
+        "status": {
+          "enum": [
+            "ok",
+            "stopped",
+            "failed"
+          ],
+          "title": "Status",
+          "type": "string"
+        }
+      },
+      "required": [
+        "node",
+        "status",
+        "reason"
+      ],
+      "title": "RunStatusStep",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Public, content-free summary of a workflow execution.",
+  "properties": {
+    "analysis": {
+      "anyOf": [
+        {
+          "enum": [
+            "analyzed",
+            "not_applicable",
+            "needs_review",
+            "not_measured",
+            "unsupported"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Analysis"
+    },
+    "as_of": {
+      "format": "date-time",
+      "title": "As Of",
+      "type": "string"
+    },
+    "contract_version": {
+      "const": "run-status.v1",
+      "title": "Contract Version",
+      "type": "string"
+    },
+    "created_at": {
+      "format": "date-time",
+      "title": "Created At",
+      "type": "string"
+    },
+    "graph_version": {
+      "title": "Graph Version",
+      "type": "string"
+    },
+    "knowledge_version": {
+      "title": "Knowledge Version",
+      "type": "string"
+    },
+    "lifecycle": {
+      "enum": [
+        "running",
+        "completed",
+        "failed"
+      ],
+      "title": "Lifecycle",
+      "type": "string"
+    },
+    "mode": {
+      "const": "evaluation",
+      "title": "Mode",
+      "type": "string"
+    },
+    "prompt_version": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Prompt Version"
+    },
+    "proposal_ids": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Proposal Ids",
+      "type": "array"
+    },
+    "reason": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "title": "Reason"
+    },
+    "rules_version": {
+      "title": "Rules Version",
+      "type": "string"
+    },
+    "run_id": {
+      "pattern": "^run-[0-9a-f]{32}$",
+      "title": "Run Id",
+      "type": "string"
+    },
+    "signal_ref": {
+      "title": "Signal Ref",
+      "type": "string"
+    },
+    "state_schema_version": {
+      "title": "State Schema Version",
+      "type": "string"
+    },
+    "steps": {
+      "items": {
+        "$ref": "#/$defs/RunStatusStep"
+      },
+      "title": "Steps",
+      "type": "array"
+    },
+    "updated_at": {
+      "format": "date-time",
+      "title": "Updated At",
+      "type": "string"
+    }
+  },
+  "required": [
+    "contract_version",
+    "run_id",
+    "mode",
+    "as_of",
+    "signal_ref",
+    "lifecycle",
+    "analysis",
+    "reason",
+    "steps",
+    "proposal_ids",
+    "graph_version",
+    "state_schema_version",
+    "rules_version",
+    "knowledge_version",
+    "prompt_version",
+    "created_at",
+    "updated_at"
+  ],
+  "title": "RunStatusView",
+  "type": "object"
+}

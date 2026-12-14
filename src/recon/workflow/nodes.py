@@ -13,7 +13,7 @@ from recon.clock import KST
 from recon.collectors import is_collectable
 from recon.knowledge import KnowledgeError
 from recon.snapshot import CollectionFailed, ObservationAmbiguous, require_collection
-from recon.workflow.scope import RunScope, evaluation_drafter
+from recon.workflow.scope import RunScope, digest_drafter, evaluation_drafter
 from recon.workflow.state import COMPLETED_REASONS, NodeName, StepResult, WorkflowState
 
 Update = dict[str, Any]
@@ -125,13 +125,17 @@ def _draft(state: WorkflowState, scope: RunScope) -> Update:
     assert scope.link is not None and scope.link.knowledge is not None and scope.template is not None
     source = scope.link.knowledge
     try:
-        drafter = evaluation_drafter(scope.llm_cache_dir)
+        drafter = (digest_drafter(scope) if scope.capture_draft_digest
+                   else evaluation_drafter(scope.llm_cache_dir))
     except ValueError:
         return {"reason": "dependency_failed"}
     mark = drafter.attempt_mark()
     outcome = drafter.draft(source, scope.template, as_of=scope.as_of,
                             allow_replay=scope.kb.allow_replay)
     status = drafter.attempt_status(source.id, source.version, mark)
+    if scope.capture_draft_digest:
+        scope.draft_rejections = outcome.rejected
+        scope.draft_status = status
     update = {"prompt_version": outcome.prompt_version, "draft_attempts": outcome.attempts,
               "draft_valid": len(outcome.drafts), "draft_rejected": len(outcome.rejected)}
     if outcome.drafts:

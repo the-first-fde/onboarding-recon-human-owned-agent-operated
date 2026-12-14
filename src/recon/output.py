@@ -667,3 +667,70 @@ def read_freshness(path: Path) -> FreshnessFile:
 # models.py 의 Status · Mismatch 문자열과 계약 값이 같은지 (tests/test_output_contract.py 가 확인)
 _MODEL_STATUSES = {s.value for s in Status} - {"다시 확인 후 완료"}
 _MODEL_MISMATCHES = {m.value for m in Mismatch}
+
+
+class RunStatusStep(_Strict):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    node: Literal["collect", "classify_signal", "select_template", "draft", "judge_rules",
+                  "verify_reflection"]
+    status: Literal["ok", "stopped", "failed"]
+    reason: str | None
+
+    @model_validator(mode="after")
+    def _approved_result(self) -> "RunStatusStep":
+        from recon.workflow.state import StepResult
+
+        StepResult.model_validate(self.model_dump())
+        return self
+
+
+class RunStatusView(_Strict):
+    """Public, content-free summary of a workflow execution."""
+
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
+    contract_version: Literal["run-status.v1"]
+    run_id: str = Field(pattern=r"^run-[0-9a-f]{32}$")
+    mode: Literal["evaluation"]
+    as_of: datetime
+    signal_ref: str
+    lifecycle: Literal["running", "completed", "failed"]
+    analysis: Literal["analyzed", "not_applicable", "needs_review", "not_measured", "unsupported"] | None
+    reason: str | None
+    steps: tuple[RunStatusStep, ...]
+    proposal_ids: tuple[str, ...]
+    graph_version: str
+    state_schema_version: str
+    rules_version: str
+    knowledge_version: str
+    prompt_version: str | None
+    created_at: datetime
+    updated_at: datetime
+
+    @model_validator(mode="after")
+    def _approved_summary(self) -> "RunStatusView":
+        from recon.access import is_safe_ref
+        from recon.clock import aware
+        from recon.workflow.state import COMPLETED_REASONS, FAILED_REASONS, WorkflowState
+
+        if not all(is_safe_ref(value) for value in (self.signal_ref, self.graph_version,
+                   self.state_schema_version, self.rules_version, self.knowledge_version)):
+            raise ValueError("unsafe run reference")
+        if self.prompt_version is not None and not is_safe_ref(self.prompt_version):
+            raise ValueError("unsafe prompt version")
+        if self.lifecycle == "running":
+            valid = self.analysis is None and self.reason in {None, "checkpoint_invalid"}
+        elif self.lifecycle == "completed":
+            valid = self.reason in COMPLETED_REASONS and self.analysis == COMPLETED_REASONS[self.reason]
+        else:
+            valid = self.analysis is None and self.reason in FAILED_REASONS | {
+                "checkpoint_write_refused", "node_failed",
+            }
+        if not valid:
+            raise ValueError("invalid run outcome")
+        self.proposal_ids = WorkflowState._sorted_ids(self.proposal_ids)
+        self.as_of = aware(self.as_of)
+        self.created_at = aware(self.created_at)
+        self.updated_at = aware(self.updated_at)
+        return self

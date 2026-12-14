@@ -105,7 +105,7 @@ jobs:
           python scripts/db_run.py runtime --env-file ".env.ci-runtime" -- python scripts/db_env.py check
       - name: DB 통합 테스트와 실행 수 검증
         run: |
-          python scripts/db_run.py admin --env-file ".env.ci-admin" -- python -m pytest -q -p no:cacheprovider tests/test_db_integration.py tests/test_kms_schema_integration.py tests/test_kms_import_integration.py tests/test_db_roles_integration.py --junitxml=/tmp/e11-db-results.xml
+          python scripts/db_run.py admin --env-file ".env.ci-admin" -- python -m pytest -q -p no:cacheprovider tests/test_db_integration.py tests/test_kms_schema_integration.py tests/test_kms_import_integration.py tests/test_db_roles_integration.py tests/test_workflow_postgres_integration.py tests/test_workflow_restart_integration.py tests/test_workflow_ledger.py tests/test_workflow_checkpoint_purge.py --junitxml=/tmp/e11-db-results.xml
           python -c "import xml.etree.ElementTree as E; r=E.parse('/tmp/e11-db-results.xml').getroot(); suites=list(r.iter('testsuite')); assert sum(int(s.get('tests', 0)) for s in suites)>0 and sum(int(s.get('skipped', 0)) for s in suites)==0"
       - name: 재시작 지속성 검증
         env:

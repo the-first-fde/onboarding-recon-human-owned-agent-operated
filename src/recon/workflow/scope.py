@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 
 from recon.access import AccessPolicy
@@ -50,10 +51,29 @@ class RunScope:
     drafts: tuple[DraftItem, ...] = ()
     candidates: tuple[ChangeProposal, ...] = ()
     proposals: tuple[ChangeProposal, ...] = ()
+    capture_draft_digest: bool = False
+    draft_response_hashes: tuple[str, ...] = ()
+    draft_rejections: tuple[tuple[int, str], ...] = ()
+    draft_status: str | None = None
 
 
 def evaluation_drafter(cache_dir: Path) -> Drafter:
     return Drafter(CachedClient(None, cache_dir))
+
+
+class _DigestCachedClient(CachedClient):
+    def __init__(self, scope: RunScope):
+        super().__init__(None, scope.llm_cache_dir)
+        self._scope = scope
+
+    def complete(self, system: str, user: str) -> str:
+        response = super().complete(system, user)
+        self._scope.draft_response_hashes += (sha256(response.encode("utf-8")).hexdigest(),)
+        return response
+
+
+def digest_drafter(scope: RunScope) -> Drafter:
+    return Drafter(_DigestCachedClient(scope))
 
 
 class CollectorUnsupported(Exception):
