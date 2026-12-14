@@ -108,12 +108,22 @@ with MonkeyPatch.context() as patch:
                     node_patch.setattr(nodes, name, observe)
                 return build(saver)
         patch.setattr(runs, "_build_graph", observe_execution)
+        tracer = None
+        if phase == "observed_resume":
+            from eval.equivalence_trace import Receiver
+            from recon.tracing import LangSmithTracer
+            from recon.workflow.observe import WORKFLOW_PROFILE
+            receiver = Receiver()
+            tracer = LangSmithTracer(lambda: receiver, profile=WORKFLOW_PROFILE)
         outcome = runs.resume_run(run_id, current, PRINCIPAL, allow, app,
-                                  operations_policy=OPERATIONS)
-        print(json.dumps({"code": outcome.code,
-                          "reason": outcome.status.reason if outcome.status else None,
-                          "ids": list(outcome.status.proposal_ids) if outcome.status else [],
-                          "executed": executed}))
+                                  operations_policy=OPERATIONS, tracer=tracer)
+        result = {"code": outcome.code,
+                  "reason": outcome.status.reason if outcome.status else None,
+                  "ids": list(outcome.status.proposal_ids) if outcome.status else [],
+                  "executed": executed}
+        if tracer is not None:
+            result["trace"] = [[row["name"], row["outputs"]] for row in receiver.runs]
+        print(json.dumps(result))
     else:
         try:
             runs.start_run(REQUEST_FIELDS, current, PRINCIPAL, allow, app,
@@ -281,3 +291,38 @@ def test_resume_refuses_changed_approved_context(workflow_database, kind, monkey
                              operations_policy=OPERATIONS)
     expected = "knowledge_unapproved" if kind == "knowledge" else "resume_context_mismatch"
     assert result.code == expected and calls == []
+
+
+def test_restart_with_observed_rehydration(workflow_database):
+    from recon.workflow.observe import correlation_ref
+
+    fixture = workflow_database
+    baseline_crash = run_child(fixture, "checkpoint", node="draft")
+    assert baseline_crash.returncode == 47
+    baseline_row = running_registration(fixture)
+    baseline = run_child(fixture, "resume", baseline_row["run_id"])
+    assert baseline.returncode == 0
+    expected = json.loads(baseline.stdout)
+    assert expected["code"] == "resumed"
+
+    crash = run_child(fixture, "checkpoint", node="draft")
+    assert crash.returncode == 47
+    registration = running_registration(fixture)
+    resumed = run_child(fixture, "observed_resume", registration["run_id"])
+    assert resumed.returncode == 0
+    result = json.loads(resumed.stdout)
+    assert (result["code"], result["reason"], result["executed"]) == (
+        "resumed", "proposals_ready", ["judge_rules", "verify_reflection"])
+    assert (result["ids"], result["reason"]) == (expected["ids"], expected["reason"])
+    with connect(fixture.owner) as conn:
+        counts = [conn.execute("SELECT count(*) AS n FROM recon.workflow_step_digest WHERE run_id=%s",
+                               (row["run_id"],)).fetchone()["n"]
+                  for row in (baseline_row, registration)]
+    assert counts == [len(checkpoint.NODES)] * 2
+    trace = dict(result["trace"])
+    assert list(trace) == ["run", "rehydrate", *result["executed"]]
+    assert trace["run"]["correlation_ref"] == correlation_ref(registration["run_id"])
+    assert trace["run"]["execution_epoch"] == registration["execution_epoch"] + 1
+    assert trace["run"]["completion_attempts"] == trace["run"]["cache_hits"] == 0
+    assert trace["rehydrate"]["nodes_rehydrated"] == 4
+    assert trace["rehydrate"]["completion_attempts"] == trace["rehydrate"]["cache_hits"] == 1

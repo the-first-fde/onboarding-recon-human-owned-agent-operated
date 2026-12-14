@@ -11,7 +11,7 @@ from typing import Protocol
 from uuid import uuid4
 
 from langchain_core.runnables import RunnableLambda
-from pydantic import field_validator
+from pydantic import ValidationError, field_validator
 
 from recon import db, kms_db
 from recon.access import FailClosedError, is_safe_ref
@@ -19,6 +19,7 @@ from recon.drafter import PROMPT_VERSION
 from recon.knowledge import KnowledgeError, parse_knowledge_bytes
 from recon.output import RunStatusView
 from recon.snapshot import require_collection
+from recon.tracing import Tracer
 from recon.workflow.checkpoint import (
     CHECKPOINT_DATA_ERRORS, GRAPH_VERSION, NODES, STATE_SCHEMA_VERSION, CheckpointInvalid, CheckpointWriteRefused,
     DatabaseDriverError, load_state, open_checkpointer, thread_config,
@@ -26,6 +27,7 @@ from recon.workflow.checkpoint import (
 from recon.workflow.digests import input_digests, knowledge_version, step_digest
 from recon.workflow.graph import _build_graph, _without_tracing
 from recon.workflow.ledger import AuditEvent, REFUSALS, append_audit, new_server_ref, run_lock_key
+from recon.workflow.observe import workflow_attempt, workflow_tracer
 from recon.workflow.rehydrate import ContextMismatch, rehydrate_scope
 from recon.workflow.scope import CollectorUnsupported, WorkflowDeps, open_scope
 from recon.workflow.state import (
@@ -436,27 +438,47 @@ def _execute(conn, saver, row, scope, principal, epoch, graph, graph_input, *, r
 def start_run(
     request: RunRequest | Mapping[str, object], deps: WorkflowDeps, principal: RunPrincipal,
     access_check: RunAccessCheck | None, settings: db.DbSettings,
-    *, operations_policy: OperationsPolicy | None = None,
+    *, operations_policy: OperationsPolicy | None = None, tracer: Tracer | None = None,
 ) -> RunStatusView:
     """Register and execute one evaluation using a server-generated identifier."""
+    with workflow_attempt(tracer, "start_run") as observer:
+        try:
+            result = _start_run(request, deps, principal, access_check, settings, operations_policy, observer)
+        except RunRefused as error:
+            observer.result(reason=error.code)
+            raise
+        observer.status(result)
+        return result
+
+
+def _start_run(request, deps, principal, access_check, settings, operations_policy, observer):
     _runtime()
-    request = RunRequest.model_validate(request)
-    principal = RunPrincipal.model_validate(principal)
+    try:
+        request = RunRequest.model_validate(request)
+        principal = RunPrincipal.model_validate(principal)
+    except ValidationError:
+        observer.result(reason="invalid_input", lifecycle="failed")
+        raise
     full_request = WorkflowInput(run_id=_new_run_id(), **request.model_dump())
     with _without_tracing():
         if not _authorized(access_check, principal, full_request.run_id, "start"):
             raise RunRefused("run_not_found")
+        observer.identify(full_request.run_id)
         try:
             conn, saver = _connect(settings)
             with conn:
                 approval = _current_approval_list()
                 scope = _policy_scope(conn, full_request, deps, operations_policy, approval=approval)
+                if observer.enabled:
+                    scope.observer = observer
                 row = _register(conn, full_request, scope, deps, principal)
                 if not _try_lock(conn, row):
                     raise RunRefused("run_busy")
                 if not _authorized(access_check, principal, full_request.run_id, "start"):
+                    observer.annotate(correlation_ref=None)
                     raise RunRefused("run_not_found")
                 epoch = _begin_epoch(conn, row)
+                observer.annotate(execution_epoch=epoch)
                 try:
                     return _execute(conn, saver, row, scope, principal, epoch, _build_graph(saver),
                                     _initial(row))
@@ -468,7 +490,9 @@ def start_run(
             raise RunRefused("checkpoint_invalid") from None
 
 
-def _resume_locked(conn, saver, row, deps, principal, operations_policy):
+def _resume_locked(conn, saver, row, deps, principal, operations_policy, observer=None):
+    if observer is None:
+        observer = workflow_tracer(None)
     approval = _current_approval_list()
     _recorded_knowledge_permitted(conn, row["run_id"], approval)
     if row["lifecycle"] != "running":
@@ -476,7 +500,10 @@ def _resume_locked(conn, saver, row, deps, principal, operations_policy):
     if _row_versions(row) != _VERSIONS:
         raise RunRefused("resume_version_incompatible")
     scope = _policy_scope(conn, _request(row), deps, operations_policy, approval=approval, expected=row)
+    if observer.enabled:
+        scope.observer = observer
     epoch = _begin_epoch(conn, row)
+    observer.annotate(execution_epoch=epoch)
     initial = _initial(row)
     recorded = {entry["node"]: entry["digest"] for entry in conn.execute(
         "SELECT node,digest FROM recon.workflow_step_digest WHERE run_id=%s", (row["run_id"],))}
@@ -495,7 +522,9 @@ def _resume_locked(conn, saver, row, deps, principal, operations_policy):
         if (state.steps[:count] != committed.steps or len(state.steps) > count + 1
                 or recorded.keys() - set(NODES[:count + 1])):
             raise CheckpointInvalid()
-        rehydrate_scope(state, initial, scope, recorded)
+        with observer.span("rehydrate"):
+            rehydrate_scope(state, initial, scope, recorded)
+            observer.annotate(nodes_rehydrated=len(state.steps))
         if committed.run_status != "running":
             if remaining or state != committed:
                 raise CheckpointInvalid()
@@ -512,11 +541,30 @@ def _resume_locked(conn, saver, row, deps, principal, operations_policy):
 def resume_run(
     run_id: str, deps: WorkflowDeps, principal: RunPrincipal,
     access_check: RunAccessCheck | None, settings: db.DbSettings,
-    *, operations_policy: OperationsPolicy | None = None,
+    *, operations_policy: OperationsPolicy | None = None, tracer: Tracer | None = None,
 ) -> ResumeOutcome:
     """Reauthorize and recover a run on a new dedicated session."""
+    with workflow_attempt(tracer, "resume_run") as observer:
+        try:
+            outcome = _resume_run(run_id, deps, principal, access_check, settings, operations_policy, observer)
+        except RunRefused as error:
+            observer.result(reason=error.code)
+            raise
+        status = outcome.status
+        if status is None:
+            observer.result(reason=outcome.code)
+        else:
+            observer.status(status, default_reason=outcome.code)
+        return outcome
+
+
+def _resume_run(run_id, deps, principal, access_check, settings, operations_policy, observer):
     _runtime()
-    principal = RunPrincipal.model_validate(principal)
+    try:
+        principal = RunPrincipal.model_validate(principal)
+    except ValidationError:
+        observer.result(reason="invalid_input", lifecycle="failed")
+        raise
     if not is_safe_ref(run_id):
         return ResumeOutcome("run_not_found")
     with _without_tracing():
@@ -533,6 +581,7 @@ def resume_run(
                     return ResumeOutcome(public or reason)
                 if not allowed:
                     return refuse("permission_denied", "run_not_found")
+                observer.identify(row["run_id"])
                 try:
                     approval = _current_approval_list()
                     _recorded_knowledge_permitted(conn, run_id, approval)
@@ -548,9 +597,10 @@ def resume_run(
                     return refuse("run_busy")
                 row = _record(conn, run_id)
                 if not _authorized(access_check, principal, run_id, "resume"):
+                    observer.annotate(correlation_ref=None)
                     return refuse("permission_denied", "run_not_found")
                 try:
-                    result = _resume_locked(conn, saver, row, deps, principal, operations_policy)
+                    result = _resume_locked(conn, saver, row, deps, principal, operations_policy, observer)
                 except RunRefused as error:
                     return refuse(error.code)
                 except (CheckpointInvalid, ContextMismatch) as error:

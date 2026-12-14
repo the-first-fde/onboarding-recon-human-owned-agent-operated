@@ -88,6 +88,7 @@ class AnthropicDraftClient:
 
     model: str = field(default_factory=_draft_model)
     request_observer: Callable[[], None] | None = field(default=None, repr=False, compare=False)
+    usage_observer: Callable[[int | None, int | None], None] | None = field(default=None, repr=False, compare=False)
 
     def complete(self, system: str, user: str) -> str:
         enforce_model_input(system, user)
@@ -105,6 +106,17 @@ class AnthropicDraftClient:
                 model=self.model, max_tokens=DRAFT_MAX_TOKENS, system=system,
                 messages=[{"role": "user", "content": user}],
             )
+        if self.usage_observer is not None:
+            try:
+                usage = getattr(message, "usage", None)
+                if usage is not None:
+                    counts = (getattr(usage, "input_tokens", None), getattr(usage, "output_tokens", None))
+                    if all(type(value) is int and value >= 0 for value in counts):
+                        self.usage_observer(*counts)
+                    else:
+                        self.usage_observer(None, None)
+            except Exception as error:
+                _LOG.debug("draft_usage_counter_failed %s", type(error).__name__)
         reason = message.stop_reason if message.stop_reason in _STOP_REASONS else "other"
         _LOG.info("draft_stop_%s", reason)
         return "".join(block.text for block in message.content if block.type == "text")
@@ -356,11 +368,24 @@ class Drafter:
 
 
 class CachedClient:
-    def __init__(self, inner: LlmClient | None, cache_dir: Path, *, model: str | None = None):
+    # Keep the legacy cache fields in __dict__ for adapters that initialize them directly.
+    __slots__ = ("__dict__", "__weakref__", "cache_observer")
+
+    def __init__(self, inner: LlmClient | None, cache_dir: Path, *, model: str | None = None,
+                 cache_observer: Callable[[bool], None] | None = None):
         if cache_dir.resolve().parts[-3:] != ("data", "mock", "llm_cache"):
             raise ValueError("cache_dir must be data/mock/llm_cache")
         self.inner, self.cache_dir = inner, cache_dir
         self.model = inner.model if inner else (model or _draft_model())
+        self.cache_observer = cache_observer
+
+    def _observe_cache(self, hit: bool) -> None:
+        observer = getattr(self, "cache_observer", None)
+        if observer is not None:
+            try:
+                observer(hit)
+            except Exception as error:
+                _LOG.debug("draft_cache_counter_failed %s", type(error).__name__)
 
     def complete(self, system: str, user: str) -> str:
         enforce_model_input(system, user)
@@ -372,9 +397,11 @@ class CachedClient:
             cached = json.loads(path.read_text(encoding="utf-8"))
             if all(cached.get(k) == v for k, v in metadata.items()) and isinstance(cached.get("response"), str):
                 _parse_envelope(cached["response"])
+                self._observe_cache(True)
                 return cached["response"]
         except (OSError, ValueError, AttributeError):
             pass
+        self._observe_cache(False)
         if self.inner is None:
             raise LookupError("draft_cache_miss")
         response = self.inner.complete(system, user)
