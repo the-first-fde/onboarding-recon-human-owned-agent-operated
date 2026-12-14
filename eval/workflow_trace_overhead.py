@@ -102,7 +102,7 @@ def _loopback():
     class LocalServer(ThreadingHTTPServer):
         def server_bind(self):
             # Avoid HTTPServer's reverse DNS lookup, even on the loopback address.
-            TCPServer.server_bind(self)
+            TCPServer.server_bind(self)  # NOSONAR - loopback-only measurement server; HTTPS is not applicable
             self.server_name, self.server_port = self.server_address
 
     try:
@@ -114,7 +114,7 @@ def _loopback():
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            url = f"http://127.0.0.1:{server.server_port}"  # NOSONAR - loopback-only measurement server; HTTPS is not applicable
+            url = f"http://127.0.0.1:{server.server_port}"
 
             def factory(**options):
                 options["api_urls"] = {url: "synthetic-key"}
