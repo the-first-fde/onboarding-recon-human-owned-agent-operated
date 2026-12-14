@@ -9,6 +9,31 @@ from recon.tracing import CountingClient, LangSmithTracer, NullTracer, make_trac
 
 from eval.equivalence_trace import Receiver
 
+
+@pytest.fixture
+def coarse_trace_clock(monkeypatch):
+    from datetime import datetime, timezone
+    from itertools import product
+    from uuid import UUID
+    from recon import tracing
+
+    instant = datetime(2026, 12, 14, 12, 34, 56, 678100, tzinfo=timezone.utc)
+
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz):
+            return instant.astimezone(tz)
+
+    # Descending UUIDs would reverse sibling spans if their timestamps tied.
+    ids = (
+        UUID(f"{''.join(prefix)}aaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+        for prefix in product("fedcba", repeat=4)
+    )
+    monkeypatch.setattr(tracing, "datetime", FixedDatetime)
+    monkeypatch.setattr(tracing, "uuid4", lambda: next(ids))
+    return instant
+
+
 def test_opt_in_and_missing_key_never_construct(monkeypatch):
     def forbidden(**kwargs):
         pytest.fail('must not construct client')
@@ -119,17 +144,17 @@ def test_no_optional_dependency_is_safe(monkeypatch):
     assert isinstance(make_tracer('langsmith'), NullTracer)
 
 
-def test_finalized_utc_times_and_dotted_order():
-    from datetime import datetime, timezone
+def test_finalized_utc_times_and_dotted_order(coarse_trace_clock):
+    from datetime import timedelta
     from recon import tracing
     client = Receiver()
-    before = datetime.now(timezone.utc)
+    before = coarse_trace_clock
     tracer = make_tracer('langsmith', client_factory=lambda **kw: client,
                          environ={'LANGSMITH_API_KEY': 'synthetic-key'})
     with tracer.span('freshness'):
         tracer.fail('draft_incomplete')
     tracer.close()
-    after = datetime.now(timezone.utc)
+    after = before + timedelta(microseconds=3)
     root, child = client.runs
     assert tracing.STEPS == {'run', 'freshness'}
     for run in client.runs:
@@ -140,6 +165,29 @@ def test_finalized_utc_times_and_dotted_order():
         assert run['error'] == run['outputs']['error_code'] == 'draft_incomplete'
     assert child['dotted_order'].startswith(root['dotted_order'] + '.')
     assert root['start_time'] <= child['start_time'] <= child['end_time'] <= root['end_time']
+
+
+def test_freshness_siblings_keep_execution_order_on_coarse_clock(coarse_trace_clock):
+    from datetime import timedelta
+
+    receiver = Receiver()
+    tracer = LangSmithTracer(receiver.factory)
+    with tracer.span("freshness"):
+        tracer.count_call()
+    with tracer.span("freshness"):
+        tracer.count_api_request()
+    tracer.close()
+
+    assert not tracer.payload_rejected
+    root, first, second = receiver.runs
+    assert [span["name"] for span in receiver.runs] == ["run", "freshness", "freshness"]
+    assert [span["outputs"]["calls"] for span in (first, second)] == [1, 0]
+    assert first["id"] > second["id"]
+    assert first["dotted_order"] < second["dotted_order"]
+    assert [root["start_time"], first["start_time"], first["end_time"],
+            second["start_time"], second["end_time"], root["end_time"]] == [
+        coarse_trace_clock + timedelta(microseconds=offset) for offset in range(6)
+    ]
 
 
 def test_make_tracer_catches_environment_errors():

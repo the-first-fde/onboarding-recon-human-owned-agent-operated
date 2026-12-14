@@ -12,6 +12,10 @@ import pytest
 from eval import workflow_trace_overhead as benchmark
 from eval.equivalence_trace import Receiver
 from recon.workflow.checkpoint import NODES
+from test_tracing import coarse_trace_clock
+
+
+pytestmark = pytest.mark.usefixtures("coarse_trace_clock")
 
 
 def _assert_timing(timing):

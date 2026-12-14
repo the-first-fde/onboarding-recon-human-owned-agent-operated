@@ -9,6 +9,7 @@ from eval.equivalence_trace import Receiver
 from recon.tracing import LangSmithTracer
 from recon.workflow import graph
 from recon.workflow.observe import WORKFLOW_PROFILE
+from test_tracing import coarse_trace_clock
 from test_workflow_graph import MARKERS, REQUEST, candidate, deps, event, no_network, seed_cache
 
 
@@ -17,7 +18,10 @@ def observation(receiver):
 
 
 @pytest.mark.parametrize("scenario", ["hit", "miss", "early", "failed"])
-def test_workflow_records_only_executed_steps(deps, scenario):
+@pytest.mark.parametrize("clock", ["system", "coarse"])
+def test_workflow_records_only_executed_steps(deps, scenario, clock, request):
+    if clock == "coarse":
+        request.getfixturevalue("coarse_trace_clock")
     current = deps(records={"early": [event(channel="calendar", kind="event_created")],
                            "failed": []}.get(scenario))
     if scenario == "hit":
@@ -43,6 +47,12 @@ def test_workflow_records_only_executed_steps(deps, scenario):
     assert outputs["input_tokens"] is outputs["output_tokens"] is None
     assert [(row["name"], row["outputs"]["status"], row["outputs"]["reason"]) for row in children] == [
         (step.node, step.status, step.reason) for step in result.state.steps]
+    assert not receiver.broken
+    timestamps = [root["start_time"]]
+    for child in children:
+        timestamps.extend((child["start_time"], child["end_time"]))
+    timestamps.append(root["end_time"])
+    assert all(left < right for left, right in zip(timestamps, timestamps[1:]))
     payload = json.dumps(receiver.runs, default=str)
     assert all(marker not in payload for marker in (*MARKERS, REQUEST["run_id"], REQUEST["signal_ref"]))
 

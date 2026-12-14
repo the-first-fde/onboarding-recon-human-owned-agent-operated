@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import os
@@ -256,6 +256,7 @@ class LangSmithTracer:
         self.send_failed = False
         self.payload_rejected = False
         self._truncated = False
+        self._last_timestamp: datetime | None = None
         self.root = self._new_span("run", None)
         self.stack = [self.root]
         self.records: list[dict] = []
@@ -269,7 +270,7 @@ class LangSmithTracer:
                 return False
             self._claimed = True
             self.root.start = perf_counter()
-            self.root.started_at = datetime.now(timezone.utc)
+            self.root.started_at = self._timestamp()
             self.root.dotted_order = self._order(self.root.started_at, self.root.id)
             return True
 
@@ -277,13 +278,21 @@ class LangSmithTracer:
         self.broken = True
         _LOG.debug("trace_observation_failed %s", type(error).__name__)
 
+    def _timestamp(self) -> datetime:
+        # Keep dotted order stable when wall-clock readings tie or move backwards.
+        now = datetime.now(timezone.utc)
+        if self._last_timestamp is not None and now <= self._last_timestamp:
+            now = self._last_timestamp + timedelta(microseconds=1)
+        self._last_timestamp = now
+        return now
+
     @staticmethod
     def _order(at, span_id):
         return at.strftime("%Y%m%dT%H%M%S%fZ") + span_id
 
     def _new_span(self, step: str, parent: _Span | None) -> _Span:
         span_id = _span_id()
-        started_at = datetime.now(timezone.utc)
+        started_at = self._timestamp()
         order = self._order(started_at, span_id)
         if parent is not None:
             order = parent.dotted_order + "." + order
@@ -362,7 +371,7 @@ class LangSmithTracer:
         self.records.append(dict(id=span.id, name=span.step, run_type="chain", inputs={},
                                  outputs=outputs, parent_run_id=span.parent,
                                  trace_id=self.root.id, project_name=self.profile.project,
-                                 start_time=span.started_at, end_time=datetime.now(timezone.utc),
+                                 start_time=span.started_at, end_time=self._timestamp(),
                                  dotted_order=span.dotted_order, error=span.error_code))
 
     @contextmanager
