@@ -132,7 +132,7 @@ def test_all_public_entry_points_disable_inherited_tracing(monkeypatch, deps):
     monkeypatch.setattr(runs, "_connect", connect)
     monkeypatch.setattr(runs, "_record", lambda *_: None)
     monkeypatch.setattr(runs, "_policy_scope",
-                        lambda *args: (_ for _ in ()).throw(runs.RunRefused("operations_halted")))
+                        lambda *args, **kwargs: (_ for _ in ()).throw(runs.RunRefused("operations_halted")))
     principal = runs.RunPrincipal(actor_ref="fixture-owner")
     request = {key: value for key, value in REQUEST.items() if key != "run_id"}
     check = lambda *_: True
@@ -203,7 +203,7 @@ def test_approval_checks_original_edition_when_observation_projects_dates(deps, 
     class Connection:
         def execute(self, statement, params=()):
             if "recon.workflow_run_knowledge" in statement:
-                return SimpleNamespace(fetchone=lambda: None)
+                return SimpleNamespace(fetchall=lambda: [])
             assert "recon.access_sync_state" in statement
             return SimpleNamespace(
                 fetchone=lambda: {"status": "verified"},
@@ -212,18 +212,18 @@ def test_approval_checks_original_edition_when_observation_projects_dates(deps, 
 
     request = WorkflowInput(**REQUEST)
     operations = SimpleNamespace(halted=lambda: False)
-    scope = runs._policy_scope(Connection(), request, current, operations)
+    scope = runs._policy_scope(Connection(), request, current, operations, approval=(approved, "fixture-hash"))
     assert scope.kb.get(template.id)[0].effective_to is None
     for key in ("content_hash", "observed_basis", "effective_to", "approval_source_hash",
                 "source_file_hash", "approval_status"):
         original = rows[0][key]
         rows[0][key] = "different"
         with pytest.raises(runs.RunRefused, match="knowledge_unapproved"):
-            runs._policy_scope(Connection(), request, current, operations)
+            runs._policy_scope(Connection(), request, current, operations, approval=(approved, "fixture-hash"))
         rows[0][key] = original
     approved[template.id, template.version]["edition_hash"] = "0" * 64
     with pytest.raises(runs.RunRefused, match="knowledge_unapproved"):
-        runs._policy_scope(Connection(), request, current, operations)
+        runs._policy_scope(Connection(), request, current, operations, approval=(approved, "fixture-hash"))
 
 
 def test_workflow_run_sample_matches_exported_schema():
@@ -294,7 +294,7 @@ def test_status_rechecks_current_policy_without_writes(deps, monkeypatch):
                 return None
             assert statement.lstrip().startswith("SELECT") and "pg_advisory" not in statement
             if "recon.workflow_run_knowledge" in statement:
-                return SimpleNamespace(fetchone=lambda: None)
+                return SimpleNamespace(fetchall=lambda: [])
             assert "recon.access_sync_state" in statement
             return SimpleNamespace(
                 fetchone=lambda: {"status": "verified" if self.verified else "syncing"},
@@ -456,7 +456,7 @@ def test_start_registers_regenerated_safe_run_id(monkeypatch, deps):
 
     monkeypatch.setattr(runs, "uuid4", lambda: next(generated))
     monkeypatch.setattr(runs, "_connect", lambda _: (Connection(), object()))
-    monkeypatch.setattr(runs, "_policy_scope", lambda *args: object())
+    monkeypatch.setattr(runs, "_policy_scope", lambda *args, **kwargs: object())
     monkeypatch.setattr(runs, "_register", register)
     monkeypatch.setattr(runs, "_try_lock", lambda *_: True)
     monkeypatch.setattr(runs, "_begin_epoch", lambda *_: 1)
@@ -527,24 +527,41 @@ def test_r6_step_digests_detect_changes_hidden_from_state_updates(deps):
     assert first[2] != second[2]
 
 
-def test_recorded_knowledge_rejects_withdrawn_or_narrowed():
+def test_recorded_knowledge_rejects_withdrawn_or_narrowed(monkeypatch):
     import pytest
     from types import SimpleNamespace
-    from recon.workflow.runs import RunRefused, _recorded_knowledge_permitted
+    from recon.workflow import runs
 
+    entry = {"doc_id": "fixture-doc", "version": "v1", "recorded_scope": "llm_allowed",
+             "current_scope": "llm_allowed", "approval_status": "approved",
+             "content_hash": "a" * 64, "approval_source_hash": "b" * 64}
+    approved = {("fixture-doc", "v1"): {"access_scope": "llm_allowed", "content_hash": "a" * 64}}
+    monkeypatch.setattr(runs, "_current_approval_list", lambda: (approved, "b" * 64))
     class Connection:
-        def __init__(self, status, invalid):
-            self.status, self.invalid = status, invalid
-
+        def __init__(self, status):
+            self.status = status
         def execute(self, sql, params=()):
-            row = {"status": self.status} if "access_sync_state" in sql else ({"invalid": True} if self.invalid else None)
-            return SimpleNamespace(fetchone=lambda: row)
+            if "access_sync_state" in sql:
+                return SimpleNamespace(fetchone=lambda: {"status": self.status})
+            return SimpleNamespace(fetchall=lambda: [entry])
 
-    _recorded_knowledge_permitted(Connection("verified", False), "run-example")
-    with pytest.raises(RunRefused, match="knowledge_unapproved"):
-        _recorded_knowledge_permitted(Connection("verified", True), "run-example")
-    with pytest.raises(RunRefused, match="access_sync_unverified"):
-        _recorded_knowledge_permitted(Connection("unverified", False), "run-example")
+    conn = Connection("verified")
+    runs._recorded_knowledge_permitted(conn, "run-example", (approved, "b" * 64))
+    for field, bad in (("approval_status", "withdrawn"), ("current_scope", "code_only"),
+                       ("approval_source_hash", "c" * 64), ("content_hash", "c" * 64)):
+        original = entry[field]
+        entry[field] = bad
+        with pytest.raises(runs.RunRefused, match="knowledge_unapproved"):
+            runs._recorded_knowledge_permitted(conn, "run-example", (approved, "b" * 64))
+        entry[field] = original
+    approved[("fixture-doc", "v1")]["access_scope"] = "code_only"
+    with pytest.raises(runs.RunRefused, match="knowledge_unapproved"):
+        runs._recorded_knowledge_permitted(conn, "run-example", (approved, "b" * 64))
+    approved.clear()
+    with pytest.raises(runs.RunRefused, match="knowledge_unapproved"):
+        runs._recorded_knowledge_permitted(conn, "run-example", (approved, "b" * 64))
+    with pytest.raises(runs.RunRefused, match="access_sync_unverified"):
+        runs._recorded_knowledge_permitted(Connection("unverified"), "run-example", (approved, "b" * 64))
 
 
 def test_status_starts_read_only_repeatable_read_before_any_read(monkeypatch):
@@ -571,3 +588,105 @@ def test_status_starts_read_only_repeatable_read_before_any_read(monkeypatch):
     with pytest.raises(runs.RunRefused, match="run_not_found"):
         runs.get_run_status("run-example", runs.RunPrincipal(actor_ref="fixture-owner"), None, None)
     assert calls == ["begin", "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY", "read"]
+
+
+def test_r8_recorded_knowledge_rejects_missing_or_invalid_approval_file(tmp_path, monkeypatch):
+    import pytest
+    from types import SimpleNamespace
+    from recon.workflow import runs
+
+    class Connection:
+        def execute(self, sql, params=()):
+            if "access_sync_state" in sql:
+                return SimpleNamespace(fetchone=lambda: {"status": "verified"})
+            return SimpleNamespace(fetchone=lambda: None, fetchall=lambda: [{"doc_id": "fixture-doc", "version": "v1",
+                "recorded_scope": "llm_allowed", "current_scope": "llm_allowed",
+                "approval_status": "approved", "content_hash": "a" * 64,
+                "approval_source_hash": "b" * 64}])
+
+    path = (tmp_path / "approvals.yaml").resolve()
+    monkeypatch.setattr(runs, "_APPROVAL_LIST", path)
+    with pytest.raises(runs.RunRefused, match="^knowledge_unapproved$"):
+        runs._recorded_knowledge_permitted(Connection(), "run-example", runs._current_approval_list())
+    path.write_text("editions: [invalid]", encoding="utf-8", newline="\n")
+    with pytest.raises(runs.RunRefused, match="^knowledge_unapproved$"):
+        runs._recorded_knowledge_permitted(Connection(), "run-example", runs._current_approval_list())
+
+
+def test_r8b_status_and_resume_share_one_approval_snapshot(deps, monkeypatch):
+    from contextlib import nullcontext
+    from dataclasses import replace
+    from types import SimpleNamespace
+    import pytest
+    from recon import kms_db
+    from recon.knowledge import KnowledgeBase
+    from recon.workflow import runs
+    from recon.workflow.digests import input_digests, knowledge_version
+
+    current = replace(deps(), kb=KnowledgeBase(()))
+    scope = open_scope(WorkflowInput(**REQUEST), current)
+    run_id = "run-" + "a" * 32
+    principal = runs.RunPrincipal(actor_ref="fixture-owner")
+    row = dict(REQUEST, run_id=run_id, requested_by=principal.actor_ref,
+               thread_id="fixture-thread", lifecycle="completed", graph_version=runs.GRAPH_VERSION,
+               state_schema_version=runs.STATE_SCHEMA_VERSION, rules_version=current.rules_version,
+               knowledge_version=knowledge_version(scope), prompt_version=None,
+               **input_digests(scope, current.kb))
+    recorded = {"doc_id": "fixture-doc", "version": "v1", "recorded_scope": "llm_allowed",
+                "current_scope": "llm_allowed", "approval_status": "approved",
+                "content_hash": "a" * 64, "approval_source_hash": "b" * 64}
+    approved = {("fixture-doc", "v1"): {"access_scope": "llm_allowed", "content_hash": "a" * 64}}
+    class Connection:
+        def __enter__(self): return self
+        def __exit__(self, *args): return None
+        def transaction(self): return nullcontext()
+        def execute(self, sql, params=()):
+            if sql.startswith("SET TRANSACTION"):
+                return None
+            if "workflow_run_knowledge" in sql:
+                return SimpleNamespace(fetchall=lambda: [recorded])
+            if "unnest" in sql:
+                return SimpleNamespace(fetchall=lambda: [{"status": "verified", "doc_id": None, "version": None}])
+            assert "access_sync_state" in sql
+            return SimpleNamespace(fetchone=lambda: {"status": "verified"})
+
+    monkeypatch.setattr(runs, "_runtime", lambda: None)
+    monkeypatch.setattr(runs, "_connect", lambda _: (Connection(), None))
+    monkeypatch.setattr(runs, "_record", lambda *_: row)
+    monkeypatch.setattr(runs, "_audit", lambda *_: None)
+    monkeypatch.setattr(runs, "_try_lock", lambda *_: True)
+    monkeypatch.setattr(runs, "_begin_epoch", lambda *_: (_ for _ in ()).throw(runs.RunRefused("run_busy")))
+    monkeypatch.setattr(runs, "_view", lambda *_: "completed")
+    monkeypatch.setattr(runs, "require_collection", lambda *_: None)
+    operations = SimpleNamespace(halted=lambda: False)
+    calls = []
+    revoked = True
+    def read(_):
+        calls.append("read")
+        return ({} if revoked and calls.count("read") > 1 else approved, "b" * 64)
+    monkeypatch.setattr(kms_db, "_read_approval_list", read)
+    assert runs.get_run_status(run_id, principal, lambda *_: True, None, deps=current,
+                               operations_policy=operations) == "completed"
+    assert calls == ["read"]
+    calls.clear()
+    revoked = False
+    row["lifecycle"] = "running"
+    assert runs.resume_run(run_id, current, principal, lambda *_: True, None,
+                           operations_policy=operations).code == "run_busy"
+    assert len(calls) == 2
+    calls.clear()
+    revoked = True
+    def lock(*_):
+        calls.append("lock")
+        return True
+    monkeypatch.setattr(runs, "_try_lock", lock)
+    assert runs.resume_run(run_id, current, principal, lambda *_: True, None,
+                           operations_policy=operations).code == "knowledge_unapproved"
+    assert calls == ["read", "lock", "read"]
+    monkeypatch.setattr(kms_db, "_read_approval_list", lambda _: ({}, "b" * 64))
+    assert runs.resume_run(run_id, current, principal, lambda *_: True, None,
+                           operations_policy=operations).code == "knowledge_unapproved"
+    row["lifecycle"] = "completed"
+    with pytest.raises(runs.RunRefused, match="^knowledge_unapproved$"):
+        runs.get_run_status(run_id, principal, lambda *_: True, None, deps=current,
+                            operations_policy=operations)

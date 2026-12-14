@@ -829,7 +829,8 @@ def test_r7_terminal_recorded_knowledge_survives_purge_and_revocation(workflow_d
                              (source.id, source.version)).fetchone() is None
         assert owner.execute("SELECT status FROM recon.access_sync_state WHERE id=1").fetchone()["status"] == "verified"
         # Current B-only policy passes; only the older run's recorded A blocks access.
-        runs._policy_scope(owner, runs._request(runs._record(owner, result.run_id)), remaining, OPERATIONS)
+        runs._policy_scope(owner, runs._request(runs._record(owner, result.run_id)), remaining, OPERATIONS,
+                           approval=runs._current_approval_list())
         assert query(control, remaining) == control
         tables = ("workflow_run", "workflow_audit", "workflow_step_digest", "workflow_run_knowledge",
                   "checkpoints", "checkpoint_blobs", "checkpoint_writes")
@@ -918,8 +919,8 @@ def test_r7b_status_uses_one_snapshot_across_knowledge_revocation(workflow_datab
     result = start(fixture)
     original = runs._recorded_knowledge_permitted
     source = fixture.deps.kb.docs[1]
-    def revoke_after_check(conn, run_id):
-        original(conn, run_id)
+    def revoke_after_check(conn, run_id, approval):
+        original(conn, run_id, approval)
         with connect(fixture.owner) as owner:
             with owner.transaction():
                 owner.execute("UPDATE recon.knowledge_doc SET approval_status='withdrawn' "
@@ -989,3 +990,56 @@ def test_r7b_abandon_audit_reference_constraints(workflow_database):
             with pytest.raises(Exception) as error:
                 owner.execute(sql, (event, refusal_id, result.run_id))
             assert error.value.sqlstate == state
+
+
+@pytest.mark.parametrize("change", ["removed", "narrowed", "hash_only"])
+def test_r8_terminal_recorded_edition_checks_current_approval_before_and_after_purge(
+    workflow_database, change,
+):
+    from dataclasses import replace
+    from recon.knowledge import KnowledgeBase
+
+    fixture = workflow_database
+    source = fixture.deps.kb.docs[1]
+    assert source.access_scope == "llm_allowed"
+    single = replace(fixture.deps, kb=KnowledgeBase((source,)))
+    def start_single():
+        return runs.start_run(REQUEST_FIELDS, single, PRINCIPAL, allow, fixture.app,
+                              operations_policy=OPERATIONS)
+    result, purged = start_single(), start_single()
+    assert result.lifecycle == purged.lifecycle == "completed"
+    def query(status, deps):
+        return runs.get_run_status(status.run_id, PRINCIPAL, allow, fixture.app,
+                                   deps=deps, operations_policy=OPERATIONS)
+    with connect(fixture.owner) as owner:
+        for status in (result, purged):
+            recorded = owner.execute("SELECT doc_id, version FROM recon.workflow_run_knowledge WHERE run_id=%s",
+                                     (status.run_id,)).fetchall()
+            assert recorded == [{"doc_id": source.id, "version": source.version}]
+            assert query(status, single) == status
+        ledger.purge_checkpoints(owner, purged.run_id, "fixture-approver")
+        assert query(purged, single) == purged
+        original = fixture.approval.read_text(encoding="utf-8")
+        approvals = yaml.safe_load(original)
+        current = replace(single, kb=KnowledgeBase(()))
+        assert not current.kb.docs
+        if change == "removed":
+            approvals["editions"] = [entry for entry in approvals["editions"]
+                                     if (entry["doc_id"], entry["version"]) != (source.id, source.version)]
+        elif change == "narrowed":
+            for entry in approvals["editions"]:
+                if (entry["doc_id"], entry["version"]) == (source.id, source.version):
+                    entry["access_scope"] = "code_only"
+        amended = original + "\n" if change == "hash_only" else yaml.safe_dump(approvals)
+        fixture.approval.write_text(amended, encoding="utf-8", newline="\n")
+        assert owner.execute("SELECT approval_status FROM recon.knowledge_doc WHERE doc_id=%s AND version=%s",
+                             (source.id, source.version)).fetchone()["approval_status"] == "approved"
+        scope = runs._policy_scope(owner, runs._request(runs._record(owner, result.run_id)), current,
+                                   OPERATIONS, approval=runs._current_approval_list())
+        assert not scope.kb.docs
+        for status in (result, purged):
+            with pytest.raises(runs.RunRefused, match="^knowledge_unapproved$"):
+                query(status, current)
+        ledger.purge_checkpoints(owner, result.run_id, "fixture-approver")
+        with pytest.raises(runs.RunRefused, match="^knowledge_unapproved$"):
+            query(result, current)

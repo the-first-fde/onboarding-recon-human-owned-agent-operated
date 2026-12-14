@@ -151,26 +151,47 @@ def _begin_epoch(conn, row):
     return result["execution_epoch"]
 
 
-def _recorded_knowledge_permitted(conn, run_id):
+def _current_approval_list():
+    try:
+        if (_APPROVAL_LIST.resolve() != _APPROVAL_LIST
+                or getattr(_APPROVAL_LIST, "is_junction", lambda: False)()):
+            raise RunRefused("knowledge_unapproved")
+        return kms_db._read_approval_list(_APPROVAL_LIST)
+    except (kms_db.KmsImportError, OSError, RuntimeError):
+        raise RunRefused("knowledge_unapproved") from None
+
+
+def _recorded_knowledge_permitted(conn, run_id, approval):
     if conn.execute("SELECT status FROM recon.access_sync_state WHERE id=1").fetchone() != {
         "status": "verified",
     }:
         raise RunRefused("access_sync_unverified")
-    invalid = conn.execute(
-        """SELECT 1 AS invalid FROM recon.workflow_run_knowledge recorded
+    rows = conn.execute(
+        """SELECT recorded.doc_id, recorded.version, recorded.access_scope AS recorded_scope,
+                  current_access.access_scope AS current_scope, doc.approval_status,
+                  doc.content_hash, doc.approval_source_hash
+           FROM recon.workflow_run_knowledge recorded
            LEFT JOIN recon.knowledge_doc doc USING (doc_id, version)
            LEFT JOIN recon.access_current current_access USING (doc_id, version)
-           WHERE recorded.run_id=%s AND (
-               doc.approval_status IS DISTINCT FROM 'approved'
-               OR current_access.access_scope IS NULL
-               OR (recorded.access_scope='llm_allowed' AND current_access.access_scope <> 'llm_allowed')
-           ) LIMIT 1""", (run_id,),
-    ).fetchone()
-    if invalid is not None:
-        raise RunRefused("knowledge_unapproved")
+           WHERE recorded.run_id=%s""", (run_id,),
+    ).fetchall()
+    if not rows:
+        return
+    approved, approval_hash = approval
+    try:
+        for row in rows:
+            entry = approved[(row["doc_id"], row["version"])]
+            if (row["approval_status"] != "approved"
+                    or _SCOPE_RANK[row["current_scope"]] < _SCOPE_RANK[row["recorded_scope"]]
+                    or _SCOPE_RANK[entry["access_scope"]] < _SCOPE_RANK[row["recorded_scope"]]
+                    or entry["content_hash"] != row["content_hash"]
+                    or row["approval_source_hash"] != approval_hash):
+                raise RunRefused("knowledge_unapproved")
+    except (KeyError, TypeError):
+        raise RunRefused("knowledge_unapproved") from None
 
 
-def _policy_scope(conn, request, deps, operations_policy, *, expected=None, knowledge_only=False):
+def _policy_scope(conn, request, deps, operations_policy, *, approval, expected=None, knowledge_only=False):
     if conn.execute("SELECT status FROM recon.access_sync_state WHERE id=1").fetchone() != {
         "status": "verified",
     }:
@@ -182,10 +203,7 @@ def _policy_scope(conn, request, deps, operations_policy, *, expected=None, know
     except FailClosedError as error:
         raise RunRefused(error.code if error.code in REFUSALS else "knowledge_unapproved") from None
     try:
-        if (_APPROVAL_LIST.resolve() != _APPROVAL_LIST
-                or getattr(_APPROVAL_LIST, "is_junction", lambda: False)()):
-            raise RunRefused("knowledge_unapproved")
-        approved, approval_hash = kms_db._read_approval_list(_APPROVAL_LIST)
+        approved, approval_hash = approval
         access_rows = conn.execute(
             """SELECT sync.status, wanted.doc_id, wanted.version, access.access_scope,
                       access.source_file_hash, edition.approval_status, edition.content_hash,
@@ -431,7 +449,8 @@ def start_run(
         try:
             conn, saver = _connect(settings)
             with conn:
-                scope = _policy_scope(conn, full_request, deps, operations_policy)
+                approval = _current_approval_list()
+                scope = _policy_scope(conn, full_request, deps, operations_policy, approval=approval)
                 row = _register(conn, full_request, scope, deps, principal)
                 if not _try_lock(conn, row):
                     raise RunRefused("run_busy")
@@ -450,12 +469,13 @@ def start_run(
 
 
 def _resume_locked(conn, saver, row, deps, principal, operations_policy):
-    _recorded_knowledge_permitted(conn, row["run_id"])
+    approval = _current_approval_list()
+    _recorded_knowledge_permitted(conn, row["run_id"], approval)
     if row["lifecycle"] != "running":
         raise RunRefused("run_terminal")
     if _row_versions(row) != _VERSIONS:
         raise RunRefused("resume_version_incompatible")
-    scope = _policy_scope(conn, _request(row), deps, operations_policy, expected=row)
+    scope = _policy_scope(conn, _request(row), deps, operations_policy, approval=approval, expected=row)
     epoch = _begin_epoch(conn, row)
     initial = _initial(row)
     recorded = {entry["node"]: entry["digest"] for entry in conn.execute(
@@ -514,12 +534,13 @@ def resume_run(
                 if not allowed:
                     return refuse("permission_denied", "run_not_found")
                 try:
-                    _recorded_knowledge_permitted(conn, run_id)
+                    approval = _current_approval_list()
+                    _recorded_knowledge_permitted(conn, run_id, approval)
                 except RunRefused as error:
                     return refuse(error.code)
                 if row["lifecycle"] == "running" and _row_versions(row) == _VERSIONS:
                     try:
-                        _policy_scope(conn, _request(row), deps, operations_policy, knowledge_only=True)
+                        _policy_scope(conn, _request(row), deps, operations_policy, approval=approval, knowledge_only=True)
                     except RunRefused as error:
                         if error.code == "knowledge_unapproved":
                             return refuse(error.code)
@@ -560,14 +581,15 @@ def get_run_status(
                         access_check, principal, run_id, "status",
                     ):
                         raise RunRefused("run_not_found")
-                    _recorded_knowledge_permitted(conn, run_id)
+                    approval = _current_approval_list()
+                    _recorded_knowledge_permitted(conn, run_id, approval)
                     running = row["lifecycle"] == "running"
                     if running and _row_versions(row) != _VERSIONS:
                         raise RunRefused("resume_version_incompatible")
                     if deps is None:
                         raise RunRefused("access_policy_unavailable")
                     try:
-                        scope = _policy_scope(conn, _request(row), deps, operations_policy,
+                        scope = _policy_scope(conn, _request(row), deps, operations_policy, approval=approval,
                                               expected=row if running else None)
                     except ContextMismatch:
                         raise RunRefused("resume_context_mismatch") from None
